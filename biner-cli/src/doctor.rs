@@ -74,6 +74,7 @@ pub fn run(explicit: Option<&Path>, auth: bool) -> Report {
             let mut project = config::inspect(
                 root,
                 explicit_bundle.as_deref(),
+                home.as_deref(),
                 |path| {
                     process::plist(path, |args| {
                         tools

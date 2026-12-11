@@ -106,6 +106,27 @@ impl BuildReport {
         self.diagnostics.extend(evidence.warnings);
     }
 
+    pub(crate) fn redact_destination(&mut self, pin: &str) {
+        fn redact(text: &mut String, pin: &str) {
+            let mut start = 0;
+            while let Some(index) = text.as_bytes()[start..]
+                .windows(pin.len())
+                .position(|bytes| bytes.eq_ignore_ascii_case(pin.as_bytes()))
+            {
+                let index = index + start;
+                let replacement = "[private simulator]";
+                text.replace_range(index..index + pin.len(), replacement);
+                start = index + replacement.len();
+            }
+        }
+        for diagnostic in &mut self.diagnostics {
+            if let Some(file) = &mut diagnostic.file {
+                redact(file, pin);
+            }
+            redact(&mut diagnostic.message, pin);
+        }
+    }
+
     pub(crate) fn exit_code(&self) -> u8 {
         u8::from(matches!(self.status, Status::Fail))
     }

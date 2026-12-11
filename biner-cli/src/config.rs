@@ -12,14 +12,15 @@ use std::{
 
 #[path = "build_selection.rs"]
 mod build_selection;
+#[path = "config_manifest.rs"]
+mod manifest;
 pub(crate) use build_selection::{BundleKind, build_scope, resolve_build};
 
 const LIMIT: u64 = 1024 * 1024;
 const BINER_TOML: &str = "biner.toml";
-const DEFAULT_BINER_TOML: &str =
-    "# Omitted keys leave integration selection to project evidence.\n[integrations]\n";
 
 type Finding = (&'static str, State, bool, String);
+type Loaded = Result<(Pins, Toggles), &'static str>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Service {
@@ -87,11 +88,22 @@ pub struct Studio {
     pub primary_simulator_name: Option<String>,
     pub icloud_peer_simulator_udid: Option<String>,
     pub icloud_peer_simulator_name: Option<String>,
+    #[serde(skip)]
+    apple_development_team: Option<String>,
+    #[serde(skip)]
+    apple_iap_key_path: Option<PathBuf>,
+    #[serde(skip)]
+    migrated: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct App {
+    name: Option<String>,
+    slug: Option<String>,
+    sku: Option<String>,
+    primary_locale: Option<String>,
+    apple_team_override: Option<String>,
     bundle_id: Option<String>,
     app_target: Option<String>,
     xcode_project_or_workspace: Option<String>,
@@ -107,15 +119,41 @@ struct App {
     cloudflare_account_id: Option<String>,
     cloudflare_zone_id: Option<String>,
     cloudkit_container_id: Option<String>,
+    revenuecat_apple_app_id: Option<String>,
+    revenuecat_entitlement_ids: Option<Vec<String>>,
+    revenuecat_offering_ids: Option<Vec<String>>,
+    asc_subscription_group_ids: Option<Vec<String>>,
+    asc_store_product_ids: Option<Vec<String>>,
+    asc_iap_resource_ids: Option<Vec<String>>,
+    revenuecat_product_ids: Option<Vec<String>>,
+    revenuecat_package_ids: Option<Vec<String>>,
+    internal_testflight_group_id: Option<String>,
+    posthog_org_id: Option<String>,
+    posthog_host_override: Option<String>,
+    website_url: Option<String>,
+    public_contact_email: Option<String>,
+    github_repo: Option<String>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Context {
+    project: Option<String>,
+    slug: Option<String>,
     bundle_id: Option<String>,
     minimum_ios: Option<Scalar>,
+    urls: Urls,
     website: Option<Website>,
     services: Services,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Urls {
+    home: Option<String>,
+    support_email: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -125,13 +163,20 @@ struct Website {
     config: Option<String>,
     worker: Option<String>,
     domain: Option<String>,
+    binding: Option<CloudflareBinding>,
+}
+
+#[derive(Deserialize)]
+struct CloudflareBinding {
+    account_id: Option<String>,
+    zone_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Services {
     app_store_connect: Option<AscBinding>,
-    revenuecat: Option<ProjectBinding>,
+    revenuecat: Option<RevenueCatBinding>,
     sentry: Option<ProjectBinding>,
     posthog: Option<ProjectBinding>,
     cloudkit: Option<CloudBinding>,
@@ -139,11 +184,35 @@ struct Services {
 #[derive(Deserialize)]
 struct AscBinding {
     app_id: Option<Scalar>,
+    sku: Option<String>,
+    lifetime_iap: Option<IapBinding>,
+    testflight: Option<TestFlightBinding>,
+}
+#[derive(Deserialize)]
+struct IapBinding {
+    product_id: Option<String>,
+    resource_id: Option<String>,
+}
+#[derive(Deserialize)]
+struct TestFlightBinding {
+    group_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct ProjectBinding {
     project: Option<String>,
     project_id: Option<Scalar>,
+    org_id: Option<String>,
+    host: Option<String>,
+}
+#[derive(Deserialize)]
+struct RevenueCatBinding {
+    project: Option<String>,
+    app_store_app: Option<String>,
+    product: Option<String>,
+    product_id: Option<String>,
+    offering_id: Option<String>,
+    entitlement_id: Option<String>,
+    package_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct CloudBinding {
@@ -184,11 +253,6 @@ impl Words {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Options {
-    integrations: Toggles,
-}
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 struct Toggles {
     app_store_connect: Option<bool>,
     revenuecat: Option<bool>,
@@ -199,7 +263,7 @@ struct Toggles {
     openaso: Option<bool>,
 }
 impl Toggles {
-    fn values(self) -> [Option<bool>; 7] {
+    fn values(&self) -> [Option<bool>; 7] {
         [
             self.app_store_connect,
             self.revenuecat,
@@ -226,6 +290,7 @@ struct Gen {
 #[serde(default, rename_all = "camelCase")]
 struct GenOptions {
     deployment_target: BTreeMap<String, Scalar>,
+    development_language: Option<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -261,6 +326,7 @@ fn present_value<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 #[serde(default, rename_all = "SCREAMING_SNAKE_CASE")]
 struct Settings {
     product_bundle_identifier: Option<String>,
+    development_team: Option<String>,
     iphoneos_deployment_target: Option<Scalar>,
     supported_platforms: Option<Words>,
     code_sign_entitlements: Option<String>,
@@ -337,11 +403,17 @@ fn bundle_type(path: &Path) -> Option<&str> {
         .filter(|ext| matches!(*ext, "xcodeproj" | "xcworkspace"))
 }
 fn marker(root: &Path) -> bool {
-    ["PROJECT_CONTEXT.yaml", "project.yml", BINER_TOML]
-        .iter()
-        .any(|name| present(&root.join(name)))
-        || fs::read_dir(root)
-            .is_ok_and(|rows| rows.flatten().any(|e| bundle_type(&e.path()).is_some()))
+    match manifest::file_role(root) {
+        manifest::FileRole::Studio | manifest::FileRole::Local => false,
+        manifest::FileRole::App => true,
+        manifest::FileRole::Absent => {
+            ["PROJECT_CONTEXT.yaml", "project.yml"]
+                .iter()
+                .any(|name| present(&root.join(name)))
+                || fs::read_dir(root)
+                    .is_ok_and(|rows| rows.flatten().any(|e| bundle_type(&e.path()).is_some()))
+        }
+    }
 }
 
 pub fn scope(explicit: Option<&Path>, cwd: &Path, home: Option<&Path>) -> Scope {
@@ -360,9 +432,13 @@ pub fn scope(explicit: Option<&Path>, cwd: &Path, home: Option<&Path>) -> Scope 
                 parent
             }
             .to_owned();
-            return Scope::Project {
-                root,
-                explicit_bundle: Some(path),
+            return if marker(&root) {
+                Scope::Project {
+                    root,
+                    explicit_bundle: Some(path),
+                }
+            } else {
+                Scope::Invalid
             };
         }
         return if marker(&path) {
@@ -438,12 +514,19 @@ fn declared(root: &Path, value: &str) -> io::Result<PathBuf> {
 }
 
 fn read(path: &Path) -> io::Result<String> {
+    read_config(path, false)
+}
+
+fn read_config(path: &Path, private: bool) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file()
+        || meta.len() > LIMIT
+        || private && (meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0)
+    {
         return Err(io::Error::other("invalid config file size or type"));
     }
     let mut text = String::new();
@@ -463,44 +546,22 @@ fn document<T: Default>(
     if !present(&root.join(name)) {
         return T::default();
     }
-    let parsed = declared(root, name)
-        .and_then(|p| read(&p))
-        .ok()
-        .and_then(|s| parse(&s));
+    let parsed = read(&root.join(name)).ok().and_then(|s| parse(&s));
     *invalid |= parsed.is_none();
     parsed.unwrap_or_default()
 }
 
-fn documents(root: &Path) -> (Pins, Context, Gen, bool) {
+fn documents(root: &Path, home: Option<&Path>) -> (Loaded, Context, Gen, bool) {
     let mut invalid = false;
-    let pins = document(root, "AGENTS.md", agents, &mut invalid);
     let context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
     let spec = document(root, "project.yml", yaml, &mut invalid);
-    (pins, context, spec, invalid)
-}
-
-fn create_biner_toml(root: &Path, path: &Path) -> io::Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    file.write_all(DEFAULT_BINER_TOML.as_bytes())?;
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e.error),
-    }
-}
-
-fn project_options(root: &Path) -> Result<Options, &'static str> {
-    let path = root.join(BINER_TOML);
-    let contents = match read(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_biner_toml(root, &path)
-                .map_err(|_| "Could not create required biner.toml in the project root.")?;
-            read(&path)
+    let settings = manifest::load(root, home).and_then(|(pins, toggles)| {
+        if pins.studio.migrated {
+            manifest::evidence(&pins, &toggles, &context)?;
         }
-        result => result,
-    }
-    .map_err(|_| "Required biner.toml must be a readable regular file, not a symbolic link.")?;
-    toml::from_str(&contents).map_err(|_| "Required biner.toml contains invalid configuration.")
+        Ok((pins, toggles))
+    });
+    (settings, context, spec, invalid)
 }
 
 pub fn openaso_port(home: Option<&Path>) -> Result<u16, ()> {
@@ -534,7 +595,7 @@ fn yaml<T: DeserializeOwned + Default>(text: &str) -> Option<T> {
     Some(value.unwrap_or_default())
 }
 
-fn agents(text: &str) -> Option<Pins> {
+fn agents(text: &str) -> Option<Option<serde_yaml_ng::Mapping>> {
     let mut fence = None;
     let mut start = 0;
     let mut offset = 0;
@@ -550,7 +611,7 @@ fn agents(text: &str) -> Option<Pins> {
                             if pins.is_some() {
                                 return None;
                             }
-                            pins = Some(serde_yaml_ng::from_value(map.into()).ok()?);
+                            pins = Some(map);
                         }
                     } else if block
                         .lines()
@@ -581,7 +642,7 @@ fn agents(text: &str) -> Option<Pins> {
     {
         return None;
     }
-    Some(pins.unwrap_or_default())
+    Some(pins)
 }
 
 fn row(
@@ -1001,6 +1062,10 @@ fn pbx(
     plist: &mut impl FnMut(&Path) -> Option<Value>,
 ) -> Option<Vec<Target>> {
     let data = pbx_payload(root, path, plist)?;
+    pbx_targets(path, &data)
+}
+
+fn pbx_targets(path: &Path, data: &Value) -> Option<Vec<Target>> {
     let objects = data.get("objects")?.as_object()?;
     let get = |key: &Value| objects.get(key.as_str()?);
     let mut targets = Vec::new();
@@ -1018,8 +1083,7 @@ fn pbx(
             .and_then(|v| v["buildConfigurations"].as_array())?;
         for cfg in configs {
             let config = get(cfg)?;
-            let settings: Settings =
-                serde_json::from_value(config["buildSettings"].clone()).ok()?;
+            let settings = Settings::deserialize(&config["buildSettings"]).ok()?;
             if let Some(base) = get(&config["baseConfigurationReference"]) {
                 let relative_path = base["path"]
                     .as_str()
@@ -1100,6 +1164,15 @@ fn pbx_group(
         "<group>" => pbx_group(objects, &Value::String(id.clone()), &tail, root, depth + 1),
         _ => None,
     }
+}
+
+fn package_matches(package: &str, names: &[&str]) -> bool {
+    let suffix = package
+        .rsplit('/')
+        .next()
+        .unwrap_or(package)
+        .trim_end_matches(".git");
+    names.iter().any(|name| name.eq_ignore_ascii_case(suffix))
 }
 
 fn ios_platform(s: &str) -> bool {
@@ -1210,6 +1283,31 @@ fn astro(package: &Package) -> bool {
         .get("astro")
         .or_else(|| package.dev_dependencies.get("astro"))
         .is_some_and(|s| !s.trim().is_empty())
+}
+
+const CLOUDFLARE_CONFIGS: [&str; 4] = [
+    "cloudflare.config.ts",
+    "wrangler.toml",
+    "wrangler.json",
+    "wrangler.jsonc",
+];
+
+fn cloudflare_config_present(root: &Path, website: Option<&Website>) -> bool {
+    if let Some(path) = website.and_then(|w| w.config.as_deref()) {
+        return declared(root, path).is_ok_and(|p| p.is_file());
+    }
+    let paths = match website.and_then(|w| w.path.as_deref()) {
+        Some(path) => [Some(path), None],
+        None => [Some("website"), Some("web")],
+    };
+    paths.into_iter().flatten().any(|path| {
+        declared(root, path).is_ok_and(|site| {
+            package(root, &site).is_some_and(|p| astro(&p))
+                && CLOUDFLARE_CONFIGS
+                    .iter()
+                    .any(|name| within(root, &site.join(name)).is_ok_and(|p| p.is_file()))
+        })
+    })
 }
 
 fn site(
@@ -1325,15 +1423,9 @@ fn site(
             State::Fail
         }
     } else {
-        let files = [
-            "cloudflare.config.ts",
-            "wrangler.toml",
-            "wrangler.json",
-            "wrangler.jsonc",
-        ];
         let mut present_count = 0;
         let mut valid_count = 0;
-        for name in files {
+        for name in CLOUDFLARE_CONFIGS {
             let path = site.join(name);
             if present(&path) {
                 present_count += 1;
@@ -1449,10 +1541,17 @@ fn credentials(root: &Path, studio: &Studio, service: &[Integration; 7], rows: &
     if let Some(path) = &studio.shared_env_file {
         add(path);
     }
+    if enabled(Service::Asc)
+        && let Some(path) = &studio.asc_private_key_path
+    {
+        add(path);
+    }
+    if enabled(Service::RevenueCat)
+        && let Some(path) = &studio.apple_iap_key_path
+    {
+        add(path);
+    }
     if enabled(Service::Asc) {
-        if let Some(path) = &studio.asc_private_key_path {
-            add(path);
-        }
         paths.push(asc_config(root));
     }
     let mut counters = [0; 3];
@@ -1629,6 +1728,7 @@ fn integration(
 pub fn inspect(
     root: &Path,
     explicit: Option<&Path>,
+    home: Option<&Path>,
     mut plist: impl FnMut(&Path) -> Option<Value>,
     committed: impl FnMut(&Path) -> Option<String>,
 ) -> Project {
@@ -1650,12 +1750,12 @@ pub fn inspect(
             format!("{name} {}.", if exists { "present" } else { "not present" }),
         );
     }
-    let (Pins { studio, app }, context, spec, mut invalid) = documents(root);
-    let options = project_options(root);
-    let options_error = options.as_ref().err().copied();
+    let (settings, context, spec, mut invalid) = documents(root, home);
+    let options_error = settings.as_ref().err().copied();
     invalid |= options_error.is_some();
-    let options = options.unwrap_or_default();
-    let auth_config_valid = !invalid;
+    let (Pins { studio, app }, toggles) = settings.unwrap_or_default();
+    let apple_evidence = manifest::apple_evidence(&app);
+    let revenuecat_evidence = manifest::revenuecat_evidence(&app);
     let workflow = studio.workflow_file.clone().and_then(nonempty);
     let workflow_status = match declared(root, workflow.as_deref().unwrap_or("indiehacker.md")) {
         Ok(p) if p.is_file() && fs::File::open(&p).is_ok() => State::Pass,
@@ -1704,6 +1804,12 @@ pub fn inspect(
         .is_some_and(|(a, b)| a != b)
     {
         invalid = true;
+    }
+    if studio.migrated {
+        invalid |= !manifest::locale_matches(
+            app.primary_locale.as_deref(),
+            spec.options.development_language.as_deref(),
+        );
     }
     let (generated, gen_min) = gen_target(spec, root, target_name.as_deref());
     let mut identity_unknown = generated.is_err();
@@ -1807,7 +1913,18 @@ pub fn inspect(
     .collect();
     let mut platforms: Vec<_> = platforms_pin.into_iter().collect();
     let mut ent_paths = Vec::new();
+    let mut teams: Vec<_> = app
+        .apple_team_override
+        .or_else(|| studio.apple_development_team.clone())
+        .into_iter()
+        .collect();
     if let Some(target) = &generated {
+        teams.extend(
+            target
+                .settings
+                .iter()
+                .filter_map(|s| literal_settings(s.development_team.clone())),
+        );
         identifiers.extend(
             target
                 .settings
@@ -1834,6 +1951,15 @@ pub fn inspect(
         );
     }
     if let Some(target) = &static_target {
+        if studio.migrated {
+            indicators(
+                &mut teams,
+                static_field(&target.settings, |s| {
+                    literal_settings(s.development_team.clone())
+                }),
+                &mut invalid,
+            );
+        }
         indicators(
             &mut identifiers,
             static_field(&target.settings, |s| {
@@ -1862,6 +1988,9 @@ pub fn inspect(
             }),
             &mut invalid,
         );
+    }
+    if studio.migrated {
+        invalid |= teams.iter().any(|id| !manifest::team_id(id)) || reconcile(teams).is_err();
     }
     invalid |= identifiers.iter().any(|id| !bundle_id(id));
     let id = chosen(
@@ -1987,17 +2116,9 @@ pub fn inspect(
             .iter()
             .chain(static_target.iter())
             .flat_map(|t| &t.packages)
-            .any(|package| {
-                let suffix = package
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(package)
-                    .trim_end_matches(".git");
-                names.iter().any(|n| n.eq_ignore_ascii_case(suffix))
-            })
+            .any(|package| package_matches(package, names))
     };
-    let toggles = options.integrations.values();
-    let [asc, rc, sentry, posthog, cf, ck, aso] = toggles;
+    let [asc, rc, sentry, posthog, cf, ck, aso] = toggles.values();
     let service = context.services;
     #[derive(Default, Deserialize)]
     struct RcFile {
@@ -2048,7 +2169,7 @@ pub fn inspect(
     let mut integrations = [
         integration(
             asc,
-            false,
+            apple_evidence,
             [
                 app.asc_app_id,
                 service.app_store_connect.and_then(|s| s.app_id),
@@ -2061,7 +2182,7 @@ pub fn inspect(
         ),
         integration(
             rc,
-            has_package(&["RevenueCat", "purchases-ios"]),
+            revenuecat_evidence || has_package(&["RevenueCat", "purchases-ios"]),
             [
                 app.revenuecat_project_id,
                 service.revenuecat.and_then(|s| s.project),
@@ -2092,7 +2213,9 @@ pub fn inspect(
         ),
         integration(
             posthog,
-            has_package(&["PostHog", "posthog-ios"]),
+            app.posthog_org_id.is_some()
+                || app.posthog_host_override.is_some()
+                || has_package(&["PostHog", "posthog-ios"]),
             app.posthog_project_id.map(Scalar::text).into_iter().chain(
                 service
                     .posthog
@@ -2149,7 +2272,7 @@ pub fn inspect(
     Project {
         studio,
         bundle_id: id.filter(|_| identity),
-        auth_config_valid,
+        auth_config_valid: !invalid,
         minimum,
         simulator_supported: sim,
         native,
