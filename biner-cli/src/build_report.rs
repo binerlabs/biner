@@ -58,8 +58,8 @@ pub(crate) struct BuildReport {
     pub diagnostics: Vec<Diagnostic>,
     error_count: usize,
     warning_count: usize,
-    diagnostics_truncated: bool,
-    log_truncated: bool,
+    pub(crate) diagnostics_truncated: bool,
+    pub(crate) log_truncated: bool,
     failure: Option<Failure>,
 }
 
@@ -107,23 +107,11 @@ impl BuildReport {
     }
 
     pub(crate) fn redact_destination(&mut self, pin: &str) {
-        fn redact(text: &mut String, pin: &str) {
-            let mut start = 0;
-            while let Some(index) = text.as_bytes()[start..]
-                .windows(pin.len())
-                .position(|bytes| bytes.eq_ignore_ascii_case(pin.as_bytes()))
-            {
-                let index = index + start;
-                let replacement = "[private simulator]";
-                text.replace_range(index..index + pin.len(), replacement);
-                start = index + replacement.len();
-            }
-        }
         for diagnostic in &mut self.diagnostics {
             if let Some(file) = &mut diagnostic.file {
-                redact(file, pin);
+                redact_pin(file, pin);
             }
-            redact(&mut diagnostic.message, pin);
+            redact_pin(&mut diagnostic.message, pin);
         }
     }
 
@@ -449,7 +437,32 @@ fn location_parts(prefix: &str) -> (Option<&str>, Option<u32>, Option<u32>) {
     }
 }
 
-fn field(text: &str, truncated: &mut bool) -> String {
+impl Diagnostic {
+    pub(crate) fn map_text(&mut self, transform: impl Fn(&str) -> String) {
+        self.message = transform(&self.message);
+        if let Some(file) = &mut self.file {
+            *file = transform(file);
+        }
+    }
+}
+
+pub(crate) fn redact_pin(text: &mut String, pin: &str) {
+    let mut start = 0;
+    while let Some(index) = text.as_bytes()[start..]
+        .windows(pin.len())
+        .position(|bytes| bytes.eq_ignore_ascii_case(pin.as_bytes()))
+    {
+        let index = index + start;
+        let replacement = "[private simulator]";
+        text.replace_range(index..index + pin.len(), replacement);
+        start = index + replacement.len();
+    }
+}
+
+pub(crate) fn field(text: &str, truncated: &mut bool) -> String {
+    if pem(text.as_bytes(), &mut false) {
+        return REDACTED.into();
+    }
     let redacted = redact(text);
     let escaped = visible(&redacted);
     if escaped.len() > FIELD_LIMIT {

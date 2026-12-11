@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.2.0
+# Biner Labs CLI 0.8.0
 
 `biner doctor` is a synchronous diagnostic for macOS, native iOS projects, and their attached Astro sites. In project mode, it creates a missing `biner.toml` and makes no other changes to the project. It reports observed readiness without installing dependencies, opening Xcode, booting a simulator, building, or deploying anything.
 
@@ -59,6 +59,102 @@ Text starts with `BUILD PASS` or `BUILD FAIL` and shows up to eight diagnostics.
 - `app_path` is only reported on success when current Xcode validation output identifies exactly one verified `.app` under `DerivedData/Build/Products/Debug-iphonesimulator`. An incremental run with no new validation record, a custom location, missing or invalid products, or ambiguous evidence can leave it `null`.
 - `diagnostics` contains `{severity, file, line, column, message}`, errors first and then warnings, in observation order within each severity. Missing file and coordinates are `null`. `error_count` and `warning_count` count retained unique diagnostics only (up to 50 per severity). `diagnostics_truncated` marks dropped or abbreviated evidence or incomplete output drain. `log_truncated` marks bytes omitted by the log cap.
 - `failure` is `null` on `PASS`; on `FAIL` it contains a `code` and a remediation `message`. Codes: `invalid_project`, `xcode_unavailable`, `destination_unavailable`, `cache_busy`, `spawn_error`, `io_error`, `timeout`, `cancelled`, `xcodebuild_failed`.
+
+## Simulator QA and distribution
+
+All six commands accept `--project <PATH>` (directory, `.xcodeproj`, or `.xcworkspace`), `--json`, and `--timeout <SECONDS>` (1–3600, default 900). Project discovery is the same as `build`. The deadline bounds managed native execution, state polling, and artifact streaming; it cannot interrupt every synchronous filesystem operation or prevent independently detached native processes from continuing. Run only against trusted checkouts: Xcode can execute project build phases, resolve dependencies, and use existing signing state.
+
+```sh
+biner run --project /example/App --json
+biner run --project /example/App --no-build
+biner run --project /example/App --launch-arg=-app-test-fixture --json
+biner test --project /example/App --kind unit --only 'UnitTests/SmokeTests/testLaunch' --json
+biner logs --project /example/App --since 10m --limit 50 --json
+biner screenshot --project /example/App --json
+biner archive --project /example/App --export --json
+biner release --project /example/App --archive "$ARCHIVE" --json
+```
+
+The simulator commands select the exact pinned **primary** iPhone 17 by default. Use `--simulator peer` only for an explicit, sequential CloudKit phase, and only with positive CloudKit evidence and a distinct configured peer. Biner coordinates simulator operations across projects through an owner-private nonblocking lock. It checks the selected Xcode's entire visible inventory before and after state transitions. If that inventory contains multiple booted devices, an unrelated booted device, an unidentified pin, or an unresolved transition, Biner stops; it does not shut down an unrelated simulator. The lock does not coordinate Xcode, other users or third-party processes. Biner never creates, clones, erases or downloads simulators and never selects a physical device.
+
+| Command | What it verifies | What it does not verify |
+| --- | --- | --- |
+| `run` | Incremental Debug build, target-specific simulator product, installation, exact bundle launch and PID | The process stayed alive or the intended screen appeared |
+| `test` | Shared Debug Test action and default test plan, one pinned destination, actual XCResult counts and selected tests, with parallel testing off | Universal purchase assertions, CloudKit convergence, accessibility matrices or physical-device QA |
+| `logs` | Recent events attributed to the installed app and matching local crash reports | Complete telemetry, logs purged by the OS, or crash absence |
+| `screenshot` | A complete device PNG, pixel dimensions and capture time | Foreground app, feature correctness or visual parity |
+| `archive` | Release device target, signed `.xcarchive` identity and, with `--export`, signed App Store IPA identity and SHA-256 | Apple processing, distribution approval or QA |
+| `release` | Local plan or explicitly authorized, freshly reconciled ASC delivery stages | Apple review timing or storefront availability from submission alone |
+
+- `run --no-build` revalidates the last product verified by `run` against its private receipt, including the app tree digest, bundle and Mach-O platform. It does not compare source inputs or guarantee the last product matches current source. A Biner build or test that may replace the shared product invalidates the receipt. Running again restarts only the selected app and never uninstalls it. `run` and `test` may initialize a missing app manifest; `run --no-build` does not.
+- Use repeated `run --launch-arg=ARG` options only with arguments supported by the selected Debug app, such as an isolated QA fixture. Arguments are appended literally after the bundle identifier, with no shell parsing. Biner does not print their values or read launch arguments from the shared scheme. Limit: 32 arguments, each 1–512 bytes without control characters. Do not pass secrets as launch arguments.
+- `test --kind all|unit|ui` defaults to `all`. `--only <TEST-ID>` accepts a configured Xcode target, suite or case identifier and checks the executed identities. Xcode uses the selected shared scheme's Debug Test action and its default plan when configured. An empty suite, skipped-only or expected-failure-only result does not pass. Counts and an XCResult reference can be reported on native failure. The reader supports XCResult test-results schema `0.5.0`. Use the app's own StoreKit Testing or RevenueCat Test Store assertions for purchase QA, and its own primary/peer assertions for CloudKit; generic Biner reports leave those conclusions `NOT_TESTED`.
+- `logs` and `screenshot` require the chosen device to be the sole active pinned simulator. Neither boots, switches, launches, initializes configuration, or changes device settings. Logs accept `1m` through `24h` (`m`, `h`, or `d`; default `10m`) and 1–500 entries (default 50). Unified logs use an exact installed executable, or an exact app subsystem and matching executable in a prior installation on the same device. Local `.ips` attribution requires the intended bundle and device container. Source statuses mark unavailable or partial collection separately; zero reports does not prove no crash occurred.
+- `screenshot --output <PATH>` publishes a new `.png` in a canonical, owner-controlled directory. It refuses symlinks, traversal and existing names. Without `--output`, it writes to a unique private cache directory. Output is mode `0600`; an explicit location can still expose an image through backups, synchronization or Git. A device capture can contain system overlays or account information. Do not share it by default.
+- `archive` resolves the scheme's Release Archive action without any simulator inventory or peer requirement. It uses `generic/platform=iOS`, existing signing assets, and no provisioning updates. `--export` uses local `app-store-connect` export, does not change build numbers or upload, and requires a matching, unexpired App Store provisioning profile and distribution signature. A verified development-signed archive is not a distribution-signed IPA. Export failure leaves verified archive evidence intact. Unsupported or ambiguous signing, paths, archive payloads, SDKs or export formats fail closed.
+
+### New operation reports
+
+The six commands above emit one compact JSON object and LF on stdout with `--json`, including operational failures. Usage and report-write errors go to stderr. The v1 envelope is:
+
+- `schema_version`, `cli_version`, `command`, `status`, `duration_ms`, `project_path`, and `stage`.
+- `result`: a command-specific object. Unknown or unobserved fields are `null`. Simulator roles are symbolic; no machine pins are shown.
+- `diagnostics`: bounded build-style `{severity, file, line, column, message}` rows. `diagnostics_truncated` marks clipped, dropped or incomplete diagnostic evidence; `logs_truncated` marks clipped native log bytes.
+- `artifacts`: `{kind, path}` references to existing local artifacts. Logs, images, XCResults, archives and receipts are private; the report never embeds binaries. Keep raw artifacts local. Redaction of structured messages is best-effort.
+- `failure`: `null` on success, otherwise `{code, message}` with remediation.
+
+| Operation result | Status | Exit |
+| --- | --- | ---: |
+| Requested action verified, including a local-only release plan | `PASS` | 0 |
+| Runtime, policy, artifact or report-write failure | `FAIL` | 1 |
+| Invalid usage, including conflicting release flags | — | 2 |
+| Missing required evidence, native prerequisite, or pending remote processing/distribution | `BLOCKED` | 3 |
+
+`run` returns build disposition, role, product path, bundle, install/launch observations and PID. `test` returns kind, plan, native exit, counts (`passed`, `failed`, `skipped`, `expected_failures`), cases, failure snippets, source locations and attachment identifiers when available. `logs` returns timestamps, severity, category, messages, source coverage and attributed crash summaries. `screenshot` returns path, width, height, Unix capture time and `foreground_verified: false`. `archive` returns iOS identity, signing class and archive/IPA digests. `release` returns intended/observed actions, verified artifact identity/digests, QA and remote evidence flags, existing release mode, and bounded ASC readiness check IDs.
+
+Private artifacts are under the effective account's `~/Library/Caches/biner/`: `build-v1/` for Debug DerivedData, product receipts, raw build/test logs and XCResults; `screen-*` for default screenshots; `release-v1/attempt-*` for distribution logs, archives, export options, IPAs and the archive receipt; `release-v1/reconcile/` for release locks and receipts. Do not copy raw receipts or artifacts into shared reports. Biner does not purge them automatically.
+
+### Release authorization and evidence
+
+`ARCHIVE` must be the exact `xcarchive` path returned by `biner archive`; keep it with its private archive receipt at that path. Biner does not scan for an archive or accept arbitrary IPAs. The default command validates local artifacts and prints `PLANNED`; it performs no ASC requests or mutations, and does not export. The plan says when execution would first export an IPA locally.
+
+Only run the following for an owner-authorized action. These flags do not grant permission to create an app or version, change metadata/configuration, change pricing or IAP state, or sign in to any account.
+
+```sh
+# Upload and attach only; does not submit or publish.
+biner release --project /example/App --archive "$ARCHIVE" --qa-evidence "$QA" --execute --json
+
+# Upload/attach if needed and submit this version for App Review.
+biner release --project /example/App --archive "$ARCHIVE" --qa-evidence "$QA" --execute --submit --json
+
+# Request publication only for an already approved manual-release version.
+biner release --project /example/App --archive "$ARCHIVE" --qa-evidence "$QA" --execute --publish-approved --json
+```
+
+Write actions require the app's owner-only scoped `.asc/config.json` and ASC CLI **7.16.0** from a trusted absolute path outside the project. There is no Keychain, inherited token, or global account fallback. Biner reconciles the exact bundle, app ID when declared, iOS version, and authenticated bundle registration's team prefix and app relationship. If ASC does not expose both relationships or a legacy application identifier prefix differs from the team ID, it blocks rather than assuming ownership. Scoped reads use ASC's `--read-only` guard. Raw credential and ASC responses are not included in reports. No real delivery is required to test this adapter.
+
+`--qa-evidence` refers to an owner-approved, mode-`0600` JSON file at a canonical path. It is an attestation from the existing app workflow, not evidence Biner generates or a replacement for `PROJECT_CONTEXT.yaml`. Use the archive report's exact identity and digest; record references to actual source lineage, tests, visual evidence and the approved declarations/review readiness, including any required IAP readiness. A Debug run with only the same version number is not sufficient. For example, this is the shape, not a completed attestation:
+
+```json
+{
+  "schema_version": 1,
+  "identity": {"bundle_id": "example.app", "version": "1.2.3", "build_number": "42", "platform": "IOS"},
+  "archive_sha256": "<digest from the verified archive>",
+  "source_lineage": "<record identifying the source used for this archive>",
+  "simulator_tests": {"status": "PASS", "evidence": "<app workflow test evidence reference>"},
+  "visual_qa": {"status": "PASS", "evidence": "<app workflow visual evidence reference>"},
+  "privacy_and_review_requirements": {"status": "PASS", "evidence": "<approved declaration and review evidence reference>"},
+  "approved_release_mode": "manual"
+}
+```
+
+`purchase_qa` and `cloudkit_qa` use the same attestation shape and must be `PASS` when the corresponding app configuration declares applicability. Omit nonapplicable checks; `NOT_TESTED` does not substitute for an applicable check. No physical-device, TestFlight or Apple Sandbox Account requirement is introduced. Automatic and scheduled modes are `automatic` and `scheduled`. For scheduled mode, include `earliest_release_date` exactly as already approved and returned by ASC. `approved_existing_review_item_ids` can list separately approved items already staged in the exact draft. Biner never creates those items or submits an unapproved item. Keep the evidence and credentials outside Git (for example `biner-release-qa.local.json`, `.asc/config.json`, and the API key).
+
+The version-level lock serializes Biner writes. Local intent records and fresh remote reads prevent blind retries and prevent accepting a same-number build without upload provenance. Check ASC before recovery from an uncertain mutation; Biner will not clear an ambiguous intent or submit a different build. A normal resume uses the same archive, QA evidence and authorization flags. `PROCESSING` is not an attached build, `SUBMITTED`/`IN_REVIEW` is not approval, and `DISTRIBUTING` is not public availability. Apple can publish an automatic or scheduled version according to its existing settings after approval; Biner does not change those settings. An independently running ASC client or the web UI is outside Biner's lock, so avoid concurrent edits to the same version.
+
+For app workflow integration: use `run`, `test`, `logs` and `screenshot` for local QA; record only observed results. Use `archive` and a local `release` plan for a proposed delivery, then add only the flags authorized for that artifact and version.
+
+Native contract references: [Apple `.ips` crash report format](https://developer.apple.com/documentation/xcode/interpreting-the-json-format-of-a-crash-report) and the [pinned ASC CLI source and command reference](https://github.com/rorkai/App-Store-Connect-CLI/tree/7.16.0).
 
 ## Doctor usage
 
@@ -125,7 +221,7 @@ xcode_parallel_testing = false
 
 `[integrations]` accepts `app_store_connect`, `revenuecat`, `sentry`, `posthog`, `cloudflare`, `cloudkit`, and `openaso`. Omitted keys defer to canonical evidence; `true` enables checks but supplies no binding, and `false` conflicts with positive evidence. `project.yml` and Xcode remain authoritative for the actual build. Website production config remains authoritative for deployment inputs. A declaration checked against local evidence is not a fresh authenticated read. Authorization and fresh ownership verification are still required before external writes, including when using an app team or host override.
 
-Doctor and build enforce config ownership, typed v1 policy, Xcode target and available destination checks, and the one-boot limit without changing simulator state. Doctor also checks the peer if CloudKit applies. Target mutation and sequential CloudKit QA belong to future simulator automation; purchase QA, text size and parallel testing belong to test execution; TestFlight, release branches/tags and submission belong to release workflows. The present commands do not execute those workflows.
+Doctor and build enforce config ownership, typed v1 policy, Xcode target and available destination checks, and the one-boot limit without changing simulator state. Doctor also checks the peer if CloudKit applies. The simulator commands enforce their own selected-role policy without running doctor. Archive and release do not require a usable simulator or optional service checks. Biner does not create release branches or tags or distribute to TestFlight.
 
 ### Migration and initialization
 

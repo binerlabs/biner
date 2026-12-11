@@ -1,0 +1,558 @@
+use super::*;
+use crate::{archive::Platform, release_asc::Response};
+use serde_json::{Value, json};
+use std::{ffi::OsStr, fs, time::Instant};
+
+const APP: &str = "123456789";
+const VERSION: &str = "version-1";
+const UPLOAD: &str = "upload-1";
+const BUILD: &str = "build-1";
+const TEAM: &str = "TESTTEAM01";
+const BUNDLE: &str = "test.example.app";
+const DRAFT: &str = "draft-1";
+
+fn identity() -> Identity {
+    Identity {
+        bundle_id: BUNDLE.into(),
+        version: "1.2.3".into(),
+        build_number: "42".into(),
+        platform: Platform::Ios,
+    }
+}
+
+fn proof(archive_sha256: String) -> QaEvidence {
+    let passed = |evidence: &str| Attestation {
+        status: QaStatus::Pass,
+        evidence: evidence.into(),
+    };
+    QaEvidence {
+        schema_version: 1,
+        identity: identity(),
+        archive_sha256,
+        source_lineage: "fixture source receipt".into(),
+        simulator_tests: passed("fixture xcresult"),
+        visual_qa: passed("fixture approval"),
+        privacy_and_review_requirements: passed("fixture readiness"),
+        purchase_qa: None,
+        cloudkit_qa: None,
+        approved_release_mode: ReleaseType::Manual,
+        earliest_release_date: None,
+        approved_existing_review_item_ids: BTreeSet::new(),
+    }
+}
+
+struct Fake {
+    mutations: Vec<&'static str>,
+    mode: &'static str,
+    version: &'static str,
+    uploaded: bool,
+    processing: bool,
+    invalid: bool,
+    attached: Option<&'static str>,
+    draft: bool,
+    item: bool,
+    wrong_team: bool,
+    wrong_build: bool,
+    auth_error: Option<u16>,
+    missing_metadata: bool,
+    malformed: bool,
+    cancel_upload: bool,
+    unrelated_review_item: bool,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            mutations: Vec::new(),
+            mode: "MANUAL",
+            version: "PREPARE_FOR_SUBMISSION",
+            uploaded: false,
+            processing: false,
+            invalid: false,
+            attached: None,
+            draft: false,
+            item: false,
+            wrong_team: false,
+            wrong_build: false,
+            auth_error: None,
+            missing_metadata: false,
+            malformed: false,
+            cancel_upload: false,
+            unrelated_review_item: false,
+        }
+    }
+}
+
+fn linked(kind: &str, id: &str) -> Value {
+    json!({"type":kind,"id":id})
+}
+fn reply(code: i32, stdout: Value, stderr: Value) -> Response {
+    Response {
+        code,
+        stdout: serde_json::to_vec(&stdout).unwrap(),
+        stderr: serde_json::to_vec(&stderr).unwrap(),
+    }
+}
+
+impl Transport for Fake {
+    fn call(&mut self, write: bool, argv: &[&OsStr], _: Deadline) -> Outcome<Response> {
+        let args = argv.iter().map(|s| s.to_str().unwrap()).collect::<Vec<_>>();
+        let app_link = json!({"data":linked("apps", APP)});
+        let attrs_upload =
+            json!({"cfBundleShortVersionString":"1.2.3","cfBundleVersion":"42","platform":"IOS"});
+        assert_eq!(
+            write,
+            matches!(
+                &args[..],
+                ["builds", "upload", ..]
+                    | ["versions", "attach-build" | "release", ..]
+                    | ["review", "submissions-create" | "submissions-submit", ..]
+                    | ["review", "items", "add", ..]
+            )
+        );
+        assert!(!args.iter().any(|arg| {
+            [
+                "--dry-run",
+                "--reserve-only",
+                "--include-sensitive",
+                "--latest",
+            ]
+            .contains(arg)
+        }));
+        let body = match args.as_slice() {
+            ["apps", "list", "--bundle-id", BUNDLE, "--paginate"] => {
+                if let Some(http) = self.auth_error {
+                    return Ok(reply(
+                        1,
+                        Value::Null,
+                        json!({"schema_version":1,"error":{"exit_code":1,"http_status":http,"message":"Bearer fake-secret-never-reported"}}),
+                    ));
+                }
+                json!({"data":[{"type":"apps","id":APP,"attributes":{"bundleId":BUNDLE}}]})
+            }
+            ["bundle-ids", "list", "--identifier", BUNDLE, ..] => {
+                json!({"data":[{"type":"bundleIds","id":"bundle-1","attributes":{"identifier":BUNDLE,"platform":"IOS","seedId":if self.wrong_team {"OTHERTEAM1"} else {TEAM}},"relationships":{"app":app_link}}]})
+            }
+            ["versions", "list", "--app", APP, ..] => {
+                if self.malformed {
+                    return Ok(Response {
+                        code: 0,
+                        stdout: b"{".to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                json!({"data":[{"type":"appStoreVersions","id":VERSION,"attributes":{"versionString":"1.2.3","platform":"IOS","appVersionState":self.version,"releaseType":self.mode},"relationships":{"app":app_link}}]})
+            }
+            [
+                "api",
+                "GET",
+                "/v1/appStoreVersions/version-1/relationships/build",
+            ] => json!({"data":self.attached.map(|id| linked("builds", id))}),
+            ["builds", "uploads", "list", "--app", APP, ..] => {
+                if self.uploaded {
+                    json!({"data":[{"type":"buildUploads","id":UPLOAD,"attributes":attrs_upload}]})
+                } else {
+                    json!({"data":[]})
+                }
+            }
+            ["builds", "list", "--app", APP, ..] => {
+                if self.uploaded && !self.processing {
+                    json!({"data":[{"type":"builds","id":if self.wrong_build {"other-build"} else {BUILD},"attributes":{"version":"42","processingState":"VALID","expired":false}}]})
+                } else {
+                    json!({"data":[]})
+                }
+            }
+            [
+                "api",
+                "GET",
+                "/v1/buildUploads/upload-1",
+                "--query",
+                "include=build",
+            ] => {
+                assert!(self.uploaded);
+                let mut attributes = attrs_upload;
+                attributes["state"] = json!({"state":if self.invalid {"FAILED"} else if self.processing {"PROCESSING"} else {"COMPLETE"}});
+                json!({"data":{"type":"buildUploads","id":UPLOAD,"attributes":attributes,"relationships":{"build":{"data":(!self.processing && !self.invalid).then(|| linked("builds",BUILD))}}}})
+            }
+            [
+                "validate",
+                "--app",
+                APP,
+                "--version-id",
+                VERSION,
+                "--platform",
+                "IOS",
+                "--strict",
+                "--ipa",
+                _,
+            ] => {
+                let mut checks = Vec::new();
+                if self.attached.is_none() {
+                    checks.push(json!({"id":"build.required.missing","severity":"error"}));
+                }
+                if self.missing_metadata {
+                    checks.push(json!({"id":"metadata.privacy_policy.missing","severity":"error"}));
+                }
+                return Ok(reply(
+                    i32::from(!checks.is_empty()),
+                    json!({"appId":APP,"versionId":VERSION,"versionString":"1.2.3","platform":"IOS","strict":true,"summary":{"errors":checks.len(),"warnings":0,"blocking":checks.len()},"checks":checks}),
+                    Value::Null,
+                ));
+            }
+            [
+                "builds",
+                "upload",
+                "--app",
+                APP,
+                "--version",
+                "1.2.3",
+                "--build-number",
+                "42",
+                "--platform",
+                "IOS",
+                "--if-exists",
+                "fail",
+                "--ipa",
+                _,
+            ] => {
+                assert!(!self.uploaded);
+                self.mutations.push("upload");
+                self.uploaded = true;
+                if self.cancel_upload {
+                    return Err(Failed::new(
+                        "cancelled",
+                        "Fixture cancellation after request transmission.",
+                    ));
+                }
+                json!({"uploadId":UPLOAD})
+            }
+            [
+                "versions",
+                "attach-build",
+                "--version-id",
+                VERSION,
+                "--build-id",
+                BUILD,
+            ] => {
+                assert!(self.uploaded && !self.processing && self.attached.is_none());
+                self.mutations.push("attach");
+                self.attached = Some(BUILD);
+                json!({})
+            }
+            ["review", "submissions-list", "--app", APP, ..] => {
+                if self.draft {
+                    json!({"data":[{"type":"reviewSubmissions","id":DRAFT,"attributes":{"platform":"IOS","state":"READY_FOR_REVIEW"},"relationships":{"app":app_link,"appStoreVersionForReview":{"data":self.item.then(|| linked("appStoreVersions",VERSION))}}}]})
+                } else {
+                    json!({"data":[]})
+                }
+            }
+            [
+                "review",
+                "submissions-create",
+                "--app",
+                APP,
+                "--platform",
+                "IOS",
+            ] => {
+                assert!(!self.draft);
+                self.mutations.push("create_draft");
+                self.draft = true;
+                json!({"data":linked("reviewSubmissions",DRAFT)})
+            }
+            ["review", "items", "list", "--submission", DRAFT, ..] => {
+                let mut data = Vec::new();
+                if self.item {
+                    data.push(json!({"type":"reviewSubmissionItems","id":"item-1","relationships":{"appStoreVersion":{"data":linked("appStoreVersions",VERSION)}}}));
+                }
+                if self.unrelated_review_item {
+                    data.push(linked("reviewSubmissionItems", "foreign-item"));
+                }
+                json!({"data":data})
+            }
+            [
+                "review",
+                "items",
+                "add",
+                "--submission",
+                DRAFT,
+                "--item-type",
+                "appStoreVersions",
+                "--item-id",
+                VERSION,
+            ] => {
+                assert!(self.draft && !self.item);
+                self.mutations.push("add_item");
+                self.item = true;
+                json!({})
+            }
+            ["review", "submissions-submit", "--id", DRAFT, "--confirm"] => {
+                assert!(self.draft && self.item && self.attached == Some(BUILD));
+                self.mutations.push("submit");
+                self.version = "WAITING_FOR_REVIEW";
+                json!({})
+            }
+            ["versions", "release", "--version-id", VERSION, "--confirm"] => {
+                assert!(
+                    self.version == "PENDING_DEVELOPER_RELEASE"
+                        && self.mode == "MANUAL"
+                        && self.attached == Some(BUILD)
+                );
+                self.mutations.push("publish");
+                self.version = "READY_FOR_DISTRIBUTION";
+                json!({})
+            }
+            _ => panic!("unexpected ASC invocation: {args:?}"),
+        };
+        Ok(reply(0, body, Value::Null))
+    }
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    ipa: PathBuf,
+    journal: PathBuf,
+    digest: String,
+    qa: QaEvidence,
+    asc: Asc<Fake>,
+}
+
+fn deadline() -> Deadline {
+    Deadline(Instant::now() + Duration::from_secs(5))
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("App.xcarchive");
+        let payload = archive.join("Products/Applications/Fixture.app");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("Info.plist"), b"fixture app metadata").unwrap();
+        let metadata = json!({"ApplicationProperties":{"CFBundleIdentifier":BUNDLE,
+            "CFBundleShortVersionString":"1.2.3","CFBundleVersion":"42","Team":TEAM,
+            "ApplicationPath":"Applications/Fixture.app","SigningIdentity":"Apple Distribution: Fixture"}});
+        fs::write(
+            archive.join("Info.plist"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let properties = &metadata["ApplicationProperties"];
+        let (app, _) = archive::archive_payload(&archive, properties, &identity(), TEAM).unwrap();
+        assert_eq!(app, payload);
+        assert!(archive::archive_payload(&archive, properties, &identity(), "WRONGTEAM1").is_err());
+        let digest = archive_fs::digest_tree(&archive, deadline()).unwrap();
+        let qa = proof(digest.clone());
+        qa.verify(&identity(), &digest, false, false).unwrap();
+        let ipa = tmp.path().join("App.ipa");
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(fs::File::create(&ipa).unwrap());
+            zip.start_file(
+                "Payload/Fixture.app/Info.plist",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"fixture app metadata").unwrap();
+            zip.finish().unwrap();
+        }
+        let stage = tmp.path().join("inspected");
+        fs::create_dir(&stage).unwrap();
+        let decoded = archive_fs::unpack_app(&ipa, &stage, deadline()).unwrap();
+        assert_eq!(
+            fs::read(decoded.join("Info.plist")).unwrap(),
+            fs::read(app.join("Info.plist")).unwrap()
+        );
+        let digest = archive_fs::digest_file(&ipa, deadline()).unwrap();
+        let journal = tmp.path().join("journal.json");
+        Self {
+            _tmp: tmp,
+            ipa,
+            journal,
+            digest,
+            qa,
+            asc: Asc(Fake::default()),
+        }
+    }
+
+    fn drive(&mut self, mode: Mode) -> (Outcome, &'static str) {
+        let id = identity();
+        let journal = Journal::open(self.journal.clone(), APP, VERSION, &id, &self.digest).unwrap();
+        let mut engine = Engine {
+            asc: &mut self.asc,
+            app: APP,
+            identity: &id,
+            ipa: &self.ipa,
+            qa: &self.qa,
+            journal,
+            expected_version: VERSION.into(),
+            deadline: deadline(),
+            poll_interval: Duration::ZERO,
+        };
+        let mut report = Report::new("release");
+        let outcome = engine.reconcile(mode, &mut report);
+        (outcome, report.stage)
+    }
+}
+
+fn code(result: Outcome) -> String {
+    serde_json::to_value(result.unwrap_err()).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn delivery_resumes_without_replaying_upload_attach_submit_or_publish() {
+    let mut f = Fixture::new();
+    assert!(f.drive(Mode::Plan).0.is_ok());
+    assert!(!f.journal.exists() && f.asc.0.mutations.is_empty());
+    assert_eq!(
+        f.asc
+            .bind_app(&identity(), Some(APP), TEAM, deadline())
+            .unwrap(),
+        APP
+    );
+    f.asc.0.processing = true;
+    let (result, stage) = f.drive(Mode::Attach);
+    assert_eq!(stage, "PROCESSING");
+    assert_eq!(code(result), "asc_processing");
+    assert_eq!(f.asc.0.mutations, ["upload"]);
+    f.asc.0.processing = false;
+    let (result, stage) = f.drive(Mode::Attach);
+    result.unwrap();
+    assert_eq!(stage, "BUILD_ATTACHED");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+    let (result, stage) = f.drive(Mode::Submit);
+    result.unwrap();
+    assert_eq!(stage, "SUBMITTED");
+    assert!(f.drive(Mode::Submit).0.is_ok());
+    assert_eq!(
+        f.asc.0.mutations,
+        ["upload", "attach", "create_draft", "add_item", "submit"]
+    );
+    assert_eq!(code(f.drive(Mode::Publish).0), "manual_release_not_ready");
+    f.asc.0.version = "PENDING_DEVELOPER_RELEASE";
+    let (result, stage) = f.drive(Mode::Publish);
+    result.unwrap();
+    assert_eq!(stage, "RELEASED");
+    assert!(f.drive(Mode::Publish).0.is_ok());
+    assert_eq!(
+        f.asc.0.mutations,
+        [
+            "upload",
+            "attach",
+            "create_draft",
+            "add_item",
+            "submit",
+            "publish"
+        ]
+    );
+}
+
+#[test]
+fn rejections_and_uncertain_uploads_never_schedule_another_write() {
+    let mut f = Fixture::new();
+    f.asc.0.missing_metadata = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    assert!(f.asc.0.mutations.is_empty());
+    f.asc.0.missing_metadata = false;
+    f.asc.0.malformed = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_evidence_unverified");
+    f.asc.0.malformed = false;
+    f.asc.0.cancel_upload = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "cancelled");
+    assert_eq!(code(f.drive(Mode::Attach).0), "upload_provenance_ambiguous");
+    assert_eq!(f.asc.0.mutations, ["upload"]);
+}
+
+#[test]
+fn provenance_mode_and_review_items_must_match_before_writes() {
+    let mut f = Fixture::new();
+    f.asc.0.mode = "AFTER_APPROVAL";
+    assert_eq!(code(f.drive(Mode::Submit).0), "release_mode_conflict");
+    f.asc.0.mode = "MANUAL";
+    f.asc.0.uploaded = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "upload_provenance_ambiguous");
+    f.asc.0.uploaded = false;
+    fs::write(&f.ipa, "substitute").unwrap();
+    assert_eq!(code(f.drive(Mode::Submit).0), "artifact_integrity");
+    assert!(f.asc.0.mutations.is_empty());
+    f.digest = archive_fs::digest_file(&f.ipa, deadline()).unwrap();
+    f.asc.0.processing = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_processing");
+    f.asc.0.processing = false;
+    f.asc.0.invalid = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_build_invalid");
+    f.asc.0.invalid = false;
+    f.asc.0.wrong_build = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "upload_provenance_ambiguous");
+    f.asc.0.wrong_build = false;
+    f.asc.0.attached = Some("different-build");
+    assert_eq!(
+        code(f.drive(Mode::Attach).0),
+        "asc_build_attachment_conflict"
+    );
+    f.asc.0.attached = Some(BUILD);
+    f.asc.0.draft = true;
+    f.asc.0.unrelated_review_item = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_review_items_conflict");
+    assert_eq!(f.asc.0.mutations, ["upload"]);
+    assert!(
+        f.qa.verify(&identity(), "wrong-digest", false, false)
+            .is_err()
+    );
+    f.qa.visual_qa.status = QaStatus::Fail;
+    assert!(
+        f.qa.verify(&identity(), &f.qa.archive_sha256, false, false)
+            .is_err()
+    );
+    f.qa.visual_qa.status = QaStatus::Pass;
+    assert!(
+        f.qa.verify(&identity(), &f.qa.archive_sha256, true, true)
+            .is_err()
+    );
+}
+
+#[test]
+fn read_auth_failures_never_expose_raw_error_bodies_or_authorize_writes() {
+    let mut f = Fixture::new();
+    for (http, expected) in [
+        (401, "asc_authentication_failed"),
+        (403, "asc_access_denied"),
+        (429, "asc_rate_limited"),
+    ] {
+        f.asc.0.auth_error = Some(http);
+        let result = f
+            .asc
+            .bind_app(&identity(), Some(APP), TEAM, deadline())
+            .unwrap_err();
+        let rendered = serde_json::to_string(&result).unwrap();
+        assert!(rendered.contains(expected));
+        assert!(!rendered.contains("fake-secret"));
+    }
+    f.asc.0.auth_error = None;
+    assert!(
+        f.asc
+            .bind_app(&identity(), Some("987654321"), TEAM, deadline())
+            .is_err()
+    );
+    f.asc.0.wrong_team = true;
+    assert!(
+        f.asc
+            .bind_app(&identity(), Some(APP), TEAM, deadline())
+            .is_err()
+    );
+    assert!(f.asc.0.mutations.is_empty());
+}
+
+#[test]
+fn same_version_lock_refuses_an_independent_writer() {
+    let f = Fixture::new();
+    let lock = f.journal.with_extension("lock");
+    let first = build::exclusive_lock(&lock).unwrap_or_else(|_| panic!("fixture lock"));
+    assert!(matches!(
+        build::exclusive_lock(&lock),
+        Err(build::CacheError::Busy)
+    ));
+    drop(first);
+    assert!(build::exclusive_lock(&lock).is_ok());
+}

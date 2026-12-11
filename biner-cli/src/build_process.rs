@@ -130,10 +130,32 @@ pub(crate) fn command(executable: &Path, developer: &Path, home: &Path) -> Comma
 }
 
 pub(crate) fn execute(
+    cmd: Command,
+    timeout: Duration,
+    log: impl Write,
+    evidence: &mut Evidence,
+) -> Execution {
+    let mut log_truncated = false;
+    let mut streams_closed = 0;
+    let run = observe(cmd, timeout, log, &mut log_truncated, |stream, bytes| {
+        if let Some(bytes) = bytes {
+            evidence.ingest(stream, bytes);
+        } else {
+            streams_closed += 1;
+            evidence.eof(stream);
+        }
+    });
+    evidence.log_truncated |= log_truncated;
+    evidence.diagnostics_truncated |= run.status.is_some() && streams_closed != 2;
+    run
+}
+
+pub(crate) fn observe(
     mut cmd: Command,
     timeout: Duration,
     mut log: impl Write,
-    evidence: &mut Evidence,
+    log_truncated: &mut bool,
+    mut observe: impl FnMut(Stream, Option<&[u8]>),
 ) -> Execution {
     let not_started = |code| Execution {
         status: None,
@@ -161,10 +183,15 @@ pub(crate) fn execute(
         stdout.as_mut().map(|p| p as &mut dyn Pipe),
         stderr.as_mut().map(|p| p as &mut dyn Pipe),
     ];
-    let mut failure = receive(&mut pipes, child.id(), deadline, &mut log, evidence).err();
-    if pipes.iter().any(Option::is_some) {
-        evidence.diagnostics_truncated = true;
-    }
+    let mut failure = receive(
+        &mut pipes,
+        child.id(),
+        deadline,
+        &mut log,
+        log_truncated,
+        &mut observe,
+    )
+    .err();
     drop((stdout, stderr));
     let (status, cleanup_failed) = guard.cleanup();
     let flush_failed = log.flush().is_err();
@@ -186,7 +213,8 @@ fn receive(
     pid: u32,
     deadline: Instant,
     log: &mut impl Write,
-    evidence: &mut Evidence,
+    log_truncated: &mut bool,
+    observe: &mut impl FnMut(Stream, Option<&[u8]>),
 ) -> Result<(), FailureCode> {
     let mut log_left = LOG_LIMIT;
     let mut buf = [0; 16 * 1024];
@@ -234,17 +262,17 @@ fn receive(
             match reader.read(&mut buf) {
                 Ok(0) => {
                     *pipe = None;
-                    evidence.eof(stream);
+                    observe(stream, None);
                 }
                 Ok(n) => {
                     let saved = n.min(log_left);
-                    evidence.log_truncated |= saved < n;
+                    *log_truncated |= saved < n;
                     if saved != 0 {
                         log.write_all(&buf[..saved])
                             .map_err(|_| FailureCode::IoError)?;
                         log_left -= saved;
                     }
-                    evidence.ingest(stream, &buf[..n]);
+                    observe(stream, Some(&buf[..n]));
                 }
                 Err(e)
                     if matches!(
