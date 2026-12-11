@@ -22,6 +22,35 @@ const PRIMARY: &str = "abcdefab-cdef-1234-8abc-0123456789ab";
 const PEER: &str = "22222222-2222-2222-2222-222222222222";
 const RUNTIME: &str = "com.apple.CoreSimulator.SimRuntime.iOS-27-0";
 const HARNESS_ROOT: &str = "BINER_UNIT_BUILD_FIXTURE_ROOT";
+const PRIVATE: &str = "PRIVATE_BUILD_FIXTURE_SELECTOR";
+const MIGRATED_APP: &str = r#"schema_version = 1
+scope = "app"
+
+[integrations]
+app_store_connect = true
+revenuecat = true
+sentry = true
+"#;
+const STUDIO_TOML: &str = r#"schema_version = 1
+scope = "studio"
+
+[studio]
+physical_device_policy = "simulator_only"
+manual_owner_app_testing = false
+purchase_qa_mode = "account_free_simulator"
+apple_sandbox_purchase_testing = "opt_in_only"
+sandbox_apple_account_required = false
+mandatory_testflight_distribution = false
+simulator_limitations_policy = "standing_owner_accepted_not_tested"
+local_target_mode = "simulator"
+routine_max_booted_simulators = 1
+icloud_pair_max_booted_simulators = 1
+allowed_local_simulators = "pinned_pair_only"
+simulator_runtime_policy = "existing_installed_runtimes_only"
+routine_mobile_text_size = "default"
+routine_accessibility_size_matrix = false
+xcode_parallel_testing = false
+"#;
 const PROJECT_SETTINGS: &str = r#"
     SDKROOT = iphoneos;
     SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -149,6 +178,32 @@ exec /usr/bin/plutil "$@""#,
                 "# Fixture\n```yaml\nstudio:\n{primary}  icloud_peer_simulator_udid: {PEER}\napp:\n  bundle_id: com.fixture.app\n{app}```\n"
             ),
         );
+    }
+
+    fn migrated(&self) -> String {
+        write(
+            &self.root.join("AGENTS.md"),
+            "# Project instructions only\n",
+        );
+        write(&self.root.join("biner.toml"), MIGRATED_APP);
+        write(&self.base.join("biner.toml"), STUDIO_TOML);
+        let machine = format!(
+            r#"schema_version = 1
+scope = "local"
+
+[machine]
+primary_simulator_name = "{PRIVATE}_primary"
+primary_simulator_udid = "{PRIMARY}"
+icloud_peer_simulator_name = "{PRIVATE}_peer"
+icloud_peer_simulator_udid = "{PEER}"
+cloudflare_account_label = "{PRIVATE}_account"
+shared_env_file = "{PRIVATE}.envrc"
+"#
+        );
+        let local = self.base.join("biner.local.toml");
+        write(&local, &machine);
+        chmod(&local, 0o600);
+        machine
     }
 
     fn pbx(&self, project_settings: &str, target_settings: &str) {
@@ -474,12 +529,26 @@ fn device(udid: &str, state: &str) -> Value {
 }
 
 fn pass(report: &Value) {
+    pass_with_destination(report, Some(PRIMARY));
+}
+
+fn pass_with_destination(report: &Value, destination: Option<&str>) {
     assert_eq!(report["status"], "PASS", "{report}");
     assert_eq!(report["failure"], Value::Null);
     assert_eq!(report["xcodebuild_exit_code"], 0);
     assert_eq!(report["scheme"], SCHEME);
     assert_eq!(report["configuration"], "Debug");
-    assert_eq!(report["destination_udid"], PRIMARY);
+    assert_eq!(report["destination_udid"], json!(destination));
+}
+
+fn reject_private_output(report: &Value) {
+    let output = report.to_string().to_ascii_lowercase();
+    for selector in [PRIVATE, PRIMARY, PEER] {
+        assert!(
+            !output.contains(&selector.to_ascii_lowercase()),
+            "build leaked a private selector"
+        );
+    }
 }
 
 fn report_path<'a>(report: &'a Value, key: &str) -> &'a Path {
@@ -666,6 +735,227 @@ fn explicit_directory_project_and_workspace_variants() {
     assert_eq!(report_path(&report, "project_path"), f.root);
     assert_args(&f, &report, "-workspace", &embedded);
     assert_eq!(f.spawns(), 5);
+}
+
+#[test]
+fn migrated_builds_use_verified_local_destination_without_remote_inputs() {
+    let (_temp, f) = Fixture::new();
+    let machine = f.migrated();
+    write(&f.root.join("project.yml"), GEN);
+    let sourced = f.base.join("unexpected-env-execution");
+    let shared_env = f.base.join(format!("{PRIVATE}.envrc"));
+    write(
+        &shared_env,
+        format!("printf unexpected > {}\n", shell_path(&sourced)),
+    );
+    chmod(&shared_env, 0o600);
+    f.product(&format!(
+        "printf 'warning: native destination %s\\n' '{}'",
+        PRIMARY.to_ascii_uppercase()
+    ));
+
+    let before = snapshot(&f.root);
+    let implicit = f.run(None);
+    pass_with_destination(&implicit, None);
+    assert_args(&f, &implicit, "-project", &f.bundle);
+    assert_eq!(implicit["warning_count"], 1);
+    assert!(
+        implicit["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("native destination"),
+        "{implicit}"
+    );
+    reject_private_output(&implicit);
+    assert_eq!(snapshot(&f.root), before);
+
+    let workspace = f.root.join("Outer.xcworkspace");
+    f.workspace(
+        &workspace,
+        &format!(r#"<FileRef location="group:{BUNDLE}"/>"#),
+    );
+    write(
+        &f.root.join("biner.toml"),
+        format!(
+            r#"{MIGRATED_APP}
+[app]
+bundle_id = "com.fixture.app"
+xcode_project_or_workspace = "Outer.xcworkspace"
+scheme = "{SCHEME}"
+app_target = "{TARGET}"
+deployment_target = "18"
+supported_platforms = ["iphoneos", "iphonesimulator"]
+"#
+        ),
+    );
+    let before = snapshot(&f.root);
+    let explicit = f.run(Some(&workspace));
+    pass_with_destination(&explicit, None);
+    assert_args(&f, &explicit, "-workspace", &workspace);
+    reject_private_output(&explicit);
+    assert_eq!(snapshot(&f.root), before);
+    assert_eq!(f.spawns(), 2);
+    assert_eq!(
+        fs::read_to_string(f.probe_log()).unwrap(),
+        "select\nlist\narch\nselect\nlist\narch\n"
+    );
+    assert!(!sourced.exists());
+    assert_eq!(
+        fs::read_to_string(f.base.join("biner.toml")).unwrap(),
+        STUDIO_TOML,
+    );
+    let local = f.base.join("biner.local.toml");
+    assert_eq!(fs::read_to_string(&local).unwrap(), machine);
+    assert_eq!(fs::metadata(&local).unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn migrated_build_rejects_invalid_scopes_policy_and_machine_files() {
+    let (_temp, f) = Fixture::new();
+    let machine = f.migrated();
+    let app = f.root.join("biner.toml");
+    let studio = f.base.join("biner.toml");
+    let local = f.base.join("biner.local.toml");
+    let reject = |case: &str| {
+        let report = f.run(None);
+        assert_eq!(report["status"], "FAIL", "{case}: {report}");
+        assert_eq!(
+            report["failure"]["code"],
+            json!(FailureCode::InvalidProject),
+            "{case}: {report}"
+        );
+        assert!(report["scheme"].is_null(), "{case}: {report}");
+        reject_private_output(&report);
+    };
+
+    let mut host = f.host();
+    host.cwd = f.base.clone();
+    f.reject(
+        &run_fixture(&host, None),
+        FailureCode::InvalidProject,
+        Before::Scope,
+        "Run biner build from",
+    );
+
+    for bad in [
+        MIGRATED_APP.replace("schema_version = 1\n", ""),
+        MIGRATED_APP.replace("schema_version = 1", "schema_version = 2"),
+        MIGRATED_APP.replace("schema_version = 1", "schema_version = \"1\""),
+        MIGRATED_APP.replace(
+            "schema_version = 1",
+            "schema_version = 1\nschema_version = 1",
+        ),
+        MIGRATED_APP.replace("scope = \"app\"", "scope = \"unknown\""),
+        STUDIO_TOML.to_owned(),
+        machine.clone(),
+        format!("{MIGRATED_APP}\n[app]\nunknown_pin = \"{PRIVATE}\"\n"),
+        format!("{MIGRATED_APP}\n[app]\nasc_app_id = 12345\n"),
+        format!("{MIGRATED_APP}\n[app]\nxcode_project_or_workspace = \"../{PRIVATE}.xcodeproj\"\n"),
+        format!("{MIGRATED_APP}\n[app]\nphysical_device_policy = \"allow_devices\"\n"),
+        MIGRATED_APP.replace("sentry = true", "sentry = \"yes\""),
+    ] {
+        write(&app, &bad);
+        let before = snapshot(&f.root);
+        reject("invalid app manifest");
+        assert_eq!(snapshot(&f.root), before);
+    }
+    write(&app, MIGRATED_APP);
+
+    for policy in STUDIO_TOML.split_once("[studio]\n").unwrap().1.lines() {
+        let (key, value) = policy.split_once(" = ").unwrap();
+        let weaker = match value {
+            "false" => "true",
+            "1" => "2",
+            _ => "\"unrestricted\"",
+        };
+        for bad in [
+            STUDIO_TOML.replace(&format!("{policy}\n"), ""),
+            STUDIO_TOML.replace(policy, &format!("{key} = {weaker}")),
+        ] {
+            write(&studio, &bad);
+            reject(key);
+            assert_eq!(fs::read_to_string(&studio).unwrap(), bad);
+        }
+    }
+    write(&studio, STUDIO_TOML);
+
+    for bad in [
+        machine.replace("scope = \"local\"", "scope = \"studio\""),
+        machine.replace("schema_version = 1", "schema_version = 2"),
+        machine.replace(PEER, &PRIMARY.to_ascii_uppercase()),
+        machine.replace(PRIMARY, PRIVATE),
+        machine.replace(PEER, PRIVATE),
+        format!("{machine}\napple_development_team = \"AB12CD34EF\"\n"),
+        machine.replace(".envrc\"", "/../escape.envrc\""),
+    ] {
+        write(&local, &bad);
+        reject("invalid machine manifest");
+        assert_eq!(fs::read_to_string(&local).unwrap(), bad);
+    }
+    write(&local, &machine);
+    chmod(&local, 0o640);
+    reject("machine manifest readable by group");
+    assert_eq!(fs::metadata(&local).unwrap().mode() & 0o777, 0o640);
+    fs::remove_file(&local).unwrap();
+    reject("machine manifest missing");
+    assert!(!local.exists());
+
+    let outside = f.base.join(PRIVATE);
+    write(&outside, &machine);
+    chmod(&outside, 0o600);
+    symlink(&outside, &local).unwrap();
+    reject("symlinked machine manifest");
+    assert_eq!(fs::read_link(&local).unwrap(), outside);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), machine);
+
+    assert_eq!(f.spawns(), 0);
+    assert!(!f.probe_log().exists());
+    assert!(!f.home.join("Library").exists());
+}
+
+#[test]
+fn migrated_build_inventory_enforces_exact_pin_and_host_wide_boot_limit() {
+    let (_temp, f) = Fixture::new();
+    f.migrated();
+    let before = snapshot(&f.root);
+    let mut named_decoy = device(PEER, "Shutdown");
+    named_decoy["name"] = json!(format!("{PRIVATE}_primary"));
+    f.sim(&inventory(
+        vec![named_decoy],
+        vec![runtime("27.0", "arm64")],
+    ));
+    let report = f.run(None);
+    f.reject(
+        &report,
+        FailureCode::DestinationUnavailable,
+        Before::Destination,
+        "pinned simulator was not found",
+    );
+    reject_private_output(&report);
+
+    let other_runtime = "com.apple.CoreSimulator.SimRuntime.iOS-28-0";
+    let mut other = runtime("28.0", "arm64");
+    other["identifier"] = json!(other_runtime);
+    let mut data = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64"), other],
+    );
+    data["devices"][other_runtime] =
+        json!([device("33333333-3333-3333-3333-333333333333", "Booted")]);
+    f.sim(&data);
+    let report = f.run(None);
+    f.reject(
+        &report,
+        FailureCode::DestinationUnavailable,
+        Before::Destination,
+        "host-wide limit is one",
+    );
+    reject_private_output(&report);
+    assert_eq!(
+        fs::read_to_string(f.probe_log()).unwrap(),
+        "select\nlist\narch\nselect\nlist\n"
+    );
+    assert_eq!(snapshot(&f.root), before);
 }
 
 #[test]
@@ -926,7 +1216,7 @@ fn rejects_invalid_documents_and_never_clobbers_project_configuration() {
         &f.run(None),
         FailureCode::InvalidProject,
         Before::Selection,
-        "Fix invalid AGENTS.md",
+        "Fix invalid PROJECT_CONTEXT.yaml",
     );
 }
 

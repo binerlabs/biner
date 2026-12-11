@@ -20,6 +20,126 @@ const REDACT: &str = "SECRET_FIXTURE_REDACT_ME";
 const PLATFORM: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-17";
 const RUNTIME: &str = "com.apple.CoreSimulator.SimRuntime.iOS-27-0";
 const OTHER: &str = "com.apple.CoreSimulator.SimRuntime.iOS-28-0";
+const STUDIO_TOML: &str = r#"schema_version = 1
+scope = "studio"
+
+[studio]
+rules_file = "AGENTS.md"
+workflow_file = "indiehacker.md"
+domain = "example.test"
+bundle_id_prefix = "com.fixture"
+apple_development_team = "AB12CD34EF"
+primary_research_storefront = "us"
+sentry_org = "fixture-org"
+posthog_host = "https://posthog.example.test"
+cloudflare_zone = "example.test"
+physical_device_policy = "simulator_only"
+manual_owner_app_testing = false
+purchase_qa_mode = "account_free_simulator"
+apple_sandbox_purchase_testing = "opt_in_only"
+sandbox_apple_account_required = false
+mandatory_testflight_distribution = false
+simulator_limitations_policy = "standing_owner_accepted_not_tested"
+local_target_mode = "simulator"
+routine_max_booted_simulators = 1
+icloud_pair_max_booted_simulators = 1
+allowed_local_simulators = "pinned_pair_only"
+simulator_runtime_policy = "existing_installed_runtimes_only"
+routine_mobile_text_size = "default"
+routine_accessibility_size_matrix = false
+xcode_parallel_testing = false
+preferred_release_branch = "main"
+preferred_release_tag_prefix = "v"
+"#;
+const APP_TOML: &str = r#"schema_version = 1
+scope = "app"
+
+[app]
+name = "App"
+slug = "fixture"
+bundle_id = "com.fixture.app"
+sku = "FIXTURE"
+xcode_project_or_workspace = "Outer.xcworkspace"
+scheme = "App"
+app_target = "Main"
+deployment_target = "17.0"
+supported_platforms = ["iphoneos", "iphonesimulator"]
+primary_locale = "en-US"
+asc_app_id = "12345"
+apple_team_override = "AB12CD34EF"
+cloudkit_container_id = "iCloud.com.fixture.app"
+revenuecat_project_id = "projFixture"
+revenuecat_apple_app_id = "appFixture"
+revenuecat_entitlement_ids = ["premium"]
+revenuecat_offering_ids = ["default"]
+asc_subscription_group_ids = ["23678"]
+asc_store_product_ids = ["com.fixture.app.premium"]
+asc_iap_resource_ids = ["38456"]
+revenuecat_product_ids = ["prodFixture"]
+revenuecat_package_ids = ["pkgeFixture"]
+internal_testflight_group_id = "44444444-4444-4444-4444-444444444444"
+sentry_project_slug = "fixture-app"
+sentry_project_id = "56789"
+posthog_org_id = "55555555-5555-5555-5555-555555555555"
+posthog_project_id = "67890"
+posthog_host_override = "https://posthog.example.test"
+cloudflare_account_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cloudflare_zone_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+cloudflare_worker_name = "fixture-worker"
+website_url = "https://example.test"
+public_contact_email = "support@example.test"
+github_repo = "fixture-org/fixture"
+
+[integrations]
+revenuecat = true
+openaso = false
+"#;
+const MIGRATED_CONTEXT: &str = "\
+project: App
+slug: fixture
+bundle_id: com.fixture.app
+minimum_ios: '17'
+urls:
+  home: https://example.test
+  support_email: support@example.test
+services:
+  app_store_connect:
+    app_id: '12345'
+    sku: FIXTURE
+    lifetime_iap:
+      product_id: com.fixture.app.premium
+      resource_id: '38456'
+    testflight:
+      group_id: '44444444-4444-4444-4444-444444444444'
+  revenuecat:
+    project: projFixture
+    app_store_app: appFixture
+    product_id: prodFixture
+    offering_id: default
+    entitlement_id: premium
+    package_id: pkgeFixture
+";
+
+fn machine_toml(primary: &str) -> String {
+    format!(
+        r#"schema_version = 1
+scope = "local"
+
+[machine]
+cloudflare_account_label = "{REDACT}_account"
+shared_env_file = "{REDACT}_shared.envrc"
+app_secrets_backup_root = "~/{REDACT}_backups"
+asc_private_key_path = "~/{REDACT}_asc.p8"
+apple_iap_key_path = "~/{REDACT}_iap.p8"
+primary_simulator_name = "{REDACT}_primary"
+primary_simulator_udid = "{primary}"
+icloud_peer_simulator_name = "{REDACT}_peer"
+icloud_peer_simulator_udid = "{PEER}"
+icloud_pair_account = "{REDACT}@example.test"
+development_memory_budget_gb = 16
+"#
+    )
+}
 
 struct Fixture {
     _temp: TempDir,
@@ -389,6 +509,263 @@ fn explicit_and_implicit_project_selection_and_config_generation() {
         assert!(bad["scope"]["project_path"].is_null());
         check(&bad, "project.root", "FAIL", true);
         assert!(!path.join("biner.toml").exists());
+    }
+}
+
+#[test]
+fn migrated_discovery_resolves_nearest_studio_without_yaml_or_sibling_defaults() {
+    let mut f = Fixture::new();
+    let studio = f.base.join("division");
+    f.project = studio.join("app");
+    f.app();
+    f.file("AGENTS.md", "# Project instructions only\n");
+    f.file(".git", "fixture boundary");
+    f.file("Sources/Nested/Main.swift", "// fixture");
+    let outer_local = f.base.join("biner.local.toml");
+    write(&f.base.join("biner.toml"), STUDIO_TOML);
+    write(
+        &outer_local,
+        &machine_toml("33333333-3333-3333-3333-333333333333"),
+    );
+    chmod(&outer_local, 0o600);
+    let local = studio.join("biner.local.toml");
+    write(&studio.join("biner.toml"), STUDIO_TOML);
+    write(&local, &machine_toml(PRIMARY));
+    chmod(&local, 0o600);
+
+    let before = snapshot(&studio);
+    let environment = f
+        .cmd()
+        .args(["doctor", "--json"])
+        .current_dir(&studio)
+        .output()
+        .unwrap();
+    let doc = report(&environment);
+    assert_eq!(doc["scope"]["kind"], "environment");
+    assert!(doc["scope"]["project_path"].is_null());
+    check(&doc, "simulators.primary", "NOT_CHECKED", false);
+    assert_eq!(snapshot(&studio), before);
+
+    let nested = f
+        .cmd()
+        .args(["doctor", "--json"])
+        .current_dir(f.project.join("Sources/Nested"))
+        .output()
+        .unwrap();
+    assert_eq!(exit(&nested), 0);
+    let doc = report(&nested);
+    assert_eq!(doc["scope"]["project_path"], f.project.to_str().unwrap());
+    check(&doc, "project.config", "PASS", true);
+    check(&doc, "project.identity", "PASS", true);
+    check(&doc, "simulators.primary", "PASS", true);
+    let mut after = snapshot(&studio);
+    let (contents, mode) = after.remove(Path::new("app/biner.toml")).unwrap();
+    assert_eq!(mode & 0o777, 0o600);
+    let manifest: toml::Table = toml::from_str(std::str::from_utf8(&contents).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"].as_integer(), Some(1));
+    assert_eq!(manifest["scope"].as_str(), Some("app"));
+    assert_eq!(after, before);
+
+    write(
+        &local,
+        &machine_toml(PRIMARY).replace(&format!("primary_simulator_udid = \"{PRIMARY}\"\n"), ""),
+    );
+    let no_primary = f.project(false, &[]);
+    assert_eq!(exit(&no_primary), 3);
+    let doc = report(&no_primary);
+    check(&doc, "project.config", "PASS", true);
+    check(&doc, "simulators.primary", "UNKNOWN", true);
+
+    fs::remove_file(&local).unwrap();
+    let missing = f.project(false, &[]);
+    assert_eq!(exit(&missing), 1);
+    check(&report(&missing), "project.config", "FAIL", true);
+    assert!(
+        !local.exists(),
+        "doctor must not generate a machine manifest"
+    );
+
+    // A migrated app cannot use an unmarked parent, sibling, or the home directory as its studio.
+    fs::remove_file(studio.join("biner.toml")).unwrap();
+    fs::remove_file(f.base.join("biner.toml")).unwrap();
+    write(&studio.join("sibling/biner.toml"), STUDIO_TOML);
+    write(&f.home.join("biner.toml"), STUDIO_TOML);
+    let standalone = f.project(false, &[]);
+    assert_eq!(exit(&standalone), 1);
+    let doc = report(&standalone);
+    assert_eq!(doc["scope"]["project_path"], f.project.to_str().unwrap());
+    check(&doc, "project.config", "FAIL", true);
+    assert_eq!(fs::read(f.project.join("biner.toml")).unwrap(), contents);
+}
+
+#[test]
+fn migrated_workspace_reconciles_app_identity_bindings_and_transitional_pins() {
+    let f = Fixture::new();
+    f.app();
+    f.file("AGENTS.md", "# Project instructions only\n");
+    f.file(
+        "Outer.xcworkspace/contents.xcworkspacedata",
+        r#"<Workspace><FileRef location="group:App.xcodeproj"/></Workspace>"#,
+    );
+    f.file(
+        "App.xcodeproj/project.pbxproj",
+        &json!({"objects": {
+            "APP": {"isa":"PBXNativeTarget", "name":"Main",
+                    "productType":"com.apple.product-type.application",
+                    "buildConfigurationList":"LIST"},
+            "LIST": {"isa":"XCConfigurationList", "buildConfigurations":["DEBUG"]},
+            "DEBUG": {"isa":"XCBuildConfiguration", "buildSettings":{
+                "SUPPORTED_PLATFORMS":"iphoneos iphonesimulator",
+                "PRODUCT_BUNDLE_IDENTIFIER":"com.fixture.app",
+                "IPHONEOS_DEPLOYMENT_TARGET":"17.0",
+                "DEVELOPMENT_TEAM":"AB12CD34EF"
+            }}
+        }})
+        .to_string(),
+    );
+    let spec = fs::read_to_string(f.project.join("project.yml")).unwrap();
+    f.file(
+        "project.yml",
+        &spec.replace(
+            "    settings:",
+            "    entitlements:\n      properties:\n        com.apple.developer.icloud-services: [CloudKit]\n        com.apple.developer.icloud-container-identifiers: [iCloud.com.fixture.app]\n    settings:",
+        ),
+    );
+    write(&f.base.join("biner.toml"), STUDIO_TOML);
+    let local = f.base.join("biner.local.toml");
+    write(&local, &machine_toml(PRIMARY));
+    chmod(&local, 0o600);
+    f.file("biner.toml", APP_TOML);
+    f.file("PROJECT_CONTEXT.yaml", MIGRATED_CONTEXT);
+    for (tool, version) in [
+        ("asc", "7.16.0"),
+        ("rc", "rc version 1.0.1"),
+        ("sentry", "4.7.0"),
+        ("posthog-cli", "0.1.0"),
+        ("cf", "1.0.0-beta.26"),
+    ] {
+        f.tool(
+            tool,
+            &format!("[ \"$*\" = --version ] || exit 97\nprintf '%s\\n' '{version}'"),
+        );
+    }
+    let workspace = || {
+        f.cmd()
+            .args(["doctor", "--json", "--project"])
+            .arg(f.project.join("Outer.xcworkspace"))
+            .output()
+            .unwrap()
+    };
+    let private = |out: &Output| {
+        let doc = report(out);
+        let stdout = std::str::from_utf8(&out.stdout).unwrap();
+        for value in [PRIMARY, PEER] {
+            assert!(!stdout.contains(value), "doctor leaked a machine UDID");
+        }
+        doc
+    };
+    let before = snapshot(&f.base);
+    let out = workspace();
+    assert_eq!(exit(&out), 0);
+    let doc = private(&out);
+    assert_eq!(doc["scope"]["project_path"], f.project.to_str().unwrap());
+    for id in [
+        "project.config",
+        "project.identity",
+        "project.xcode",
+        "integrations.revenuecat.binding",
+        "integrations.cloudkit.binding",
+        "simulators.primary",
+        "simulators.icloud_peer",
+        "simulators.single_boot",
+    ] {
+        check(&doc, id, "PASS", true);
+    }
+    check(&doc, "integrations.openaso.selection", "SKIPPED", false);
+    check(&doc, "integrations.revenuecat.auth", "NOT_CHECKED", false);
+    assert_eq!(snapshot(&f.base), before);
+
+    let app: toml::Table = toml::from_str(APP_TOML).unwrap();
+    let studio: toml::Table = toml::from_str(STUDIO_TOML).unwrap();
+    let machine: toml::Table = toml::from_str(&machine_toml(PRIMARY)).unwrap();
+    let mut old_studio = json!(studio["studio"]);
+    old_studio
+        .as_object_mut()
+        .unwrap()
+        .extend(json!(machine["machine"]).as_object().unwrap().clone());
+    old_studio["studio_directory"] = json!(format!("/{REDACT}/historical"));
+    old_studio["historical_asc_cli_version"] = json!("0.0.0");
+    let mut old_app = json!(app["app"]);
+    old_app["supported_platforms"] = json!("iphoneos iphonesimulator");
+    old_app["asc_app_id"] = json!(12345);
+    let legacy = |app: &Value| {
+        format!("# Temporary migration copy\n```yaml\nstudio: {old_studio}\napp: {app}\n```\n")
+    };
+    f.file("AGENTS.md", &legacy(&old_app));
+    let before = snapshot(&f.base);
+    let out = workspace();
+    assert_eq!(exit(&out), 0);
+    check(&private(&out), "project.config", "PASS", true);
+    assert_eq!(snapshot(&f.base), before);
+
+    for (key, replacement) in [
+        ("revenuecat_package_ids", json!(["pkgeDifferent"])),
+        ("unknown_populated_pin", json!(REDACT)),
+    ] {
+        let mut conflict = old_app.clone();
+        conflict[key] = replacement;
+        let agents = legacy(&conflict);
+        f.file("AGENTS.md", &agents);
+        let out = workspace();
+        assert_eq!(exit(&out), 1, "{key}");
+        check(&private(&out), "project.config", "FAIL", true);
+        assert_eq!(
+            fs::read_to_string(f.project.join("AGENTS.md")).unwrap(),
+            agents
+        );
+    }
+
+    f.file("AGENTS.md", "# Project instructions only\n");
+    for (context, manifest, reason) in [
+        (
+            MIGRATED_CONTEXT.replace("com.fixture.app", "com.other.app"),
+            APP_TOML.to_owned(),
+            "PROJECT_CONTEXT.yaml",
+        ),
+        (
+            MIGRATED_CONTEXT.replace("projFixture", "projOther"),
+            APP_TOML.to_owned(),
+            "PROJECT_CONTEXT.yaml",
+        ),
+        (
+            MIGRATED_CONTEXT.replace(
+                "resource_id: '38456'",
+                "resource_id: com.fixture.app.premium",
+            ),
+            APP_TOML.to_owned(),
+            "PROJECT_CONTEXT.yaml",
+        ),
+        (
+            MIGRATED_CONTEXT.to_owned(),
+            APP_TOML.replace("revenuecat = true", "revenuecat = false"),
+            "disabled",
+        ),
+    ] {
+        f.file("PROJECT_CONTEXT.yaml", &context);
+        f.file("biner.toml", &manifest);
+        let before = snapshot(&f.base);
+        let out = workspace();
+        assert_eq!(exit(&out), 1);
+        let doc = private(&out);
+        check(&doc, "project.config", "FAIL", true);
+        assert!(
+            row(&doc, "project.config")["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{doc}"
+        );
+        assert_eq!(snapshot(&f.base), before);
     }
 }
 

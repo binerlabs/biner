@@ -74,7 +74,7 @@ fn build(
     let (root, explicit) =
         config::build_scope(explicit, &host.cwd, &host.home).map_err(invalid_project)?;
     report.project_path = Some(path_text(&root));
-    let selection = config::resolve_build(&root, explicit.as_deref(), |path| {
+    let selection = config::resolve_build(&root, explicit.as_deref(), &host.home, |path| {
         process::plist(path, |args| {
             process::system_probe(&host.plutil, args, Probe::AppleLarge, None)
         })
@@ -91,7 +91,12 @@ fn build(
     )
     .map_err(|message| (FailureCode::DestinationUnavailable, message))?;
     let destination = format!("platform=iOS Simulator,id={}", selection.primary_udid);
-    report.destination_udid = Some(selection.primary_udid);
+    let private_pin = if selection.private_destination {
+        Some(selection.primary_udid)
+    } else {
+        report.destination_udid = Some(selection.primary_udid);
+        None
+    };
 
     let cache = Cache::acquire(&host.home, &root, &selection.bundle, &selection.scheme).map_err(
         |error| match error {
@@ -136,6 +141,9 @@ fn build(
         report.pass();
     }
     report.record(evidence);
+    if let Some(pin) = private_pin {
+        report.redact_destination(&pin);
+    }
     if let Some(code) = execution.failure {
         return Err((
             code,

@@ -24,6 +24,7 @@ pub(crate) struct BuildSelection {
     pub app_target: String,
     pub app_project: PathBuf,
     pub primary_udid: String,
+    pub private_destination: bool,
     pub minimum: Vec<u32>,
 }
 
@@ -66,17 +67,22 @@ pub(crate) fn build_scope(
 pub(crate) fn resolve_build(
     root: &Path,
     explicit: Option<&Path>,
+    home: &Path,
     mut plist: impl FnMut(&Path) -> Option<Value>,
 ) -> Result<BuildSelection, &'static str> {
-    let (Pins { studio, app }, context, mut spec, invalid) = documents(root);
-    project_options(root)?;
+    let (settings, context, mut spec, invalid) = documents(root, Some(home));
+    let (Pins { studio, app }, toggles) = settings?;
     if invalid {
-        return Err("Fix invalid AGENTS.md, PROJECT_CONTEXT.yaml, or project.yml declarations.");
+        return Err("Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.");
     }
     let primary_udid = studio
         .primary_simulator_udid
         .filter(|pin| udid(pin))
-        .ok_or("Declare a literal primary simulator UDID in canonical studio metadata.")?;
+        .ok_or(if studio.migrated {
+            "Declare a literal primary simulator UDID in studio biner.local.toml."
+        } else {
+            "Declare a literal primary simulator UDID in canonical studio metadata."
+        })?;
     let gen_name = spec.name.take().and_then(nonempty);
     let generated = gen_name
         .as_ref()
@@ -175,6 +181,17 @@ pub(crate) fn resolve_build(
         .transpose()?
         .unwrap_or_default()
         .over(project_settings);
+    if studio.migrated
+        && (!manifest::locale_matches(
+            app.primary_locale.as_deref(),
+            spec.options.development_language.as_deref(),
+        ) || !manifest::locale_matches(
+            app.primary_locale.as_deref(),
+            pbx.root().and_then(|v| v["developmentRegion"].as_str()),
+        ))
+    {
+        return Err("Reconcile the declared primary locale with the Xcode development region.");
+    }
     let (gen_app, gen_min) = gen_target(spec, root, Some(app_target));
     let gen_app = gen_app.map_err(|_| INVALID_TARGET)?;
     if gen_has_targets
@@ -183,6 +200,79 @@ pub(crate) fn resolve_build(
             .is_none_or(|t| t.platform.as_deref().is_none_or(|p| !ios_platform(p)))
     {
         return Err(INVALID_TARGET);
+    }
+    if studio.migrated {
+        let teams = [
+            settings.development_team.as_deref(),
+            gen_settings.development_team.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !expression(s))
+        .chain(
+            app.apple_team_override
+                .as_deref()
+                .or(studio.apple_development_team.as_deref()),
+        );
+        if reconcile(teams).is_err() {
+            return Err(
+                "Reconcile the declared Apple development team with the Debug build settings.",
+            );
+        }
+
+        let [_, rc, sentry, posthog, cf, _, _] = toggles.values();
+        if [rc, sentry, posthog].contains(&Some(false)) {
+            let native = pbx_targets(project, &pbx.data)
+                .ok_or(INVALID_TARGET)?
+                .into_iter()
+                .find(|t| t.name == app_target);
+            let packages = gen_app
+                .iter()
+                .chain(native.iter())
+                .flat_map(|t| &t.packages);
+            for (toggle, names) in [
+                (rc, &["RevenueCat", "purchases-ios"][..]),
+                (sentry, &["Sentry", "sentry-cocoa"][..]),
+                (posthog, &["PostHog", "posthog-ios"][..]),
+            ] {
+                if toggle == Some(false) && packages.clone().any(|p| package_matches(p, names)) {
+                    return Err(
+                        "An integration disabled in biner.toml conflicts with native package evidence.",
+                    );
+                }
+            }
+        }
+        if cf == Some(false) && cloudflare_config_present(root, context.website.as_ref()) {
+            return Err(
+                "Cloudflare disabled in biner.toml conflicts with attached website configuration.",
+            );
+        }
+
+        let generated_entitlements = gen_app.as_ref().map(|t| &t.entitlements);
+        let native_entitlements = settings
+            .code_sign_entitlements
+            .as_deref()
+            .filter(|path| !expression(path))
+            .and_then(|path| declared(root, path).ok())
+            .and_then(|path| plist(&path))
+            .and_then(|value| serde_json::from_value::<Entitlements>(value).ok());
+        for entitlements in generated_entitlements
+            .into_iter()
+            .chain(native_entitlements.as_ref())
+        {
+            manifest::reject_disabled(
+                &toggles,
+                Service::CloudKit,
+                entitlements.services.iter().any(|s| s == "CloudKit")
+                    || !entitlements.containers.is_empty(),
+            )?;
+            if let Some(pin) = app.cloudkit_container_id.as_deref()
+                && !entitlements.containers.is_empty()
+                && !entitlements.containers.iter().any(|s| s == pin)
+            {
+                return Err("Reconcile the declared CloudKit container with the app entitlements.");
+            }
+        }
     }
     let minimum = deployment(
         [
@@ -218,6 +308,7 @@ pub(crate) fn resolve_build(
         app_target: app_target.to_owned(),
         app_project,
         primary_udid,
+        private_destination: studio.migrated,
         minimum,
     })
 }
@@ -437,6 +528,7 @@ impl Settings {
             product_bundle_identifier: self
                 .product_bundle_identifier
                 .or(base.product_bundle_identifier),
+            development_team: self.development_team.or(base.development_team),
             iphoneos_deployment_target: self
                 .iphoneos_deployment_target
                 .or(base.iphoneos_deployment_target),
