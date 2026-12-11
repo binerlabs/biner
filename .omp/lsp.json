@@ -1,7 +1,7 @@
 {
   "servers": {
     "rust-analyzer": {
-      "rootMarkers": ["Cargo.toml", "binerlabs-cli/Cargo.toml"]
+      "rootMarkers": ["Cargo.toml", "biner-cli/Cargo.toml"]
     }
   }
 }

@@ -10,6 +10,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[path = "build_selection.rs"]
+mod build_selection;
+pub(crate) use build_selection::{BundleKind, build_scope, resolve_build};
+
 const LIMIT: u64 = 1024 * 1024;
 const BINER_TOML: &str = "biner.toml";
 const DEFAULT_BINER_TOML: &str =
@@ -216,6 +220,7 @@ struct Gen {
     targets: BTreeMap<String, GenTarget>,
     schemes: BTreeMap<String, serde_yaml_ng::Value>,
     packages: BTreeMap<String, GenPackage>,
+    settings: Option<serde_yaml_ng::Value>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -237,10 +242,20 @@ struct GenTarget {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct GenSettings {
-    base: Settings,
-    configs: BTreeMap<String, Settings>,
+    #[serde(deserialize_with = "present_value")]
+    base: Option<Settings>,
+    #[serde(deserialize_with = "present_value")]
+    configs: Option<BTreeMap<String, Settings>>,
+    #[serde(deserialize_with = "present_value")]
+    groups: Option<serde_yaml_ng::Value>,
     #[serde(flatten)]
     direct: Settings,
+}
+
+fn present_value<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "SCREAMING_SNAKE_CASE")]
@@ -456,6 +471,14 @@ fn document<T: Default>(
     parsed.unwrap_or_default()
 }
 
+fn documents(root: &Path) -> (Pins, Context, Gen, bool) {
+    let mut invalid = false;
+    let pins = document(root, "AGENTS.md", agents, &mut invalid);
+    let context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
+    let spec = document(root, "project.yml", yaml, &mut invalid);
+    (pins, context, spec, invalid)
+}
+
 fn create_biner_toml(root: &Path, path: &Path) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(DEFAULT_BINER_TOML.as_bytes())?;
@@ -655,19 +678,50 @@ fn static_field<T: Eq>(
     Ok(result.filter(|_| complete))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Doctor,
+    Build,
+}
+
+enum BundleError {
+    Invalid,
+    Unreadable,
+    Missing,
+    MissingGenerated,
+    Ambiguous,
+}
+
 fn bundle(
     root: &Path,
     explicit: Option<&Path>,
     pin: Option<String>,
     gen_name: Option<String>,
-) -> Result<PathBuf, State> {
+    policy: Policy,
+) -> Result<PathBuf, BundleError> {
+    let validate = |path: &Path, canonical: PathBuf| {
+        if policy == Policy::Build
+            && (bundle_type(path).is_none()
+                || bundle_type(path) != bundle_type(&canonical)
+                || !canonical.is_dir())
+        {
+            Err(BundleError::Invalid)
+        } else {
+            Ok(canonical)
+        }
+    };
+    let resolve =
+        |path: &Path| validate(path, within(root, path).map_err(|_| BundleError::Invalid)?);
     let pin = pin
         .and_then(nonempty)
-        .map(|pin| declared(root, &pin).map_err(|_| State::Fail))
+        .map(|pin| {
+            let canonical = declared(root, &pin).map_err(|_| BundleError::Invalid)?;
+            validate(Path::new(&pin), canonical)
+        })
         .transpose()?;
     if let Some(path) = explicit {
         if pin.as_deref().is_some_and(|pin| pin != path) {
-            return Err(State::Fail);
+            return Err(BundleError::Invalid);
         }
         return Ok(path.into());
     }
@@ -676,18 +730,27 @@ fn bundle(
     }
     if let Some(name) = gen_name.and_then(nonempty) {
         if !display_name(&name) {
-            return Err(State::Fail);
+            return Err(BundleError::Invalid);
         }
         let path = root.join(format!("{name}.xcodeproj"));
+        if policy == Policy::Build {
+            match path.symlink_metadata() {
+                Ok(_) => return resolve(&path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(BundleError::MissingGenerated);
+                }
+                Err(_) => return Err(BundleError::Invalid),
+            }
+        }
         if present(&path) {
-            return within(root, &path).map_err(|_| State::Fail);
+            return resolve(&path);
         }
     }
-    let entries = fs::read_dir(root).map_err(|_| State::Unknown)?;
+    let entries = fs::read_dir(root).map_err(|_| BundleError::Unreadable)?;
     let mut workspaces = Vec::new();
     let mut projects = Vec::new();
     for entry in entries {
-        let path = entry.map_err(|_| State::Unknown)?.path();
+        let path = entry.map_err(|_| BundleError::Unreadable)?.path();
         match bundle_type(&path) {
             Some("xcworkspace") => workspaces.push(path),
             Some("xcodeproj") => projects.push(path),
@@ -700,9 +763,9 @@ fn bundle(
         &workspaces
     };
     match selected.as_slice() {
-        [one] => within(root, one).map_err(|_| State::Fail),
-        [] => Err(State::Fail),
-        _ => Err(State::Unknown),
+        [one] => resolve(one),
+        [] => Err(BundleError::Missing),
+        _ => Err(BundleError::Ambiguous),
     }
 }
 
@@ -716,9 +779,35 @@ fn schemes(
     project: Option<&Path>,
     required: Option<&str>,
 ) -> Result<Vec<String>, State> {
-    let mut result = BTreeSet::new();
+    let candidates = scheme_files(
+        root,
+        std::iter::once(selected).chain(project.filter(|p| *p != selected)),
+        required,
+        Policy::Doctor,
+    )?;
+    Ok(candidates
+        .into_iter()
+        .map(|s| s.name)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+struct SchemeFile<'a> {
+    name: String,
+    owner: &'a Path,
+    path: PathBuf,
+}
+
+fn scheme_files<'a>(
+    root: &Path,
+    bases: impl IntoIterator<Item = &'a Path>,
+    required: Option<&str>,
+    policy: Policy,
+) -> Result<Vec<SchemeFile<'a>>, State> {
+    let mut result = Vec::new();
     let mut invalid = false;
-    for base in std::iter::once(selected).chain(project.filter(|p| *p != selected)) {
+    for base in bases {
         let dir = base.join("xcshareddata/xcschemes");
         if !present(&dir) {
             continue;
@@ -729,23 +818,26 @@ fn schemes(
             if path.extension().is_none_or(|suffix| suffix != "xcscheme") {
                 continue;
             }
-            let Some(name) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| display_name(s))
-            else {
+            let name = path.file_stem().and_then(|s| s.to_str());
+            if policy == Policy::Build && required.is_some_and(|needed| name != Some(needed)) {
+                continue;
+            }
+            let Some(name) = name.filter(|s| display_name(s)) else {
                 invalid = true;
                 continue;
             };
             if required.is_some_and(|needed| needed != name) {
                 continue;
             }
-            if within(root, &path)
-                .ok()
-                .and_then(|p| xml(&p))
-                .is_some_and(|xml| xml_events(&xml, b"Scheme", |_| Some(())).is_some())
-            {
-                result.insert(name.to_owned());
+            let canonical = within(root, &path).ok();
+            if let Some(path) = canonical.filter(|p| {
+                xml(p).is_some_and(|xml| xml_events(&xml, b"Scheme", |_| Some(())).is_some())
+            }) {
+                result.push(SchemeFile {
+                    name: name.to_owned(),
+                    owner: base,
+                    path,
+                });
             } else {
                 invalid = true;
             }
@@ -756,7 +848,7 @@ fn schemes(
     } else if result.is_empty() {
         Err(State::Fail)
     } else {
-        Ok(result.into_iter().collect())
+        Ok(result)
     }
 }
 
@@ -795,7 +887,7 @@ fn xml_events(
     }
 }
 
-fn workspace(root: &Path, ws: &Path) -> Option<Vec<PathBuf>> {
+fn workspace(root: &Path, ws: &Path, policy: Policy) -> Option<Vec<PathBuf>> {
     use quick_xml::events::Event;
     let text = xml(&within(root, &ws.join("contents.xcworkspacedata")).ok()?)?;
     let mut groups = vec![Some(ws.parent()?.to_owned())];
@@ -824,8 +916,49 @@ fn workspace(root: &Path, ws: &Path) -> Option<Vec<PathBuf>> {
                             _ => None,
                         };
                         if usable {
-                            path = base.and_then(|base| within(root, &base.join(tail)).ok());
+                            path = if policy == Policy::Build
+                                && !is_group
+                                && kind == "self"
+                                && rest.is_empty()
+                                && ws
+                                    .file_name()
+                                    .is_some_and(|name| name == "project.xcworkspace")
+                            {
+                                ws.parent()
+                                    .filter(|p| bundle_type(p) == Some("xcodeproj"))
+                                    .map(Path::to_owned)
+                            } else {
+                                let Some(lexical) = base.map(|base| base.join(tail)) else {
+                                    if policy == Policy::Build {
+                                        return None;
+                                    }
+                                    continue;
+                                };
+                                let canonical = within(root, &lexical).ok();
+                                if policy == Policy::Build
+                                    && (bundle_type(&lexical) == Some("xcworkspace")
+                                        || canonical.as_deref().is_some_and(|p| {
+                                            bundle_type(p) == Some("xcworkspace")
+                                                || (bundle_type(&lexical).is_some()
+                                                    && bundle_type(&lexical) != bundle_type(p))
+                                        }))
+                                {
+                                    return None;
+                                }
+                                canonical
+                            };
                         }
+                    }
+                }
+                if policy == Policy::Build {
+                    let path = path.as_ref()?;
+                    let verified = if is_group || bundle_type(path) == Some("xcodeproj") {
+                        path.is_dir()
+                    } else {
+                        path.is_file()
+                    };
+                    if !verified {
+                        return None;
                     }
                 }
                 if is_group && matches!(event, Event::Start(_)) {
@@ -844,7 +977,22 @@ fn workspace(root: &Path, ws: &Path) -> Option<Vec<PathBuf>> {
         }
         Some(())
     })?;
+    if policy == Policy::Build && members.is_empty() {
+        return None;
+    }
     Some(members.into_iter().collect())
+}
+
+fn pbx_payload(
+    root: &Path,
+    path: &Path,
+    plist: &mut impl FnMut(&Path) -> Option<Value>,
+) -> Option<Value> {
+    let file = within(root, &path.join("project.pbxproj")).ok()?;
+    if !file.is_file() {
+        return None;
+    }
+    plist(&file)
 }
 
 fn pbx(
@@ -852,11 +1000,7 @@ fn pbx(
     path: &Path,
     plist: &mut impl FnMut(&Path) -> Option<Value>,
 ) -> Option<Vec<Target>> {
-    let file = within(root, &path.join("project.pbxproj")).ok()?;
-    if !file.is_file() {
-        return None;
-    }
-    let data = plist(&file)?;
+    let data = pbx_payload(root, path, plist)?;
     let objects = data.get("objects")?.as_object()?;
     let get = |key: &Value| objects.get(key.as_str()?);
     let mut targets = Vec::new();
@@ -1004,8 +1148,13 @@ fn gen_target(
                 }
                 packages.extend(dep.product);
             }
-            let mut settings = vec![t.settings.base, t.settings.direct];
-            settings.extend(t.settings.configs.into_values());
+            let mut settings = vec![t.settings.base.unwrap_or_default(), t.settings.direct];
+            settings.extend(
+                t.settings
+                    .configs
+                    .into_iter()
+                    .flat_map(BTreeMap::into_values),
+            );
             let base_configs = t
                 .config_files
                 .into_values()
@@ -1484,7 +1633,6 @@ pub fn inspect(
     committed: impl FnMut(&Path) -> Option<String>,
 ) -> Project {
     let mut rows = Vec::new();
-    let mut invalid = false;
     row(
         &mut rows,
         "root",
@@ -1502,9 +1650,7 @@ pub fn inspect(
             format!("{name} {}.", if exists { "present" } else { "not present" }),
         );
     }
-    let Pins { studio, app } = document(root, "AGENTS.md", agents, &mut invalid);
-    let context: Context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
-    let spec: Gen = document(root, "project.yml", yaml, &mut invalid);
+    let (Pins { studio, app }, context, spec, mut invalid) = documents(root);
     let options = project_options(root);
     let options_error = options.as_ref().err().copied();
     invalid |= options_error.is_some();
@@ -1537,7 +1683,12 @@ pub fn inspect(
         explicit,
         app.xcode_project_or_workspace,
         spec.name.clone(),
-    );
+        Policy::Doctor,
+    )
+    .map_err(|error| match error {
+        BundleError::Unreadable | BundleError::Ambiguous => State::Unknown,
+        _ => State::Fail,
+    });
     if selected == Err(State::Fail) && explicit.is_some() {
         invalid = true;
     }
@@ -1607,7 +1758,7 @@ pub fn inspect(
                 }
             }
             Some("xcworkspace") if path.is_dir() => {
-                if let Some(members) = workspace(root, path) {
+                if let Some(members) = workspace(root, path, Policy::Doctor) {
                     let pin = target_name
                         .as_deref()
                         .or(generated.as_ref().map(|t| t.name.as_str()));
