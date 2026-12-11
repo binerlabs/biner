@@ -234,8 +234,8 @@ fn command_line_and_environment_schema() {
         assert!(help.contains("doctor"));
     }
     let help = f.call(&["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Biner Labs local diagnostics"));
-    assert_eq!(f.call(&["--version"]).stdout, b"biner 0.1.0\n");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Biner Labs local development CLI"));
+    assert_eq!(f.call(&["--version"]).stdout, b"biner 0.2.0\n");
     for args in [&[][..], &["deploy"], &["doctor", "--project"]] {
         let out = f.call(args);
         assert_eq!(exit(&out), 2);
@@ -247,7 +247,7 @@ fn command_line_and_environment_schema() {
     let doc = report(&out);
     assert_eq!(doc.as_object().unwrap().len(), 7);
     assert_eq!(doc["schema_version"], 1);
-    assert_eq!(doc["cli_version"], "0.1.0");
+    assert_eq!(doc["cli_version"], "0.2.0");
     assert_eq!(
         doc["scope"],
         json!({"kind":"environment","project_path":null,"auth_requested":false})
@@ -290,7 +290,7 @@ fn command_line_and_environment_schema() {
     clean(&text);
     let text = String::from_utf8(text.stdout).unwrap();
     for heading in [
-        "Biner Labs CLI v0.1.0",
+        "Biner Labs CLI v0.2.0",
         "SYSTEM",
         "DEVELOPMENT",
         "INTEGRATIONS",

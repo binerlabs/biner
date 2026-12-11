@@ -1,0 +1,1349 @@
+#![cfg(target_os = "macos")]
+
+use super::*;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    os::unix::fs::symlink,
+    process::{Command, Output, Stdio},
+};
+
+const PROJECT: &str = "Native Project";
+const BUNDLE: &str = "Native Project.xcodeproj";
+const TARGET: &str = "Running App";
+const SCHEME: &str = "Fixture Scheme";
+const SHARED: &str = "xcshareddata/xcschemes/Fixture Scheme.xcscheme";
+const APP_ID: &str = "A00000000000000000000001";
+const LIBRARY_ID: &str = "A00000000000000000000002";
+const SECOND_APP_ID: &str = "A00000000000000000000003";
+const PRIMARY: &str = "abcdefab-cdef-1234-8abc-0123456789ab";
+const PEER: &str = "22222222-2222-2222-2222-222222222222";
+const RUNTIME: &str = "com.apple.CoreSimulator.SimRuntime.iOS-27-0";
+const HARNESS_ROOT: &str = "BINER_UNIT_BUILD_FIXTURE_ROOT";
+const PROJECT_SETTINGS: &str = r#"
+    SDKROOT = iphoneos;
+    SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+    IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+"#;
+const TARGET_SETTINGS: &str = r#"
+    PRODUCT_BUNDLE_IDENTIFIER = com.fixture.app;
+    IPHONEOS_DEPLOYMENT_TARGET = "18.0";
+"#;
+const GEN: &str = "name: Native Project
+options:
+  deploymentTarget:
+    iOS: '18'
+settings:
+  base:
+    SDKROOT: iphoneos
+    SUPPORTED_PLATFORMS: iphoneos iphonesimulator
+    IPHONEOS_DEPLOYMENT_TARGET: '17'
+targets:
+  Running App:
+    type: application
+    platform: iOS
+    deploymentTarget: '18.0'
+    configFiles:
+      Debug: Build Settings/Private.xcconfig
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: deliberately-ignored
+      groups: [Private]
+      base:
+        IPHONEOS_DEPLOYMENT_TARGET: '17'
+      configs:
+        dEbUg:
+          IPHONEOS_DEPLOYMENT_TARGET: '18.0.0'
+        Release:
+          SUPPORTED_PLATFORMS: macosx
+          IPHONEOS_DEPLOYMENT_TARGET: '99'
+schemes:
+  Fixture Scheme: {}
+";
+
+struct Fixture {
+    base: PathBuf,
+    home: PathBuf,
+    root: PathBuf,
+    bundle: PathBuf,
+    cwd: PathBuf,
+    developer: PathBuf,
+    tools: PathBuf,
+}
+
+impl Fixture {
+    fn at(base: PathBuf) -> Self {
+        let root = base.join("Native Checkout");
+        Self {
+            home: base.join("Account Home"),
+            bundle: root.join(BUNDLE),
+            cwd: root.join("App Sources/Nested"),
+            developer: base.join("Fixture Xcode.app/Contents/Developer"),
+            tools: base.join("Probe Fixtures"),
+            base,
+            root,
+        }
+    }
+
+    fn new() -> (tempfile::TempDir, Self) {
+        let temp = tempfile::tempdir().unwrap();
+        let f = Self::at(temp.path().canonicalize().unwrap());
+        for dir in [&f.home, &f.cwd, &f.sdks()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // Apple's SDKs tree need only be contained; it can be group-writable.
+        chmod(&f.sdks(), 0o775);
+        f.pins(Some(PRIMARY), "");
+        f.pbx(PROJECT_SETTINGS, TARGET_SETTINGS);
+        f.scheme(&f.bundle, &[&running_entry(BUNDLE, APP_ID, TARGET)]);
+        f.native("printf 'fixture output\\n'");
+        f.tool(
+            "plutil",
+            r#"[ "$#" -eq 6 ]
+[ "$1" = -convert ] && [ "$2" = json ] && [ "$3" = -o ] && [ "$4" = - ] && [ "$5" = -- ] || exit 91
+exec /usr/bin/plutil "$@""#,
+        );
+        f.tool(
+            "xcode-select",
+            &format!(
+                "[ \"$#\" -eq 1 ]\n[ \"$1\" = -p ]\nprintf 'select\\n' >> {}\nprintf '%s\\n' {}",
+                shell_path(&f.probe_log()),
+                shell_path(&f.developer),
+            ),
+        );
+        f.arch("arm64");
+        f.sim(&inventory(
+            vec![
+                device(&PRIMARY.to_ascii_uppercase(), "Shutdown"),
+                device(PEER, "Booted"),
+            ],
+            vec![runtime("27.0", "arm64")],
+        ));
+        (temp, f)
+    }
+
+    fn host(&self) -> BuildHost {
+        BuildHost {
+            cwd: self.cwd.clone(),
+            home: self.home.clone(),
+            developer_override: None,
+            plutil: self.tools.join("plutil"),
+            xcode_select: self.tools.join("xcode-select"),
+            xcrun: self.tools.join("xcrun"),
+            uname: self.tools.join("uname"),
+        }
+    }
+
+    fn run(&self, explicit: Option<&Path>) -> Value {
+        run_fixture(&self.host(), explicit)
+    }
+
+    fn pins(&self, primary: Option<&str>, app: &str) {
+        let primary = primary.map_or_else(String::new, |id| {
+            format!("  primary_simulator_udid: {id}\n")
+        });
+        write(
+            &self.root.join("AGENTS.md"),
+            format!(
+                "# Fixture\n```yaml\nstudio:\n{primary}  icloud_peer_simulator_udid: {PEER}\napp:\n  bundle_id: com.fixture.app\n{app}```\n"
+            ),
+        );
+    }
+
+    fn pbx(&self, project_settings: &str, target_settings: &str) {
+        write(
+            &self.bundle.join("project.pbxproj"),
+            format!(
+                r#"// !$*UTF8*$!
+{{
+  archiveVersion = 1;
+  classes = {{}};
+  objectVersion = 56;
+  rootObject = PROJECT;
+  objects = {{
+    PROJECT = {{
+      isa = PBXProject;
+      targets = ({APP_ID}, {LIBRARY_ID}, {SECOND_APP_ID});
+      buildConfigurationList = PROJECT_CONFIGS;
+    }};
+    {APP_ID} = {{
+      isa = PBXNativeTarget;
+      name = "{TARGET}";
+      productType = "com.apple.product-type.application";
+      buildConfigurationList = TARGET_CONFIGS;
+    }};
+    {LIBRARY_ID} = {{
+      isa = PBXNativeTarget;
+      name = Support;
+      productType = "com.apple.product-type.framework";
+    }};
+    {SECOND_APP_ID} = {{
+      isa = PBXNativeTarget;
+      name = "Second App";
+      productType = "com.apple.product-type.application";
+    }};
+    PROJECT_CONFIGS = {{ isa = XCConfigurationList; buildConfigurations = (PROJECT_DEBUG); }};
+    TARGET_CONFIGS = {{ isa = XCConfigurationList; buildConfigurations = (TARGET_DEBUG, TARGET_RELEASE); }};
+    PROJECT_DEBUG = {{ isa = XCBuildConfiguration; name = Debug; buildSettings = {{ {project_settings} }}; }};
+    TARGET_DEBUG = {{ isa = XCBuildConfiguration; name = Debug; buildSettings = {{ {target_settings} }}; }};
+    TARGET_RELEASE = {{
+      isa = XCBuildConfiguration;
+      name = Release;
+      buildSettings = {{ SUPPORTED_PLATFORMS = macosx; IPHONEOS_DEPLOYMENT_TARGET = "99"; }};
+    }};
+  }};
+}}
+"#
+            ),
+        );
+    }
+
+    fn scheme(&self, owner: &Path, entries: &[&str]) {
+        write(
+            &owner.join(SHARED),
+            format!(
+                r#"<?xml version="1.0"?>
+<Scheme>
+  <BuildAction><BuildActionEntries>
+    {}
+    <BuildActionEntry buildForRunning="NO" buildForArchiving="YES">
+      <BuildableReference BlueprintIdentifier="NotRunning" BlueprintName="Archive" ReferencedContainer="container:Absent.xcodeproj"/>
+    </BuildActionEntry>
+  </BuildActionEntries></BuildAction>
+  <LaunchAction><BuildableProductRunnable><BuildableReference BlueprintName="NotBuildEvidence"/></BuildableProductRunnable></LaunchAction>
+</Scheme>
+"#,
+                entries.concat()
+            ),
+        );
+    }
+
+    fn workspace(&self, path: &Path, refs: &str) {
+        write(
+            &path.join("contents.xcworkspacedata"),
+            format!(r#"<?xml version="1.0"?><Workspace version="1.0">{refs}</Workspace>"#),
+        );
+    }
+
+    fn sdks(&self) -> PathBuf {
+        self.developer
+            .join("Platforms/iPhoneSimulator.platform/Developer/SDKs")
+    }
+
+    fn executable(&self) -> PathBuf {
+        self.developer.join("usr/bin/xcodebuild")
+    }
+
+    fn probe_log(&self) -> PathBuf {
+        self.base.join("probes")
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        script(
+            &self.tools.join(name),
+            &format!(
+                r#"[ "$HOME" = /var/empty ]
+[ "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin ]
+[ "$LC_ALL" = C ]
+[ "$NO_COLOR" = 1 ]
+[ "$(pwd -P)" = {} ]
+{body}"#,
+                shell_path(&Path::new("/var/empty").canonicalize().unwrap()),
+            ),
+        );
+    }
+
+    fn sim_raw(&self, raw: &str) {
+        self.tool(
+            "xcrun",
+            &format!(
+                r#"if [ "$#" -ne 3 ] || [ "$1" != simctl ] || [ "$2" != list ] || [ "$3" != --json ]; then
+  printf 'unexpected xcrun\n' >> {log}
+  exit 91
+fi
+[ "${{DEVELOPER_DIR-}}" = {} ]
+printf 'list\n' >> {log}
+printf '%s\n' {}"#,
+                shell_path(&self.developer),
+                shell_quote(raw),
+                log = shell_path(&self.probe_log()),
+            ),
+        );
+    }
+
+    fn sim(&self, inventory: &Value) {
+        self.sim_raw(&inventory.to_string());
+    }
+
+    fn arch(&self, value: &str) {
+        self.tool(
+            "uname",
+            &format!(
+                "[ \"$#\" -eq 1 ]\n[ \"$1\" = -m ]\n[ -z \"${{DEVELOPER_DIR+x}}\" ]\nprintf 'arch\\n' >> {}\nprintf '%s\\n' {}",
+                shell_path(&self.probe_log()),
+                shell_quote(value),
+            ),
+        );
+    }
+
+    fn native(&self, body: &str) {
+        script(
+            &self.executable(),
+            &format!(
+                r#"printf 'spawn\n' >> {}
+printf '%s\n' "$@" > {}
+pwd -P > {}
+/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/sort > {}
+[ "$HOME" = {} ]
+[ "$DEVELOPER_DIR" = {} ]
+[ "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin ]
+[ "$LC_ALL" = C ]
+[ "$NO_COLOR" = 1 ]
+{body}"#,
+                shell_path(&self.base.join("spawns")),
+                shell_path(&self.base.join("argv")),
+                shell_path(&self.base.join("cwd")),
+                shell_path(&self.base.join("env-names")),
+                shell_path(&self.home),
+                shell_path(&self.developer),
+            ),
+        );
+    }
+
+    fn product(&self, suffix: &str) {
+        self.native(&format!(
+            r#"product="${{10}}/Build/Products/Debug-iphonesimulator/Product Space.app"
+/bin/mkdir -p "$product"
+printf '<plist version="1.0"><dict/></plist>\n' > "$product/Info.plist"
+printf "Validate %s (in target '%s' from project '%s')\n" "$product" '{TARGET}' '{PROJECT}'
+{suffix}"#
+        ));
+    }
+
+    fn spawns(&self) -> usize {
+        match fs::read_to_string(self.base.join("spawns")) {
+            Ok(text) => text.lines().count(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("could not read native spawn record: {err}"),
+        }
+    }
+
+    fn subprocess(&self) -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            &format!("{module}::fixture_subprocess"),
+            "--nocapture",
+        ])
+        .current_dir(&self.cwd)
+        .env_clear()
+        .env(HARNESS_ROOT, &self.base)
+        .env("HOME", self.base.join("Wrong Home"))
+        .env("PATH", &self.tools)
+        .env("DEVELOPER_DIR", "/fixture-wrong-developer")
+        .env("ASC_API_KEY", "fixture-only-credential")
+        .env("GITHUB_TOKEN", "fixture-only-token")
+        .env("HTTPS_PROXY", "http://fixture.invalid:1234")
+        .env("DYLD_FALLBACK_LIBRARY_PATH", "/fixture-unused-library-path");
+        cmd
+    }
+
+    fn reject(&self, report: &Value, code: FailureCode, before: Before, reason: &str) {
+        self.assert_preflight(report, code, before, reason);
+        assert_eq!(self.spawns(), 0, "unexpected native spawn: {report}");
+        if matches!(before, Before::Scope | Before::Selection) {
+            assert!(
+                !self.probe_log().exists(),
+                "invalid selection reached host probes"
+            );
+        }
+        if !matches!(before, Before::Cache) {
+            assert!(
+                !self.home.join("Library").exists(),
+                "preflight failure wrote the cache"
+            );
+        }
+    }
+
+    fn assert_preflight(&self, report: &Value, code: FailureCode, before: Before, reason: &str) {
+        assert_eq!(report["status"], "FAIL", "{report}");
+        assert_eq!(report["failure"]["code"], json!(code), "{report}");
+        assert!(
+            report["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{report}"
+        );
+        let project = (!matches!(before, Before::Scope)).then(|| self.root.to_string_lossy());
+        let scheme = matches!(before, Before::Destination | Before::Cache).then_some(SCHEME);
+        let destination = matches!(before, Before::Cache).then_some(PRIMARY);
+        assert_eq!(
+            report["project_path"].as_str(),
+            project.as_deref(),
+            "{report}"
+        );
+        assert_eq!(report["scheme"].as_str(), scheme, "{report}");
+        assert_eq!(report["destination_udid"].as_str(), destination, "{report}");
+        assert_eq!(report["configuration"], "Debug");
+        for field in [
+            "app_path",
+            "derived_data_path",
+            "log_path",
+            "xcodebuild_exit_code",
+        ] {
+            assert_eq!(report[field], Value::Null, "{field}: {report}");
+        }
+        assert_eq!(report["diagnostics"], json!([]));
+        assert_eq!(report["error_count"], 0);
+        assert_eq!(report["warning_count"], 0);
+        assert_eq!(report["diagnostics_truncated"], false);
+        assert_eq!(report["log_truncated"], false);
+    }
+}
+
+// Last preflight milestone: scope is unset, only scope is known, the scheme is known,
+// or the destination is known too, respectively.
+#[derive(Clone, Copy)]
+enum Before {
+    Scope,
+    Selection,
+    Destination,
+    Cache,
+}
+
+fn run_fixture(host: &BuildHost, explicit: Option<&Path>) -> Value {
+    let started = Instant::now();
+    let mut report = BuildReport::new();
+    let result = build(host, explicit, Duration::from_secs(30), &mut report);
+    let expected_exit = u8::from(result.is_err());
+    if let Err((code, message)) = result {
+        report.fail(code, message);
+    }
+    assert_eq!(report.exit_code(), expected_exit);
+    report.duration_ms = started.elapsed().as_millis();
+    let mut out = Vec::new();
+    report.write(&mut out, true).unwrap();
+    assert!(out.ends_with(b"\n"));
+    assert_eq!(out.split(|byte| *byte == b'\n').count(), 2);
+    serde_json::from_slice(&out).unwrap()
+}
+
+fn running_entry(bundle: &str, id: &str, target: &str) -> String {
+    format!(
+        r#"<BuildActionEntry buildForRunning="YES">
+             <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="{id}" BlueprintName="{target}" ReferencedContainer="container:{bundle}"/>
+           </BuildActionEntry>"#
+    )
+}
+
+fn write(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn script(path: &Path, body: &str) {
+    write(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
+    chmod(path, 0o755);
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn shell_path(path: &Path) -> String {
+    shell_quote(path.to_str().unwrap())
+}
+
+fn inventory(devices: Vec<Value>, runtimes: Vec<Value>) -> Value {
+    json!({"devices": { (RUNTIME): devices }, "runtimes": runtimes})
+}
+
+fn runtime(version: &str, arch: &str) -> Value {
+    json!({"identifier": RUNTIME, "version": version, "platform": "iOS", "isAvailable": true, "supportedArchitectures": [arch]})
+}
+
+fn device(udid: &str, state: &str) -> Value {
+    json!({"udid": udid, "name": "Unrelated Display Name", "state": state, "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17"})
+}
+
+fn pass(report: &Value) {
+    assert_eq!(report["status"], "PASS", "{report}");
+    assert_eq!(report["failure"], Value::Null);
+    assert_eq!(report["xcodebuild_exit_code"], 0);
+    assert_eq!(report["scheme"], SCHEME);
+    assert_eq!(report["configuration"], "Debug");
+    assert_eq!(report["destination_udid"], PRIMARY);
+}
+
+fn report_path<'a>(report: &'a Value, key: &str) -> &'a Path {
+    let path = Path::new(
+        report[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {key}: {report}")),
+    );
+    assert!(path.is_absolute(), "{path:?}");
+    path
+}
+
+fn assert_args(f: &Fixture, report: &Value, flag: &str, bundle: &Path) {
+    let args = fs::read_to_string(f.base.join("argv")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            flag,
+            bundle.to_str().unwrap(),
+            "-scheme",
+            SCHEME,
+            "-configuration",
+            "Debug",
+            "-destination",
+            &format!("platform=iOS Simulator,id={PRIMARY}"),
+            "-derivedDataPath",
+            report_path(report, "derived_data_path").to_str().unwrap(),
+            "build",
+        ],
+    );
+}
+
+fn snapshot(path: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    fn visit(root: &Path, dir: &Path, result: &mut BTreeMap<PathBuf, (u32, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            let (bytes, descend) = if meta.is_symlink() {
+                (
+                    fs::read_link(&path)
+                        .unwrap()
+                        .as_os_str()
+                        .as_bytes()
+                        .to_vec(),
+                    false,
+                )
+            } else if meta.is_file() {
+                (fs::read(&path).unwrap(), false)
+            } else {
+                (Vec::new(), true)
+            };
+            result.insert(
+                path.strip_prefix(root).unwrap().into(),
+                (meta.mode(), bytes),
+            );
+            if descend {
+                visit(root, &path, result);
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    visit(path, path, &mut result);
+    result
+}
+
+#[test]
+fn fixture_subprocess() {
+    let Some(base) = env::var_os(HARNESS_ROOT) else {
+        return;
+    };
+    let f = Fixture::at(base.into());
+    let mut host = f.host();
+    host.cwd = env::current_dir().unwrap();
+    host.developer_override = Some(
+        f.developer
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .as_os_str()
+            .into(),
+    );
+    let report = run_fixture(&host, None);
+    pass(&report);
+    assert_args(&f, &report, "-project", &f.bundle);
+    println!("fixture-json: {report}");
+}
+
+fn subprocess_report(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let reports = stdout
+        .match_indices("fixture-json: ")
+        .map(|(index, marker)| stdout[index + marker.len()..].lines().next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1, "{stdout}");
+    serde_json::from_str(reports[0]).unwrap()
+}
+
+#[test]
+fn isolated_implicit_build_has_exact_invocation_and_preserves_checkout() {
+    let (_temp, f) = Fixture::new();
+    write(&f.root.join("project.yml"), GEN);
+    write(
+        &f.root.join("PROJECT_CONTEXT.yaml"),
+        "minimum_ios: '18.0.0'\nbundle_id: com.fixture.app\n",
+    );
+    f.pins(
+        Some(PRIMARY),
+        "  app_target: Running App\n  scheme: Fixture Scheme\n  deployment_target: '18'\n",
+    );
+    // XcodeGen groups and private configs are not standalone sources of build evidence.
+    write(
+        &f.root.join("Build Settings/Private.xcconfig"),
+        "SDKROOT = macosx\nIPHONEOS_DEPLOYMENT_TARGET = 99\n",
+    );
+    symlink(f.base.join("nonexistent-private-env"), f.root.join(".env")).unwrap();
+    f.product("");
+    let before = snapshot(&f.root);
+    let report = subprocess_report(f.subprocess().output().unwrap());
+    assert_eq!(report_path(&report, "project_path"), f.root);
+    let derived = report_path(&report, "derived_data_path");
+    assert_eq!(
+        report_path(&report, "app_path"),
+        derived.join("Build/Products/Debug-iphonesimulator/Product Space.app")
+    );
+    assert_eq!(f.spawns(), 1);
+    assert_eq!(fs::read_to_string(f.probe_log()).unwrap(), "list\narch\n");
+    assert_eq!(
+        Path::new(fs::read_to_string(f.base.join("cwd")).unwrap().trim_end()),
+        Path::new("/var/empty").canonicalize().unwrap(),
+    );
+    let names = fs::read_to_string(f.base.join("env-names")).unwrap();
+    // /bin/sh adds these process-local bookkeeping variables itself.
+    assert_eq!(
+        names
+            .lines()
+            .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_"))
+            .collect::<Vec<_>>(),
+        ["DEVELOPER_DIR", "HOME", "LC_ALL", "NO_COLOR", "PATH"],
+    );
+    let mut after = snapshot(&f.root);
+    let (mode, config) = after.remove(Path::new("biner.toml")).unwrap();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!config.is_empty());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn explicit_directory_project_and_workspace_variants() {
+    let (_temp, f) = Fixture::new();
+    let dir_alias = f.base.join("Checkout Alias");
+    symlink(&f.root, &dir_alias).unwrap();
+    for path in [&dir_alias, &f.root, &f.bundle] {
+        let report = f.run(Some(path));
+        pass(&report);
+        assert_eq!(report_path(&report, "project_path"), f.root);
+        assert_args(&f, &report, "-project", &f.bundle);
+    }
+    let workspace = f.root.join("Native Workspace.xcworkspace");
+    write(
+        &f.root.join("Notes.txt"),
+        "allowed in-root non-project reference",
+    );
+    f.workspace(&workspace, &format!(r#"<Group location="group:."><FileRef location="group:{BUNDLE}"/><FileRef location="group:Notes.txt"/></Group>"#));
+    write(&f.root.join("project.yml"), GEN);
+    let report = f.run(Some(&workspace));
+    pass(&report);
+    assert_args(&f, &report, "-workspace", &workspace);
+
+    let embedded = f.bundle.join("project.xcworkspace");
+    f.workspace(&embedded, r#"<FileRef location="self:"/>"#);
+    fs::remove_file(f.bundle.join(SHARED)).unwrap();
+    f.scheme(
+        &embedded,
+        &[
+            &running_entry(BUNDLE, APP_ID, TARGET),
+            &running_entry(BUNDLE, LIBRARY_ID, "Support"),
+        ],
+    );
+    let report = f.run(Some(&embedded));
+    pass(&report);
+    assert_eq!(report_path(&report, "project_path"), f.root);
+    assert_args(&f, &report, "-workspace", &embedded);
+    assert_eq!(f.spawns(), 5);
+}
+
+#[test]
+fn scope_and_lexical_bundle_selection_fail_before_publication() {
+    use FailureCode::InvalidProject;
+    let (_temp, f) = Fixture::new();
+    let mut host = f.host();
+    host.cwd = f.home.clone();
+    f.reject(
+        &run_fixture(&host, None),
+        InvalidProject,
+        Before::Scope,
+        "Run biner build from",
+    );
+    write(&f.cwd.join(".git"), "scope barrier");
+    f.reject(
+        &f.run(None),
+        InvalidProject,
+        Before::Scope,
+        "Run biner build from",
+    );
+    f.reject(
+        &f.run(Some(&f.base.join("Not Present.xcodeproj"))),
+        InvalidProject,
+        Before::Scope,
+        "Run biner build from",
+    );
+    let cross_root = f.base.join("Redirect.xcodeproj");
+    let untyped = f.root.join("Untyped Alias");
+    let wrong_suffix = f.root.join("Wrong.xcworkspace");
+    for alias in [&cross_root, &untyped, &wrong_suffix] {
+        symlink(&f.bundle, alias).unwrap();
+        f.reject(
+            &f.run(Some(alias)),
+            InvalidProject,
+            Before::Scope,
+            "Run biner build from",
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_bundle_workspace_and_scheme_evidence() {
+    type Case = (&'static str, fn(&Fixture));
+    let cases: &[Case] = &[
+        ("Multiple Xcode bundles", |f| {
+            fs::create_dir(f.root.join("Unrelated.xcodeproj")).unwrap()
+        }),
+        ("XcodeGen generation workflow", |f| {
+            write(&f.root.join("project.yml"), "name: Missing Generated\n")
+        }),
+        ("XcodeGen generation workflow", |f| {
+            write(&f.root.join("project.yml"), GEN);
+            fs::create_dir(f.root.join("Unrelated.xcodeproj")).unwrap();
+            fs::remove_file(f.bundle.join("project.pbxproj")).unwrap();
+        }),
+        ("readable, in-project Xcode", |f| {
+            f.pins(
+                Some(PRIMARY),
+                "  xcode_project_or_workspace: ../Redirect.xcodeproj\n",
+            )
+        }),
+        ("readable, in-project Xcode", |f| {
+            let other = f.base.join("Outside.xcodeproj");
+            fs::create_dir(&other).unwrap();
+            symlink(other, f.root.join("Escaping.xcodeproj")).unwrap();
+            f.pins(
+                Some(PRIMARY),
+                "  xcode_project_or_workspace: Escaping.xcodeproj\n",
+            );
+        }),
+        ("readable, in-project Xcode", |f| {
+            f.workspace(&f.root.join("Main.xcworkspace"), &format!(r#"<FileRef location="group:{BUNDLE}"/><FileRef location="group:Missing.xcodeproj"/>"#))
+        }),
+        ("readable, in-project Xcode", |f| {
+            let outside = f.base.join("Outside.xcodeproj");
+            fs::create_dir(&outside).unwrap();
+            symlink(outside, f.root.join("Escaping.xcodeproj")).unwrap();
+            f.workspace(&f.root.join("Main.xcworkspace"), &format!(r#"<FileRef location="group:{BUNDLE}"/><FileRef location="group:Escaping.xcodeproj"/>"#));
+        }),
+        ("readable, in-project Xcode", |f| {
+            f.workspace(
+                &f.root.join("Main.xcworkspace"),
+                &format!(
+                    r#"<FileRef location="group:{BUNDLE}"/><FileRef location="absolute:/tmp"/>"#
+                ),
+            )
+        }),
+        ("readable, in-project Xcode", |f| {
+            let nested = f.root.join("Support/Nested.xcworkspace");
+            f.workspace(
+                &nested,
+                &format!(r#"<FileRef location="group:../{BUNDLE}"/>"#),
+            );
+            f.workspace(&f.root.join("Main.xcworkspace"), &format!(r#"<FileRef location="group:{BUNDLE}"/><FileRef location="group:Support/Nested.xcworkspace"/>"#));
+        }),
+        ("readable, in-project Xcode", |f| {
+            write(&f.root.join("project.yml"), GEN);
+            let other = f.root.join("Other.xcodeproj");
+            write(
+                &other.join("project.pbxproj"),
+                fs::read(f.bundle.join("project.pbxproj")).unwrap(),
+            );
+            let workspace = f.root.join("Main.xcworkspace");
+            f.workspace(&workspace, &format!(r#"<FileRef location="group:{BUNDLE}"/><FileRef location="group:Other.xcodeproj"/>"#));
+            fs::remove_file(f.bundle.join(SHARED)).unwrap();
+            f.scheme(
+                &workspace,
+                &[&running_entry("Other.xcodeproj", APP_ID, TARGET)],
+            );
+            f.pins(
+                Some(PRIMARY),
+                "  xcode_project_or_workspace: Main.xcworkspace\n",
+            );
+        }),
+        ("readable, in-project Xcode", |f| {
+            write(
+                &f.root.join("Other.xcodeproj/project.pbxproj"),
+                "not a plist",
+            );
+            f.workspace(&f.root.join("Main.xcworkspace"), &format!(r#"<FileRef location="group:{BUNDLE}"/><FileRef location="group:Other.xcodeproj"/>"#));
+        }),
+        ("exactly one valid shared scheme", |f| {
+            let original = f.bundle.join(SHARED);
+            let user_scheme = f
+                .bundle
+                .join("xcuserdata/test.xcuserdatad/xcschemes/Fixture Scheme.xcscheme");
+            write(&user_scheme, fs::read(&original).unwrap());
+            fs::remove_file(original).unwrap();
+        }),
+        ("exactly one valid shared scheme", |f| {
+            let workspace = f.root.join("Main.xcworkspace");
+            f.workspace(
+                &workspace,
+                &format!(r#"<FileRef location="group:{BUNDLE}"/>"#),
+            );
+            f.scheme(&workspace, &[&running_entry(BUNDLE, APP_ID, TARGET)]);
+            f.pins(Some(PRIMARY), "  scheme: Fixture Scheme\n");
+        }),
+        ("exactly one valid shared scheme", |f| {
+            write(&f.root.join("project.yml"), GEN);
+            f.pins(Some(PRIMARY), "  scheme: Different Scheme\n");
+        }),
+        ("exactly one valid shared scheme", |f| {
+            write(&f.bundle.join(SHARED), "<Scheme><Broken></Scheme>")
+        }),
+        ("exactly one valid shared scheme", |f| {
+            let selected = f.bundle.join(SHARED);
+            let outside = f.base.join("Outside.xcscheme");
+            fs::rename(&selected, &outside).unwrap();
+            symlink(outside, selected).unwrap();
+        }),
+        ("exactly one declared app", |f| f.scheme(&f.bundle, &[])),
+        ("exactly one declared app", |f| {
+            f.scheme(
+                &f.bundle,
+                &[&running_entry(BUNDLE, APP_ID, "Wrong Blueprint")],
+            )
+        }),
+        ("exactly one declared app", |f| {
+            f.pins(Some(PRIMARY), "  app_target: Second App\n")
+        }),
+        ("exactly one declared app", |f| {
+            f.pins(Some(PRIMARY), "  app_target: Running App\n");
+            f.scheme(
+                &f.bundle,
+                &[
+                    &running_entry(BUNDLE, APP_ID, TARGET),
+                    &running_entry(BUNDLE, SECOND_APP_ID, "Second App"),
+                ],
+            );
+        }),
+        ("exactly one declared app", |f| {
+            let other = f.root.join("Other.xcodeproj");
+            write(
+                &other.join("project.pbxproj"),
+                fs::read(f.bundle.join("project.pbxproj")).unwrap(),
+            );
+            let workspace = f.root.join("Main.xcworkspace");
+            f.workspace(
+                &workspace,
+                &format!(r#"<FileRef location="group:{BUNDLE}"/>"#),
+            );
+            fs::remove_file(f.bundle.join(SHARED)).unwrap();
+            f.scheme(
+                &workspace,
+                &[&running_entry("Other.xcodeproj", APP_ID, TARGET)],
+            );
+        }),
+        ("exactly one declared app", |f| {
+            write(
+                &f.root.join("project.yml"),
+                GEN.replace("  Running App:", "  Second App:"),
+            )
+        }),
+    ];
+    for &(reason, alter) in cases {
+        let (_temp, f) = Fixture::new();
+        alter(&f);
+        f.reject(
+            &f.run(None),
+            FailureCode::InvalidProject,
+            Before::Selection,
+            reason,
+        );
+    }
+
+    let (_temp, f) = Fixture::new();
+    let workspace = f.root.join("Main.xcworkspace");
+    f.workspace(
+        &workspace,
+        &format!(r#"<FileRef location="group:{BUNDLE}"/>"#),
+    );
+    f.pins(
+        Some(PRIMARY),
+        "  xcode_project_or_workspace: Main.xcworkspace\n",
+    );
+    f.reject(
+        &f.run(Some(&f.bundle)),
+        FailureCode::InvalidProject,
+        Before::Selection,
+        "conflicting declarations",
+    );
+}
+
+#[test]
+fn rejects_invalid_documents_and_never_clobbers_project_configuration() {
+    let (_temp, f) = Fixture::new();
+    let toml = f.root.join("biner.toml");
+    write(&toml, "[broken\n");
+    chmod(&toml, 0o640);
+    let before = snapshot(&f.root);
+    f.reject(
+        &f.run(None),
+        FailureCode::InvalidProject,
+        Before::Selection,
+        "invalid configuration",
+    );
+    assert_eq!(snapshot(&f.root), before);
+
+    fs::remove_file(&toml).unwrap();
+    let outside = f.base.join("Existing Config");
+    write(&outside, "# do not touch\n");
+    symlink(&outside, &toml).unwrap();
+    let before = snapshot(&f.root);
+    f.reject(
+        &f.run(None),
+        FailureCode::InvalidProject,
+        Before::Selection,
+        "not a symbolic link",
+    );
+    assert_eq!(snapshot(&f.root), before);
+    assert_eq!(fs::read_to_string(outside).unwrap(), "# do not touch\n");
+
+    fs::remove_file(&toml).unwrap();
+    write(&f.root.join("PROJECT_CONTEXT.yaml"), "minimum_ios: [\n");
+    f.reject(
+        &f.run(None),
+        FailureCode::InvalidProject,
+        Before::Selection,
+        "Fix invalid AGENTS.md",
+    );
+}
+
+#[test]
+fn rejects_conflicting_or_unverified_debug_settings() {
+    type Case = (&'static str, fn(&Fixture));
+    let cases: &[Case] = &[
+        ("minimum deployment target", |f| {
+            f.pins(Some(PRIMARY), "  deployment_target: '19'\n")
+        }),
+        ("minimum deployment target", |f| {
+            f.pbx(
+                "SDKROOT = iphonesimulator;",
+                r#"IPHONEOS_DEPLOYMENT_TARGET = "$(UNRESOLVED)";"#,
+            )
+        }),
+        ("minimum deployment target", |f| {
+            f.pbx("SDKROOT = iphoneos;", TARGET_SETTINGS)
+        }),
+        ("minimum deployment target", |f| {
+            f.pbx(
+                r#"SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iOS";"#,
+                TARGET_SETTINGS,
+            )
+        }),
+        ("minimum deployment target", |f| {
+            f.pbx(
+                "SDKROOT = iphoneos; SUPPORTED_PLATFORMS = iphoneos;",
+                TARGET_SETTINGS,
+            )
+        }),
+        ("minimum deployment target", |f| {
+            f.pbx(
+                r#"SDKROOT = macosx; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";"#,
+                TARGET_SETTINGS,
+            )
+        }),
+        ("minimum deployment target", |f| {
+            f.pins(
+                Some(PRIMARY),
+                "  supported_platforms: 'iphonesimulator macosx'\n",
+            )
+        }),
+        ("minimum deployment target", |f| {
+            write(&f.root.join("project.yml"), GEN.replace("'18.0.0'", "'99'"))
+        }),
+        ("exactly one declared app", |f| {
+            write(
+                &f.root.join("project.yml"),
+                GEN.replace("platform: iOS", "platform: macOS"),
+            )
+        }),
+        ("app bundle identifier", |f| {
+            write(
+                &f.root.join("PROJECT_CONTEXT.yaml"),
+                "bundle_id: com.conflicting.app\n",
+            )
+        }),
+        ("app bundle identifier", |f| {
+            f.pbx(
+                PROJECT_SETTINGS,
+                r#"PRODUCT_BUNDLE_IDENTIFIER = "invalid id"; IPHONEOS_DEPLOYMENT_TARGET = "18";"#,
+            )
+        }),
+    ];
+    for &(reason, alter) in cases {
+        let (_temp, f) = Fixture::new();
+        alter(&f);
+        f.reject(
+            &f.run(None),
+            FailureCode::InvalidProject,
+            Before::Selection,
+            reason,
+        );
+    }
+}
+
+#[test]
+fn rejects_unsafe_xcode_and_invalid_simulator_inventory() {
+    use FailureCode::{DestinationUnavailable, InvalidProject, XcodeUnavailable};
+    for pin in [None, Some("not-a-udid")] {
+        let (_temp, f) = Fixture::new();
+        f.pins(pin, "");
+        f.reject(
+            &f.run(None),
+            InvalidProject,
+            Before::Selection,
+            "literal primary simulator UDID",
+        );
+    }
+
+    let (_temp, f) = Fixture::new();
+    let mut host = f.host();
+    host.developer_override = Some("/missing/Fixture Xcode.app".into());
+    f.reject(
+        &run_fixture(&host, None),
+        XcodeUnavailable,
+        Before::Destination,
+        XCODE_UNAVAILABLE,
+    );
+    assert!(
+        !f.probe_log().exists(),
+        "an invalid nonempty override must not fall back"
+    );
+    let in_project = f.root.join("Fixture Xcode.app");
+    fs::rename(f.developer.parent().unwrap().parent().unwrap(), &in_project).unwrap();
+    host.developer_override = Some(in_project.into());
+    f.reject(
+        &run_fixture(&host, None),
+        XcodeUnavailable,
+        Before::Destination,
+        XCODE_UNAVAILABLE,
+    );
+    assert!(!f.probe_log().exists());
+
+    let (_temp, f) = Fixture::new();
+    chmod(f.executable().parent().unwrap(), 0o775);
+    f.reject(
+        &f.run(None),
+        XcodeUnavailable,
+        Before::Destination,
+        XCODE_UNAVAILABLE,
+    );
+    assert_eq!(fs::read_to_string(f.probe_log()).unwrap(), "select\n");
+
+    let (_temp, f) = Fixture::new();
+    fs::remove_dir(f.sdks()).unwrap();
+    f.reject(
+        &f.run(None),
+        XcodeUnavailable,
+        Before::Destination,
+        XCODE_UNAVAILABLE,
+    );
+
+    let (_temp, f) = Fixture::new();
+    let outside = f.base.join("Foreign Executable");
+    fs::rename(f.executable(), &outside).unwrap();
+    symlink(outside, f.executable()).unwrap();
+    f.reject(
+        &f.run(None),
+        XcodeUnavailable,
+        Before::Destination,
+        XCODE_UNAVAILABLE,
+    );
+
+    let (_temp, f) = Fixture::new();
+    f.sim_raw("{malformed");
+    f.reject(
+        &f.run(None),
+        DestinationUnavailable,
+        Before::Destination,
+        "inventory could not be verified",
+    );
+
+    let cases = [
+        (
+            vec![device(PRIMARY, "Booting")],
+            vec![runtime("27.0", "arm64")],
+            "states are unresolved",
+        ),
+        (
+            vec![device(PRIMARY, "Booted"), device(PEER, "Booted")],
+            vec![runtime("27.0", "arm64")],
+            "host-wide limit is one",
+        ),
+        (
+            vec![device(PEER, "Shutdown")],
+            vec![runtime("27.0", "arm64")],
+            "pinned simulator was not found",
+        ),
+        (
+            vec![device(PRIMARY, "Shutdown")],
+            vec![],
+            "runtime is not installed",
+        ),
+        (
+            vec![device(PRIMARY, "Shutdown")],
+            vec![runtime("17.9", "arm64")],
+            "runtime is older",
+        ),
+        (
+            vec![device(PRIMARY, "Shutdown")],
+            vec![runtime("27.0", "x86_64")],
+            "does not support the host architecture",
+        ),
+    ];
+    for (devices, runtimes, reason) in cases {
+        let (_temp, f) = Fixture::new();
+        f.sim(&inventory(devices, runtimes));
+        f.reject(
+            &f.run(None),
+            DestinationUnavailable,
+            Before::Destination,
+            reason,
+        );
+    }
+    let (_temp, f) = Fixture::new();
+    let mut host = f.host();
+    host.developer_override = Some(OsString::new());
+    f.arch("unknown");
+    f.reject(
+        &run_fixture(&host, None),
+        DestinationUnavailable,
+        Before::Destination,
+        "Host architecture could not be verified",
+    );
+    assert_eq!(
+        fs::read_to_string(f.probe_log()).unwrap(),
+        "select\nlist\narch\n"
+    );
+}
+
+#[test]
+fn cache_reuses_derived_data_but_never_previous_product_evidence() {
+    let (_temp, f) = Fixture::new();
+    f.product("");
+    let first = f.run(None);
+    pass(&first);
+    let derived = report_path(&first, "derived_data_path");
+    let slot = derived.parent().unwrap();
+    let product = report_path(&first, "app_path");
+    let log = report_path(&first, "log_path");
+    assert!(slot.starts_with(f.home.join("Library/Caches/biner/build-v1")));
+    assert!(product.is_dir());
+    assert_eq!(log.file_name().unwrap(), "xcodebuild.log");
+    assert!(
+        log.parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("attempt-")
+    );
+    for dir in [slot, derived, log.parent().unwrap()] {
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700, "{dir:?}");
+    }
+    for path in [log.to_owned(), slot.join("identity"), slot.join("lock")] {
+        let meta = path.metadata().unwrap();
+        assert!(meta.is_file(), "{path:?}");
+        assert_eq!(meta.nlink(), 1, "{path:?}");
+        assert_eq!(meta.mode() & 0o777, 0o600, "{path:?}");
+    }
+    let inode = slot.join("lock").metadata().unwrap().ino();
+    let cached = fs::read(log).unwrap();
+    assert!(cached.starts_with(b"Validate "));
+    f.native("printf 'incremental output\\n'");
+    let second = f.run(Some(&f.bundle));
+    pass(&second);
+    assert_eq!(report_path(&second, "derived_data_path"), derived);
+    assert_eq!(slot.join("lock").metadata().unwrap().ino(), inode);
+    assert!(product.is_dir());
+    assert_eq!(second["app_path"], Value::Null);
+    let next_log = report_path(&second, "log_path");
+    assert_ne!(next_log, log);
+    assert_eq!(fs::read(next_log).unwrap(), b"incremental output\n");
+    assert_eq!(next_log.metadata().unwrap().len(), 19);
+    assert_eq!(fs::read(log).unwrap(), cached);
+    assert_eq!(f.spawns(), 2);
+}
+
+#[test]
+fn rejects_symlink_cache_paths_and_foreign_or_unlabelled_slots() {
+    let (_temp, f) = Fixture::new();
+    let other = f.base.join("Other Cache");
+    fs::create_dir(&other).unwrap();
+    symlink(&other, f.home.join("Library")).unwrap();
+    f.reject(&f.run(None), FailureCode::IoError, Before::Cache, CACHE_IO);
+    assert!(fs::read_dir(other).unwrap().next().is_none());
+    let mut host = f.host();
+    host.home = f.root.clone();
+    f.reject(
+        &run_fixture(&host, Some(&f.bundle)),
+        FailureCode::IoError,
+        Before::Cache,
+        CACHE_IO,
+    );
+    assert!(!f.root.join("Library").exists());
+
+    let (_temp, f) = Fixture::new();
+    let first = f.run(None);
+    pass(&first);
+    let slot = report_path(&first, "derived_data_path").parent().unwrap();
+    let identity = slot.join("identity");
+    let mut foreign = fs::read(&identity).unwrap();
+    foreign[0] ^= 1;
+    fs::write(&identity, &foreign).unwrap();
+    f.assert_preflight(&f.run(None), FailureCode::IoError, Before::Cache, CACHE_IO);
+    assert_eq!(fs::read(&identity).unwrap(), foreign);
+    assert_eq!(f.spawns(), 1);
+
+    fs::remove_file(&identity).unwrap();
+    f.assert_preflight(&f.run(None), FailureCode::IoError, Before::Cache, CACHE_IO);
+    assert!(!identity.exists());
+    assert_eq!(f.spawns(), 1);
+}
+
+fn await_native_ready(listener: &TcpListener) -> io::Result<TcpStream> {
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // The rendezvous starts after four separately bounded preflight probes.
+    match unsafe { libc::poll(&mut fd, 1, 27_000) } {
+        0 => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "waiting for native readiness",
+            ));
+        }
+        rc if rc < 0 => return Err(io::Error::last_os_error()),
+        _ => (),
+    }
+    let (stream, _) = listener.accept()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    if line != "ready\n" {
+        return Err(io::Error::other("unexpected native readiness message"));
+    }
+    Ok(stream)
+}
+
+#[test]
+fn busy_cache_fails_while_an_independent_build_holds_the_slot() {
+    let (_temp, f) = Fixture::new();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    f.native(&format!(
+        "reply=$(/usr/bin/nc -w 27 127.0.0.1 {} <<'EOF'\nready\nEOF\n)\n[ \"$reply\" = release ]",
+        listener.local_addr().unwrap().port(),
+    ));
+    let holder = f
+        .subprocess()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut socket = match await_native_ready(&listener) {
+        Ok(socket) => socket,
+        Err(error) => {
+            drop(listener);
+            panic!(
+                "cache holder did not signal readiness ({error}): {:?}",
+                holder.wait_with_output()
+            );
+        }
+    };
+    let report = f.run(None);
+    let spawn_count_while_held = f.spawns();
+    // Release before asserting so either outcome lets the fixture subprocess finish.
+    let release = socket
+        .write_all(b"release\n")
+        .and_then(|()| socket.shutdown(Shutdown::Write));
+    let completed = holder.wait_with_output().unwrap();
+    assert_eq!(
+        spawn_count_while_held, 1,
+        "second native build started: {report}"
+    );
+    f.assert_preflight(&report, FailureCode::CacheBusy, Before::Cache, CACHE_BUSY);
+    release.unwrap();
+    let completed = subprocess_report(completed);
+    pass(&completed);
+    let slot = report_path(&completed, "derived_data_path")
+        .parent()
+        .unwrap();
+    assert_eq!(
+        fs::read_dir(slot)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_str().unwrap().starts_with("attempt-"))
+            .count(),
+        1
+    );
+    assert_eq!(f.spawns(), 1);
+}
+
+#[test]
+fn nonzero_status_overrides_a_success_banner_with_or_without_diagnostics() {
+    for recognized in [true, false] {
+        let (_temp, f) = Fixture::new();
+        let body = if recognized {
+            "printf '** BUILD SUCCEEDED **\\n'; printf 'xcodebuild: error: fixture compiler failed\\n' >&2; exit 65"
+        } else {
+            "printf '** BUILD SUCCEEDED **\\n'; exit 65"
+        };
+        f.product(body);
+        let report = f.run(None);
+        assert_eq!(report["status"], "FAIL", "{report}");
+        assert_eq!(report["failure"]["code"], "xcodebuild_failed");
+        assert_eq!(report["xcodebuild_exit_code"], 65);
+        assert_eq!(report["app_path"], Value::Null);
+        assert_eq!(report["error_count"], usize::from(recognized));
+        assert_eq!(report["warning_count"], 0);
+        assert_eq!(report["diagnostics_truncated"], false);
+        assert_eq!(report["log_truncated"], false);
+        let message = report["failure"]["message"].as_str().unwrap();
+        if recognized {
+            assert!(message.contains("See diagnostics"), "{report}");
+            assert_eq!(
+                report["diagnostics"][0]["message"],
+                "fixture compiler failed"
+            );
+        } else {
+            assert!(
+                message.contains("without a recognized diagnostic"),
+                "{report}"
+            );
+            assert_eq!(report["diagnostics"], json!([]));
+        }
+        let log = report_path(&report, "log_path");
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains("** BUILD SUCCEEDED **")
+        );
+        assert_eq!(log.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(f.spawns(), 1);
+    }
+}

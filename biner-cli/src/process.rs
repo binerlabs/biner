@@ -14,6 +14,7 @@ use std::{
 };
 
 pub const EMPTY: &str = "/var/empty";
+pub(crate) const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const SANDBOX: &str = "/usr/bin/sandbox-exec";
 const LOCAL_GUARD: &str = r#"(version 1) (allow default) (deny file-write* (require-not (literal "/dev/null"))) (deny network*)"#;
 const REMOTE_GUARD: &str =
@@ -192,12 +193,76 @@ impl Tools {
     }
 }
 
+pub(crate) fn system_probe(
+    executable: &Path,
+    args: &[impl AsRef<OsStr>],
+    probe: Probe,
+    developer: Option<&Path>,
+) -> Result<Output, Error> {
+    let mut command = Command::new(executable);
+    command.args(args).current_dir(EMPTY).env_clear().envs([
+        ("PATH", SYSTEM_PATH),
+        ("HOME", EMPTY),
+        ("LC_ALL", "C"),
+        ("NO_COLOR", "1"),
+    ]);
+    if let Some(developer) = developer {
+        command.env("DEVELOPER_DIR", developer);
+    }
+    capture(command, probe.timeout(), probe.limit())
+}
+
+pub(crate) fn plist(
+    path: &Path,
+    probe: impl FnOnce(&[&OsStr]) -> Result<Output, Error>,
+) -> Option<serde_json::Value> {
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= Probe::AppleLarge.limit() as u64)
+    {
+        return None;
+    }
+    let args = ["-convert", "json", "-o", "-", "--"].map(OsStr::new);
+    let out = probe(&[
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        path.as_os_str(),
+    ])
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+pub(crate) fn normalize_developer(
+    override_path: Option<OsString>,
+    selection: impl FnOnce() -> Option<PathBuf>,
+    excluded: impl FnOnce(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut path = override_path
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(selection)?;
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.extension().is_some_and(|ext| ext == "app") {
+        path.push("Contents/Developer");
+    }
+    let path = path.canonicalize().ok()?;
+    (path.is_dir() && !excluded(&path)).then_some(path)
+}
+
 pub fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn nonblocking(fd: RawFd) -> io::Result<()> {
     // Only borrowed, live pipe fds are passed here.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
