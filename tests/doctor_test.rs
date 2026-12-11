@@ -1,0 +1,876 @@
+#![cfg(target_os = "macos")]
+
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::Duration,
+};
+use tempfile::TempDir;
+
+const PRIMARY: &str = "11111111-1111-1111-1111-111111111111";
+const PEER: &str = "22222222-2222-2222-2222-222222222222";
+const REDACT: &str = "SECRET_FIXTURE_REDACT_ME";
+const PLATFORM: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-17";
+const RUNTIME: &str = "com.apple.CoreSimulator.SimRuntime.iOS-27-0";
+const OTHER: &str = "com.apple.CoreSimulator.SimRuntime.iOS-28-0";
+
+struct Fixture {
+    _temp: TempDir,
+    base: PathBuf,
+    tools: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let tools = base.join("bin");
+        let project = base.join("app");
+        let home = base.join("home");
+        for dir in [&tools, &project, &home] {
+            fs::create_dir(dir).unwrap();
+        }
+        let developer = base.join("developer");
+        script(&developer.join("usr/bin/xcodebuild"), "exit 0");
+        script(&developer.join("usr/bin/swiftc"), "exit 0");
+        let f = Self {
+            _temp: temp,
+            base,
+            tools,
+            home,
+            project,
+        };
+        for (name, body) in [
+            (
+                "sw_vers",
+                "printf 'ProductName: macOS\nProductVersion: 26.6.1\nBuildVersion: 25G76\n'",
+            ),
+            ("uname", "printf 'arm64\n'"),
+            (
+                "df",
+                "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fixture 1000 500 500 50%% /\n'",
+            ),
+            (
+                "sysctl",
+                "case \"$2\" in hw.memsize) printf '8589934592\n';; *) printf '1\n';; esac",
+            ),
+            ("pkgutil", "printf 'version: 27.2.1.0.5\n'"),
+            (
+                "git",
+                "case \"$1\" in --version) printf 'git version 2.54.0\n';; *) exit 1;; esac",
+            ),
+            ("xcodebuild", "printf 'Xcode 27.2\nBuild version 27B52\n'"),
+            ("plutil", "/bin/cat \"$6\""),
+            ("xcodegen", "printf 'Version: 2.46.0\n'"),
+            ("node", "printf 'v24.14.0\n'"),
+            (
+                "npm",
+                "test \"$npm_config_update_notifier\" = false || exit 81; printf '11.9.0\n'; printf 'SECRET_FIXTURE_REDACT_ME\n' >&2",
+            ),
+        ] {
+            f.tool(name, body);
+        }
+        f.tool(
+            "xcode-select",
+            &format!("printf '%s\\n' '{}'", developer.display()),
+        );
+        f.sim(
+            &[(
+                RUNTIME,
+                vec![device(PRIMARY, "Shutdown"), device(PEER, "Shutdown")],
+            )],
+            vec![runtime(RUNTIME, "27.0", true)],
+        );
+        f
+    }
+
+    fn app(&self) {
+        self.pins("");
+        self.file("indiehacker.md", "# workflow");
+        self.file("App.xcodeproj/project.pbxproj", "{\"objects\":{}}");
+        self.file(
+            "App.xcodeproj/xcshareddata/xcschemes/App.xcscheme",
+            "<?xml version=\"1.0\"?><Scheme><BuildAction/></Scheme>",
+        );
+        self.file("project.yml", "name: App\ntargets:\n  Main:\n    type: application\n    platform: iOS\n    deploymentTarget: '17.0'\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: com.fixture.app\n        SUPPORTED_PLATFORMS: 'iphoneos iphonesimulator'\nschemes:\n  App: {}\n");
+    }
+
+    fn pins(&self, app: &str) {
+        self.file("AGENTS.md", &format!("# Fixture\n```yaml\nstudio:\n  workflow_file: indiehacker.md\n  primary_simulator_udid: {PRIMARY}\n  icloud_peer_simulator_udid: {PEER}\napp:\n  bundle_id: com.fixture.app\n{app}```\n"));
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        script(&self.tools.join(name), body);
+    }
+    fn file(&self, path: &str, data: &str) {
+        write(&self.project.join(path), data);
+    }
+
+    fn sim(&self, devices: &[(&str, Vec<Value>)], runtimes: Vec<Value>) {
+        let inventory = json!({"devices": devices.iter().map(|(k,v)| (*k,v)).collect::<BTreeMap<_,_>>(), "runtimes": runtimes});
+        self.tool("xcrun",&format!("case \"$*\" in\n '--find swiftc') printf '%s\\n' '{}/developer/usr/bin/swiftc';;\n 'swift --version') printf 'swift-driver version 1.100 Swift version 6.4.2\\n';;\n 'cktool --version') printf '1.0.23001\\n';;\n 'simctl list --json') printf '%s\\n' '{}' ;;\n *) exit 91;;\nesac",self.base.display(),inventory));
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_biner"));
+        cmd.env_clear()
+            .env("PATH", &self.tools)
+            .env("HOME", &self.home)
+            .current_dir(&self.base);
+        cmd
+    }
+
+    fn call(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+    fn project(&self, auth: bool, vars: &[(&str, &str)]) -> Output {
+        let mut cmd = self.cmd();
+        cmd.args(["doctor", "--json", "--project"])
+            .arg(&self.project)
+            .envs(vars.iter().copied());
+        if auth {
+            cmd.arg("--auth");
+        }
+        cmd.output().unwrap()
+    }
+
+    fn asc(&self, version: &str, body: &str) {
+        self.pins("  asc_app_id: '12345'\n");
+        self.file(".asc/config.json", &format!("{{\"opaque\":\"{REDACT}\"}}"));
+        chmod(&self.project.join(".asc/config.json"), 0o600);
+        self.tool("asc",&format!("if test \"$*\" = --version; then printf '%s\\n' '{version}'; exit; fi\n[ \"$*\" = '--read-only --strict-auth --no-telemetry --error-format json apps list --bundle-id com.fixture.app --limit 1 --output json' ] || exit 84\n[ \"$HOME:$XDG_CONFIG_HOME:$XDG_CACHE_HOME:$XDG_STATE_HOME\" = '/var/empty:/var/empty:/var/empty:/var/empty' ] || exit 85\n[ \"$(pwd -P)\" = '/private/var/empty' ] || exit 86\n[ \"$ASC_BYPASS_KEYCHAIN\" = 1 ] && [ -f \"$ASC_CONFIG_PATH\" ] && [ -z \"$ASC_PROFILE$ASC_BEARER_TOKEN_COMMAND\" ] || exit 87\nif (printf bad > '{}') 2>/dev/null; then exit 88; fi\n{body}",self.project.join("remote-write").display()));
+    }
+}
+
+fn write(path: &Path, data: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+fn script(path: &Path, body: &str) {
+    write(path, &format!("#!/bin/sh\n{body}\n"));
+    chmod(path, 0o755);
+}
+fn runtime(id: &str, version: &str, available: bool) -> Value {
+    json!({"identifier":id,"version":version,"platform":"iOS","isAvailable":available,"supportedArchitectures":["arm64"]})
+}
+fn device(id: &str, state: &str) -> Value {
+    json!({"udid":id,"name":"Fixture iPhone","state":state,"deviceTypeIdentifier":PLATFORM,"isAvailable":true})
+}
+fn exit(out: &Output) -> i32 {
+    out.status.code().unwrap()
+}
+fn clean(out: &Output) {
+    assert!(
+        out.stderr.is_empty(),
+        "doctor must not write diagnostics to stderr"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(REDACT));
+    assert!(!out.stdout.contains(&27));
+}
+fn report(out: &Output) -> Value {
+    clean(out);
+    assert!(out.stdout.ends_with(b"\n"));
+    assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn row<'a>(doc: &'a Value, id: &str) -> &'a Value {
+    doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == id)
+        .unwrap_or_else(|| panic!("missing check {id}"))
+}
+fn check(doc: &Value, id: &str, status: &str, required: bool) {
+    let row = row(doc, id);
+    assert_eq!(row["status"], status, "{id}: {}", row["message"]);
+    assert_eq!(row["required"], required, "{id}");
+}
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    fn visit(root: &Path, path: &Path, files: &mut BTreeMap<PathBuf, (Vec<u8>, u32)>) {
+        for e in fs::read_dir(path).unwrap().map(Result::unwrap) {
+            let p = e.path();
+            let meta = e.metadata().unwrap();
+            files.insert(
+                p.strip_prefix(root).unwrap().to_owned(),
+                (
+                    if meta.is_file() {
+                        fs::read(&p).unwrap()
+                    } else {
+                        vec![]
+                    },
+                    meta.permissions().mode(),
+                ),
+            );
+            if meta.is_dir() {
+                visit(root, &p, files);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+#[test]
+fn command_line_and_environment_schema() {
+    let f = Fixture::new();
+    for args in [&["--help"][..], &["doctor", "--help"]] {
+        let out = f.call(args);
+        assert_eq!(exit(&out), 0);
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("doctor"));
+    }
+    let help = f.call(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Biner Labs local diagnostics"));
+    assert_eq!(f.call(&["--version"]).stdout, b"biner 0.1.0\n");
+    for args in [&[][..], &["deploy"], &["doctor", "--project"]] {
+        let out = f.call(args);
+        assert_eq!(exit(&out), 2);
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+    let out = f.call(&["doctor", "--json"]);
+    assert_eq!(exit(&out), 0);
+    let doc = report(&out);
+    assert_eq!(doc.as_object().unwrap().len(), 7);
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["cli_version"], "0.1.0");
+    assert_eq!(
+        doc["scope"],
+        json!({"kind":"environment","project_path":null,"auth_requested":false})
+    );
+    assert!(doc["duration_ms"].is_u64());
+    check(&doc, "simulators.single_boot", "PASS", true);
+    check(&doc, "simulators.primary", "NOT_CHECKED", false);
+    check(
+        &doc,
+        "integrations.app_store_connect.auth",
+        "NOT_CHECKED",
+        false,
+    );
+    let categories = [
+        "system",
+        "development",
+        "project",
+        "integrations",
+        "simulators",
+    ];
+    let mut last = None;
+    for c in doc["checks"].as_array().unwrap() {
+        let rank = categories.iter().position(|s| c["category"] == *s).unwrap();
+        let id = c["id"].as_str().unwrap();
+        assert!(last.is_none_or(|tuple| tuple < (rank, id)));
+        last = Some((rank, id));
+        assert_eq!(c.as_object().unwrap().len(), 7);
+        assert!(c["duration_ms"].is_u64());
+    }
+    assert_eq!(
+        doc["summary"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        doc["checks"].as_array().unwrap().len() as u64
+    );
+    let text = f.call(&["doctor"]);
+    clean(&text);
+    let text = String::from_utf8(text.stdout).unwrap();
+    for heading in [
+        "Biner Labs CLI v0.1.0",
+        "SYSTEM",
+        "DEVELOPMENT",
+        "INTEGRATIONS",
+        "SIMULATORS",
+        "SUMMARY",
+        "NOT_CHECKED",
+        "Overall: WARN",
+    ] {
+        assert!(text.contains(heading), "{heading}");
+    }
+    assert!(!text.contains("\nPROJECT\n"));
+    for dir in [&f.base, &f.home, &f.project] {
+        assert!(!dir.join("biner.toml").exists());
+    }
+}
+
+#[test]
+fn explicit_and_implicit_project_selection_and_config_generation() {
+    let f = Fixture::new();
+    f.app();
+    f.file("PROJECT_CONTEXT.yaml","website:\n  path: site\n  config: site/wrangler.toml\n  worker: fixture-worker\n  domain: example.test\n");
+    f.file("site/package.json",r#"{"scripts":{"build":"astro build"},"dependencies":{"astro":"7.0.0"},"engines":{"node":">=22.0.0"}}"#);
+    f.file("site/wrangler.toml", "# no execution");
+    f.file("site/astro.config.mjs", REDACT);
+    f.tool("cf", "printf '1.0.0-beta.26\\n'");
+    let before = snapshot(&f.project);
+    let first = f
+        .cmd()
+        .args(["doctor", "--json"])
+        .current_dir(f.project.join("site"))
+        .output()
+        .unwrap();
+    assert_eq!(exit(&first), 0);
+    let doc = report(&first);
+    let mut after = snapshot(&f.project);
+    let (contents, _) = after.remove(Path::new("biner.toml")).unwrap();
+    let config: toml::Table = toml::from_str(std::str::from_utf8(&contents).unwrap()).unwrap();
+    assert!(config["integrations"].as_table().unwrap().is_empty());
+    assert_eq!(before, after);
+    assert_eq!(doc["scope"]["project_path"], f.project.to_str().unwrap());
+    for id in [
+        "project.root",
+        "project.identity",
+        "project.workflow",
+        "project.xcode",
+        "project.schemes",
+        "project.website",
+        "development.node",
+        "development.npm",
+        "integrations.cloudflare.binding",
+        "simulators.primary",
+    ] {
+        check(&doc, id, "PASS", true);
+    }
+    assert!(
+        row(&doc, "project.schemes")["message"]
+            .as_str()
+            .unwrap()
+            .contains("App")
+    );
+    f.file("biner.toml", "[integrations]\nsentry = false\n");
+    let before = snapshot(&f.project);
+    let explicit = report(&f.project(false, &[]));
+    assert_eq!(doc["scope"], explicit["scope"]);
+    check(&explicit, "project.config", "PASS", true);
+    check(&explicit, "integrations.sentry.selection", "SKIPPED", false);
+    let bundle = f
+        .cmd()
+        .args(["doctor", "--project"])
+        .arg(f.project.join("App.xcodeproj"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(doc["scope"], report(&bundle)["scope"]);
+    let flags = f
+        .cmd()
+        .args(["doctor", "--auth", "--project"])
+        .arg(&f.project)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(exit(&flags), 3);
+    let auth = report(&flags);
+    assert_eq!(auth["scope"]["auth_requested"], true);
+    check(&auth, "integrations.cloudflare.auth", "NOT_CHECKED", true);
+    assert_eq!(before, snapshot(&f.project));
+    for path in [&f.home, &f.base.join("missing")] {
+        let out = f
+            .cmd()
+            .args(["doctor", "--json", "--project"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(exit(&out), 1);
+        let bad = report(&out);
+        assert!(bad["scope"]["project_path"].is_null());
+        check(&bad, "project.root", "FAIL", true);
+        assert!(!path.join("biner.toml").exists());
+    }
+}
+
+#[test]
+fn required_config_fails_without_replacing_unsafe_entries() {
+    let f = Fixture::new();
+    f.app();
+    let path = f.project.join("biner.toml");
+    fs::create_dir(&path).unwrap();
+    let out = f.project(false, &[]);
+    assert_eq!(exit(&out), 1);
+    check(&report(&out), "project.config", "FAIL", true);
+    assert!(path.is_dir());
+    fs::remove_dir(&path).unwrap();
+
+    let outside = f.base.join("outside.toml");
+    symlink(&outside, &path).unwrap();
+    for target_exists in [false, true] {
+        if target_exists {
+            write(&outside, "[integrations]\n");
+        }
+        let out = f.project(false, &[]);
+        assert_eq!(exit(&out), 1);
+        check(&report(&out), "project.config", "FAIL", true);
+        assert_eq!(fs::read_link(&path).unwrap(), outside);
+        if target_exists {
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "[integrations]\n");
+        } else {
+            assert!(!outside.exists());
+        }
+    }
+}
+
+#[test]
+fn required_config_fails_when_project_root_is_not_writable() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = Fixture::new();
+    f.app();
+    chmod(&f.project, 0o555);
+    let out = f.project(false, &[]);
+    chmod(&f.project, 0o755);
+    assert_eq!(exit(&out), 1);
+    let doc = report(&out);
+    check(&doc, "project.config", "FAIL", true);
+    assert!(
+        row(&doc, "project.config")["message"]
+            .as_str()
+            .unwrap()
+            .contains("Could not create required biner.toml")
+    );
+    assert!(!f.project.join("biner.toml").exists());
+}
+
+#[test]
+fn config_conflicts_empty_malformed_and_path_escape() {
+    let f = Fixture::new();
+    f.app();
+    f.file("PROJECT_CONTEXT.yaml", "");
+    f.file("biner.toml", "");
+    check(
+        &report(&f.project(false, &[])),
+        "project.config",
+        "PASS",
+        true,
+    );
+    for (name, contents) in [
+        ("PROJECT_CONTEXT.yaml", "bundle_id: [not, scalar]"),
+        ("AGENTS.md", "```yaml\nstudio: [\n```"),
+        ("biner.toml", "[integrations]\nsentry = 'yes'"),
+        ("biner.toml", "[integrations]\nfuture = false"),
+        ("biner.toml", "[integrations"),
+    ] {
+        f.app();
+        f.file("PROJECT_CONTEXT.yaml", "");
+        f.file("biner.toml", "");
+        f.file(name, contents);
+        let out = f.project(false, &[]);
+        assert_eq!(exit(&out), 1);
+        let doc = report(&out);
+        check(&doc, "project.config", "FAIL", true);
+        check(&doc, "simulators.single_boot", "PASS", true);
+        assert_eq!(fs::read_to_string(f.project.join(name)).unwrap(), contents);
+    }
+    f.app();
+    f.file("biner.toml", "");
+    f.pins("  revenuecat_project_id: projFirst\n");
+    f.file(
+        "PROJECT_CONTEXT.yaml",
+        "services:\n  revenuecat:\n    project: projSecond\n",
+    );
+    let doc = report(&f.project(
+        true,
+        &[("RC_API_KEY", REDACT), ("RC_PROJECT_ID", "projFirst")],
+    ));
+    check(&doc, "project.config", "FAIL", true);
+    check(&doc, "integrations.revenuecat.binding", "FAIL", true);
+    f.file("biner.toml", "[integrations]\nrevenuecat = false\n");
+    f.file("PROJECT_CONTEXT.yaml", "website:\n  path: ../outside\n");
+    let doc = report(&f.project(false, &[]));
+    check(&doc, "project.config", "FAIL", true);
+    check(&doc, "project.website", "FAIL", true);
+    write(
+        &f.base.join("outside/package.json"),
+        r#"{"dependencies":{"astro":"1"},"scripts":{"build":"astro build"}}"#,
+    );
+    symlink(f.base.join("outside"), f.project.join("linked")).unwrap();
+    f.file("PROJECT_CONTEXT.yaml", "website:\n  path: linked\n");
+    check(
+        &report(&f.project(false, &[])),
+        "project.website",
+        "FAIL",
+        true,
+    );
+}
+
+#[test]
+fn tool_required_disabled_undeclared_and_project_owned_path() {
+    let f = Fixture::new();
+    f.app();
+    f.file(
+        "biner.toml",
+        "[integrations]\nrevenuecat = true\nsentry = false\n",
+    );
+    let project_bin = f.project.join("bin");
+    script(&project_bin.join("rc"), "printf 'rc version 1.0.1\\n'");
+    let links = f.base.join("links");
+    fs::create_dir(&links).unwrap();
+    symlink(project_bin.join("rc"), links.join("rc")).unwrap();
+    let paths =
+        std::env::join_paths([Path::new("relative"), &project_bin, &links, &f.tools]).unwrap();
+    let out = f
+        .cmd()
+        .args(["doctor", "--json", "--project"])
+        .arg(&f.project)
+        .env("PATH", paths)
+        .output()
+        .unwrap();
+    assert_eq!(exit(&out), 1);
+    let doc = report(&out);
+    check(&doc, "integrations.revenuecat.tool", "FAIL", true);
+    check(&doc, "integrations.sentry.selection", "SKIPPED", false);
+    check(&doc, "integrations.posthog.selection", "UNKNOWN", false);
+    assert!(
+        !doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "integrations.sentry.tool")
+    );
+}
+
+#[test]
+fn openaso_mcp_verifies_the_local_server_identity() {
+    let f = Fixture::new();
+    f.app();
+    f.file(
+        "biner.toml",
+        "[integrations]\napp_store_connect = false\nrevenuecat = false\nsentry = false\nposthog = false\ncloudflare = false\ncloudkit = false\nopenaso = true\n",
+    );
+    symlink("/usr/bin/curl", f.tools.join("curl")).unwrap();
+    let settings = f
+        .home
+        .join("Library/Application Support/OpenASO/app-state.json");
+    for (server_name, auth, expected, status) in [
+        ("openaso", false, "PASS", 0),
+        ("openaso", true, "PASS", 0),
+        (REDACT, false, "UNKNOWN", 3),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        write(&settings, &json!({"mcp":{"port":port}}).to_string());
+        let endpoint = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "POST /mcp HTTP/1.1");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("Content-Length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["method"], "initialize");
+            assert_eq!(request["params"]["protocolVersion"], "2025-06-18");
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "protocolVersion": request["params"]["protocolVersion"],
+                    "serverInfo": {"name": server_name, "title": "OpenASO", "version": "0.7.0"},
+                    "capabilities": {"tools": {"listChanged": true}}
+                }
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        });
+        let out = f.project(auth, &[("http_proxy", "http://127.0.0.1:1")]);
+        let doc = report(&out);
+        check(&doc, "integrations.openaso.mcp", expected, true);
+        assert_eq!(exit(&out), status);
+        endpoint.join().unwrap();
+    }
+
+    write(&settings, r#"{"mcp":{"port":0}}"#);
+    check(
+        &report(&f.project(false, &[])),
+        "integrations.openaso.mcp",
+        "UNKNOWN",
+        true,
+    );
+    f.file("biner.toml", "[integrations]\nopenaso = false\n");
+    let doc = report(&f.project(false, &[]));
+    check(&doc, "integrations.openaso.selection", "SKIPPED", false);
+    assert!(
+        !doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "integrations.openaso.mcp")
+    );
+}
+
+#[test]
+fn workspace_static_target_and_optional_include_metadata() {
+    let f = Fixture::new();
+    f.app();
+    fs::remove_file(f.project.join("project.yml")).unwrap();
+    f.file("Outer.xcworkspace/contents.xcworkspacedata","<Workspace><Group location=\"group:\"><FileRef location=\"group:App.xcodeproj\"/></Group></Workspace>");
+    f.file("App.xcodeproj/project.pbxproj",&json!({"objects":{
+        "APP":{"isa":"PBXNativeTarget","name":"RealTarget","productType":"com.apple.product-type.application","buildConfigurationList":"LIST"},
+        "LIST":{"isa":"XCConfigurationList","buildConfigurations":["DEBUG"]},
+        "DEBUG":{"isa":"XCBuildConfiguration","baseConfigurationReference":"BASE","buildSettings":{"SUPPORTED_PLATFORMS":"iphoneos iphonesimulator","PRODUCT_BUNDLE_IDENTIFIER":"com.fixture.app","IPHONEOS_DEPLOYMENT_TARGET":"17.0"}},
+        "BASE":{"isa":"PBXFileReference","path":"Config/Base.xcconfig","sourceTree":"SOURCE_ROOT"}
+    }}).to_string());
+    f.file("Config/Base.xcconfig", REDACT);
+    f.tool("git","if [ \"$1\" = --version ]; then printf 'git version 2.54.0\\n'; elif [ \"$8\" = 'HEAD:./Config/Base.xcconfig' ]; then printf '#include \"Secret.xcconfig\"\\n'; else exit 91; fi");
+    // Check that the committed base drives verification even though the worktree content differs.
+    let out = f.project(false, &[]);
+    let doc = report(&out);
+    check(&doc, "project.xcode", "PASS", true);
+    check(&doc, "project.identity", "PASS", true);
+    check(&doc, "project.local_config", "FAIL", true);
+    f.file("Config/Secret.xcconfig", REDACT);
+    chmod(&f.project.join("Config/Secret.xcconfig"), 0o600);
+    check(
+        &report(&f.project(false, &[])),
+        "project.local_config",
+        "PASS",
+        true,
+    );
+}
+
+#[test]
+fn simulator_policy_across_runtimes_and_invalid_pins() {
+    let f = Fixture::new();
+    f.app();
+    f.file("biner.toml", "[integrations]\ncloudkit = true\n");
+    f.pins("  cloudkit_container_id: iCloud.com.fixture.app\n");
+    let original = fs::read_to_string(f.project.join("project.yml")).unwrap();
+    f.file("project.yml",&original.replace("    settings:","    entitlements:\n      properties:\n        com.apple.developer.icloud-services: [CloudKit]\n        com.apple.developer.icloud-container-identifiers: [iCloud.com.fixture.app]\n    settings:"));
+    for (state, expected) in [
+        ("Shutdown", "PASS"),
+        ("Booted", "PASS"),
+        ("Booting", "UNKNOWN"),
+    ] {
+        f.sim(
+            &[(
+                RUNTIME,
+                vec![device(PRIMARY, state), device(PEER, "Shutdown")],
+            )],
+            vec![runtime(RUNTIME, "27.0", true)],
+        );
+        let doc = report(&f.project(false, &[]));
+        check(&doc, "simulators.single_boot", expected, true);
+        check(&doc, "simulators.icloud_peer", "PASS", true);
+    }
+    f.sim(
+        &[
+            (
+                RUNTIME,
+                vec![device(PRIMARY, "Booted"), device(PEER, "Shutdown")],
+            ),
+            (
+                OTHER,
+                vec![device("33333333-3333-3333-3333-333333333333", "Booted")],
+            ),
+        ],
+        vec![runtime(RUNTIME, "27.0", true), runtime(OTHER, "28.0", true)],
+    );
+    let out = f.project(false, &[]);
+    assert_eq!(exit(&out), 1);
+    let doc = report(&out);
+    check(&doc, "simulators.single_boot", "FAIL", true);
+    assert!(
+        row(&doc, "simulators.single_boot")["message"]
+            .as_str()
+            .unwrap()
+            .starts_with('2')
+    );
+    let mut wrong = device(PRIMARY, "Shutdown");
+    wrong["deviceTypeIdentifier"] = json!("com.apple.CoreSimulator.SimDeviceType.iPhone-16");
+    for (devices, version, available, expected) in [
+        (vec![wrong, device(PEER, "Shutdown")], "27.0", true, "FAIL"),
+        (vec![device(PEER, "Shutdown")], "27.0", true, "FAIL"),
+        (
+            vec![device(PRIMARY, "Shutdown"), device(PEER, "Shutdown")],
+            "27.0",
+            false,
+            "FAIL",
+        ),
+        (
+            vec![device(PRIMARY, "Shutdown"), device(PEER, "Shutdown")],
+            "16.4",
+            true,
+            "FAIL",
+        ),
+        (
+            vec![device(PRIMARY, "Unknown"), device(PEER, "Shutdown")],
+            "27.0",
+            true,
+            "UNKNOWN",
+        ),
+    ] {
+        f.sim(
+            &[(RUNTIME, devices)],
+            vec![runtime(RUNTIME, version, available)],
+        );
+        check(
+            &report(&f.project(false, &[])),
+            "simulators.primary",
+            expected,
+            true,
+        );
+    }
+    f.sim(
+        &[(
+            RUNTIME,
+            vec![device(PRIMARY, "Shutdown"), device(PEER, "Shutdown")],
+        )],
+        vec![runtime(RUNTIME, "27.0", true)],
+    );
+    let pins = fs::read_to_string(f.project.join("AGENTS.md")).unwrap();
+    f.file("AGENTS.md", &pins.replace(PEER, PRIMARY));
+    check(
+        &report(&f.project(false, &[])),
+        "simulators.icloud_peer",
+        "FAIL",
+        true,
+    );
+    f.file("AGENTS.md", &pins.replace(PEER, "not-a-udid"));
+    let out = f.project(false, &[]);
+    assert_eq!(exit(&out), 3);
+    check(&report(&out), "simulators.icloud_peer", "UNKNOWN", true);
+}
+
+#[test]
+fn guarded_asc_reads_and_error_classification() {
+    let f = Fixture::new();
+    f.app();
+    let success = "printf '%s\\n' '{\"data\":[{\"id\":\"12345\",\"attributes\":{\"bundleId\":\"com.fixture.app\",\"name\":\"SECRET_FIXTURE_REDACT_ME\"}}]}'";
+    f.asc("7.16.0", success);
+    f.file("biner.toml", "[integrations]\n");
+    let before = snapshot(&f.project);
+    let env = [
+        ("ASC_BEARER_TOKEN_COMMAND", REDACT),
+        ("ASC_PROFILE", REDACT),
+    ];
+    let local = f.project(false, &env);
+    assert_eq!(exit(&local), 0);
+    let doc = report(&local);
+    check(
+        &doc,
+        "integrations.app_store_connect.auth",
+        "NOT_CHECKED",
+        false,
+    );
+    let live = f.project(true, &env);
+    assert_eq!(exit(&live), 0);
+    let doc = report(&live);
+    for suffix in ["auth", "access"] {
+        check(
+            &doc,
+            &format!("integrations.app_store_connect.{suffix}"),
+            "PASS",
+            true,
+        );
+    }
+    assert_eq!(snapshot(&f.project), before);
+    for (body, auth, access, code) in [
+        ("printf '%s\\n' '{\"data\":[]}'".to_owned(),"PASS","FAIL",1),
+        ("printf '%s\\n' '{\"data\":[{}]}'".to_owned(),"UNKNOWN","UNKNOWN",3),
+        (format!("printf '%s\\n' '{{\"schema_version\":1,\"error\":{{\"exit_code\":4,\"http_status\":401,\"message\":\"{REDACT}\"}}}}' >&2; exit 4"),"FAIL","NOT_CHECKED",1),
+        ("printf '%s\\n' '{\"schema_version\":1,\"error\":{\"exit_code\":4,\"http_status\":403}}' >&2; exit 4".to_owned(),"UNKNOWN","FAIL",1),
+        ("printf '401 is not an envelope\\n' >&2; exit 4".to_owned(),"UNKNOWN","UNKNOWN",3),
+    ] {
+        f.asc("7.16.0",&body); let out=f.project(true,&[]); assert_eq!(exit(&out),code); let doc=report(&out);
+        check(&doc,"integrations.app_store_connect.auth",auth,true); check(&doc,"integrations.app_store_connect.access",access,true);
+    }
+    f.asc("7.16.1", success);
+    let out = f.project(true, &[]);
+    assert_eq!(exit(&out), 3);
+    check(
+        &report(&out),
+        "integrations.app_store_connect.auth",
+        "NOT_CHECKED",
+        true,
+    );
+    f.asc("7.16.0", success);
+    chmod(&f.project.join(".asc/config.json"), 0o644);
+    let doc = report(&f.project(true, &[]));
+    check(&doc, "project.credentials", "WARN", false);
+    check(
+        &doc,
+        "integrations.app_store_connect.auth",
+        "NOT_CHECKED",
+        true,
+    );
+    fs::remove_file(f.project.join(".asc/config.json")).unwrap();
+    check(
+        &report(&f.project(true, &[])),
+        "integrations.app_store_connect.auth",
+        "NOT_CHECKED",
+        true,
+    );
+}
+
+#[test]
+fn guarded_rc_and_sentry_require_exact_environment() {
+    let f = Fixture::new();
+    f.app();
+    f.file("PROJECT_CONTEXT.yaml","services:\n  revenuecat:\n    project: projFixture\n  sentry:\n    project: fixture-org/fixture-app\n    project_id: '12345'\n");
+    f.tool("rc","if [ \"$*\" = --version ]; then printf 'rc version 1.0.1\\n'; exit; fi\n[ \"$*\" = 'projects show projFixture --project-id projFixture --json --no-input --no-color' ] && [ \"$RC_API_KEY\" = SECRET_FIXTURE_REDACT_ME ] && [ -z \"$RC_PROJECT_ID$RC_PROFILE\" ] || exit 97\nprintf '%s\\n' '{\"data\":{\"id\":\"projFixture\",\"name\":\"SECRET_FIXTURE_REDACT_ME\"}}'");
+    f.tool("sentry","if [ \"$*\" = --version ]; then printf '4.7.0\\n'; exit; fi\n[ \"$*\" = 'project view fixture-org/fixture-app --fresh --json --fields id,slug,hasAccess,organization' ] && [ \"$SENTRY_AUTH_TOKEN\" = SECRET_FIXTURE_REDACT_ME ] && [ \"$SENTRY_URL\" = https://sentry.io ] && [ \"$SENTRY_NO_TELEMETRY\" = 1 ] && [ -z \"$SENTRY_ORG$SENTRY_PROJECT\" ] || exit 97\nprintf '%s\\n' '{\"id\":\"12345\",\"slug\":\"fixture-app\",\"hasAccess\":true,\"organization\":{\"slug\":\"fixture-org\"}}'");
+    let mut env = [
+        ("RC_API_KEY", REDACT),
+        ("RC_PROJECT_ID", "projFixture"),
+        ("RC_PROFILE", REDACT),
+        ("SENTRY_AUTH_TOKEN", REDACT),
+        ("SENTRY_ORG", "fixture-org"),
+        ("SENTRY_PROJECT", "fixture-app"),
+        ("SENTRY_URL", "invalid"),
+    ];
+    let out = f.project(true, &env);
+    assert_eq!(exit(&out), 0);
+    let doc = report(&out);
+    for svc in ["revenuecat", "sentry"] {
+        for part in ["auth", "access"] {
+            check(&doc, &format!("integrations.{svc}.{part}"), "PASS", true);
+        }
+    }
+    env[1].1 = "projAnother";
+    env[5].1 = "other";
+    let out = f.project(true, &env);
+    assert_eq!(exit(&out), 3);
+    let doc = report(&out);
+    for svc in ["revenuecat", "sentry"] {
+        check(
+            &doc,
+            &format!("integrations.{svc}.auth"),
+            "NOT_CHECKED",
+            true,
+        );
+    }
+}
