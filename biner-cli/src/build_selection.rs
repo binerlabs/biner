@@ -2,6 +2,10 @@ use super::*;
 use crate::simulator::udid;
 use quick_xml::events::{BytesStart, Event};
 
+#[path = "test_selection.rs"]
+mod test_selection;
+pub(crate) use test_selection::{TestKind, TestSelection, resolve_tests};
+
 const INVALID_SCOPE: &str = "Run biner build from an iOS project or pass --project <PATH>.";
 const GENERATED_MISSING: &str = "The generated Xcode project is missing. Run the project's XcodeGen generation workflow and retry.";
 const INVALID_BUNDLE: &str =
@@ -26,6 +30,11 @@ pub(crate) struct BuildSelection {
     pub primary_udid: String,
     pub private_destination: bool,
     pub minimum: Vec<u32>,
+    pub bundle_id: Option<String>,
+    pub cloudkit_peer: Option<String>,
+    pub scheme_file: PathBuf,
+    scheme_owner: PathBuf,
+    project_members: Vec<PathBuf>,
 }
 
 pub(crate) fn build_scope(
@@ -68,9 +77,19 @@ pub(crate) fn resolve_build(
     root: &Path,
     explicit: Option<&Path>,
     home: &Path,
+    plist: impl FnMut(&Path) -> Option<Value>,
+) -> Result<BuildSelection, &'static str> {
+    resolve_simulator(root, explicit, home, true, plist)
+}
+
+pub(crate) fn resolve_simulator(
+    root: &Path,
+    explicit: Option<&Path>,
+    home: &Path,
+    initialize: bool,
     mut plist: impl FnMut(&Path) -> Option<Value>,
 ) -> Result<BuildSelection, &'static str> {
-    let (settings, context, mut spec, invalid) = documents(root, Some(home));
+    let (settings, context, mut spec, invalid) = documents(root, Some(home), initialize);
     let (Pins { studio, app }, toggles) = settings?;
     if invalid {
         return Err("Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.");
@@ -83,87 +102,11 @@ pub(crate) fn resolve_build(
         } else {
             "Declare a literal primary simulator UDID in canonical studio metadata."
         })?;
-    let gen_name = spec.name.take().and_then(nonempty);
-    let generated = gen_name
-        .as_ref()
-        .map(|name| {
-            let path = bundle(root, None, None, Some(name.clone()), Policy::Build)
-                .map_err(bundle_message)?;
-            match path.join("project.pbxproj").symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(GENERATED_MISSING),
-                Err(_) => Err(INVALID_BUNDLE),
-                Ok(_)
-                    if !within(root, &path.join("project.pbxproj")).is_ok_and(|p| p.is_file()) =>
-                {
-                    Err(INVALID_BUNDLE)
-                }
-                Ok(_) => Ok(path),
-            }
-        })
-        .transpose()?;
-    let pin = app.xcode_project_or_workspace.and_then(nonempty);
-    let selected = match &generated {
-        Some(path) if explicit.is_none() && pin.is_none() => path.clone(),
-        _ => bundle(root, explicit, pin, None, Policy::Build).map_err(bundle_message)?,
-    };
-    let (kind, members) = match bundle_type(&selected) {
-        Some("xcodeproj") => (BundleKind::Project, vec![selected.clone()]),
-        Some("xcworkspace") => (
-            BundleKind::Workspace,
-            workspace(root, &selected, Policy::Build).ok_or(INVALID_BUNDLE)?,
-        ),
-        _ => return Err(INVALID_BUNDLE),
-    };
-    if generated.as_ref().is_some_and(|p| !members.contains(p)) {
-        return Err(INVALID_BUNDLE);
-    }
-    let scheme_pin = app.scheme.and_then(nonempty);
-    if scheme_pin
-        .as_ref()
-        .is_some_and(|pin| !spec.schemes.is_empty() && !spec.schemes.contains_key(pin))
-    {
-        return Err(INVALID_SCHEME);
-    }
-    let required = scheme_pin.as_deref().or_else(|| {
-        (spec.schemes.len() == 1).then(|| spec.schemes.first_key_value().unwrap().0.as_str())
-    });
-    if required.is_some_and(|name| !display_name(name)) {
-        return Err(INVALID_SCHEME);
-    }
-    let bases = std::iter::once(selected.as_path()).chain(
-        members
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|p| *p != selected),
-    );
-    let mut schemes =
-        scheme_files(root, bases, required, Policy::Build).map_err(|_| INVALID_SCHEME)?;
-    if schemes.len() != 1 {
-        return Err(INVALID_SCHEME);
-    }
-    let scheme = schemes.pop().unwrap();
-    let projects = members
-        .iter()
-        .map(|p| {
-            let project = BuildProject::load(root, p, &mut plist).ok_or(INVALID_BUNDLE)?;
-            Ok((p.as_path(), project))
-        })
-        .collect::<Result<BTreeMap<_, _>, &str>>()?;
-    let (project, id) = running_app(root, &scheme, &projects).ok_or(INVALID_TARGET)?;
-    if generated.as_deref().is_some_and(|p| p != project) {
-        return Err(INVALID_BUNDLE);
-    }
-    let pbx = &projects[project];
-    let target = pbx.target(&id).ok_or(INVALID_TARGET)?;
-    let app_target = target["name"].as_str().ok_or(INVALID_TARGET)?;
-    if app
-        .app_target
-        .and_then(nonempty)
-        .is_some_and(|p| p != app_target)
-    {
-        return Err(INVALID_TARGET);
-    }
-    let settings = pbx.debug_settings(target).ok_or(INVALID_DEBUG)?;
+    let native = native_selection(root, explicit, &app, &spec, NativeAction::Run, &mut plist)?;
+    let pbx = &native.pbx;
+    let target = pbx.target(&native.target_id).ok_or(INVALID_TARGET)?;
+    let app_target = native.app_target.as_str();
+    let settings = pbx.settings(target, "Debug").ok_or(INVALID_DEBUG)?;
     let gen_has_targets = !spec.targets.is_empty();
     spec.targets.retain(|name, _| name == app_target);
     let project_settings = spec
@@ -201,6 +144,8 @@ pub(crate) fn resolve_build(
     {
         return Err(INVALID_TARGET);
     }
+    let mut cloudkit = toggles.values()[5] != Some(false)
+        && (app.cloudkit_container_id.is_some() || context.services.cloudkit.is_some());
     if studio.migrated {
         let teams = [
             settings.development_team.as_deref(),
@@ -222,7 +167,7 @@ pub(crate) fn resolve_build(
 
         let [_, rc, sentry, posthog, cf, _, _] = toggles.values();
         if [rc, sentry, posthog].contains(&Some(false)) {
-            let native = pbx_targets(project, &pbx.data)
+            let native = pbx_targets(&native.app_project, &pbx.data)
                 .ok_or(INVALID_TARGET)?
                 .into_iter()
                 .find(|t| t.name == app_target);
@@ -260,12 +205,10 @@ pub(crate) fn resolve_build(
             .into_iter()
             .chain(native_entitlements.as_ref())
         {
-            manifest::reject_disabled(
-                &toggles,
-                Service::CloudKit,
-                entitlements.services.iter().any(|s| s == "CloudKit")
-                    || !entitlements.containers.is_empty(),
-            )?;
+            let enabled = entitlements.services.iter().any(|s| s == "CloudKit")
+                || !entitlements.containers.is_empty();
+            manifest::reject_disabled(&toggles, Service::CloudKit, enabled)?;
+            cloudkit |= enabled;
             if let Some(pin) = app.cloudkit_container_id.as_deref()
                 && !entitlements.containers.is_empty()
                 && !entitlements.containers.iter().any(|s| s == pin)
@@ -296,20 +239,292 @@ pub(crate) fn resolve_build(
             .into_iter()
             .filter_map(|s| s.product_bundle_identifier.filter(|id| !expression(id))),
     );
-    if ids.iter().any(|id| !bundle_id(id)) || reconcile(ids).is_err() {
-        return Err("Reconcile the declared app bundle identifier with the Debug build settings.");
+    let bundle_error =
+        "Reconcile the declared app bundle identifier with the Debug build settings.";
+    if ids.iter().any(|id| !bundle_id(id)) {
+        return Err(bundle_error);
     }
-    let app_project = project.to_owned();
-    let scheme = scheme.name;
+    let bundle_id = reconcile(ids).map_err(|_| bundle_error)?;
+    let cloudkit_peer = studio
+        .icloud_peer_simulator_udid
+        .filter(|pin| cloudkit && udid(pin) && !pin.eq_ignore_ascii_case(&primary_udid));
     Ok(BuildSelection {
-        bundle: selected,
-        kind,
-        scheme,
-        app_target: app_target.to_owned(),
-        app_project,
+        bundle: native.bundle,
+        kind: native.kind,
+        scheme: native.scheme,
+        app_target: native.app_target,
+        app_project: native.app_project,
         primary_udid,
         private_destination: studio.migrated,
         minimum,
+        bundle_id,
+        cloudkit_peer,
+        scheme_file: native.scheme_file,
+        scheme_owner: native.scheme_owner,
+        project_members: native.members,
+    })
+}
+
+enum NativeAction {
+    Run,
+    Archive,
+}
+
+struct NativeSelection {
+    bundle: PathBuf,
+    kind: BundleKind,
+    scheme: String,
+    scheme_file: PathBuf,
+    scheme_owner: PathBuf,
+    members: Vec<PathBuf>,
+    app_target: String,
+    app_project: PathBuf,
+    target_id: String,
+    pbx: BuildProject,
+}
+
+fn native_selection(
+    root: &Path,
+    explicit: Option<&Path>,
+    app: &App,
+    spec: &Gen,
+    action: NativeAction,
+    plist: &mut impl FnMut(&Path) -> Option<Value>,
+) -> Result<NativeSelection, &'static str> {
+    let gen_name = spec.name.clone().and_then(nonempty);
+    let generated = gen_name
+        .map(|name| {
+            let path =
+                bundle(root, None, None, Some(name), Policy::Build).map_err(bundle_message)?;
+            let file = path.join("project.pbxproj");
+            match file.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(GENERATED_MISSING),
+                Ok(_) if within(root, &file).is_ok_and(|p| p.is_file()) => Ok(path),
+                _ => Err(INVALID_BUNDLE),
+            }
+        })
+        .transpose()?;
+    let pin = app.xcode_project_or_workspace.clone().and_then(nonempty);
+    let selected = match &generated {
+        Some(path) if explicit.is_none() && pin.is_none() => path.clone(),
+        _ => bundle(root, explicit, pin, None, Policy::Build).map_err(bundle_message)?,
+    };
+    let (kind, members) = match bundle_type(&selected) {
+        Some("xcodeproj") => (BundleKind::Project, vec![selected.clone()]),
+        Some("xcworkspace") => (
+            BundleKind::Workspace,
+            workspace(root, &selected, Policy::Build).ok_or(INVALID_BUNDLE)?,
+        ),
+        _ => return Err(INVALID_BUNDLE),
+    };
+    if generated.as_ref().is_some_and(|p| !members.contains(p)) {
+        return Err(INVALID_BUNDLE);
+    }
+    let scheme_pin = app.scheme.as_deref().filter(|s| !s.trim().is_empty());
+    if scheme_pin.is_some_and(|pin| !spec.schemes.is_empty() && !spec.schemes.contains_key(pin)) {
+        return Err(INVALID_SCHEME);
+    }
+    let required = scheme_pin.or_else(|| {
+        (spec.schemes.len() == 1).then(|| spec.schemes.first_key_value().unwrap().0.as_str())
+    });
+    if required.is_some_and(|name| !display_name(name)) {
+        return Err(INVALID_SCHEME);
+    }
+    let bases = std::iter::once(selected.as_path()).chain(
+        members
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|p| *p != selected),
+    );
+    let mut schemes =
+        scheme_files(root, bases, required, Policy::Build).map_err(|_| INVALID_SCHEME)?;
+    if schemes.len() != 1 {
+        return Err(INVALID_SCHEME);
+    }
+    let scheme = schemes.pop().unwrap();
+    let mut projects = members
+        .iter()
+        .map(|p| {
+            let project = BuildProject::load(root, p, plist).ok_or(INVALID_BUNDLE)?;
+            Ok((p.as_path(), project))
+        })
+        .collect::<Result<BTreeMap<_, _>, &str>>()?;
+    let (flag, error) = match action {
+        NativeAction::Run => (b"buildForRunning".as_slice(), INVALID_TARGET),
+        NativeAction::Archive => {
+            #[derive(Deserialize)]
+            struct Scheme {
+                #[serde(rename = "ArchiveAction")]
+                archive: Archive,
+            }
+            #[derive(Deserialize)]
+            struct Archive {
+                #[serde(rename = "@buildConfiguration")]
+                config: String,
+            }
+            const ARCHIVE: &str =
+                "Verify the shared scheme has a Release Archive action for the intended iOS app.";
+            let scheme: Scheme =
+                quick_xml::de::from_str(&xml(&scheme.path).ok_or(ARCHIVE)?).map_err(|_| ARCHIVE)?;
+            if scheme.archive.config != "Release" {
+                return Err(ARCHIVE);
+            }
+            (b"buildForArchiving".as_slice(), ARCHIVE)
+        }
+    };
+    let (app_project, target_id) = action_app(root, &scheme, &projects, flag).ok_or(error)?;
+    if generated.as_deref().is_some_and(|p| p != app_project) {
+        return Err(INVALID_BUNDLE);
+    }
+    let pbx = projects.remove(app_project).unwrap();
+    let target = pbx.target(&target_id).ok_or(error)?;
+    let app_target = target["name"].as_str().ok_or(error)?;
+    if app
+        .app_target
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty() && p != app_target)
+    {
+        return Err(error);
+    }
+    let SchemeFile {
+        name: scheme,
+        path: scheme_file,
+        owner,
+    } = scheme;
+    let scheme_owner = owner.to_owned();
+    let app_project = app_project.to_owned();
+    let app_target = app_target.to_owned();
+    Ok(NativeSelection {
+        bundle: selected,
+        kind,
+        scheme,
+        scheme_file,
+        scheme_owner,
+        members,
+        app_target,
+        app_project,
+        target_id,
+        pbx,
+    })
+}
+
+pub(crate) struct DistributionSelection {
+    pub bundle: PathBuf,
+    pub kind: BundleKind,
+    pub scheme: String,
+    pub app_project: PathBuf,
+    pub app_target: String,
+    pub bundle_id: String,
+    pub team: String,
+    pub asc_app_id: Option<String>,
+    pub asc_disabled: bool,
+    pub purchase_qa: bool,
+    pub cloudkit_qa: bool,
+    pub private_pins: [Option<String>; 2],
+}
+
+pub(crate) fn resolve_distribution(
+    root: &Path,
+    explicit: Option<&Path>,
+    home: &Path,
+    initialize: bool,
+    mut plist: impl FnMut(&Path) -> Option<Value>,
+) -> Result<DistributionSelection, &'static str> {
+    let mut invalid = false;
+    let context: Context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
+    let spec: Gen = document(root, "project.yml", yaml, &mut invalid);
+    if invalid {
+        return Err("Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.");
+    }
+    let (Pins { studio, app }, toggles) = manifest::load(root, Some(home), initialize)?;
+    let native = native_selection(
+        root,
+        explicit,
+        &app,
+        &spec,
+        NativeAction::Archive,
+        &mut plist,
+    )?;
+    let settings = native
+        .pbx
+        .settings(
+            native.pbx.target(&native.target_id).ok_or(INVALID_TARGET)?,
+            "Release",
+        )
+        .ok_or("The selected app target has no valid Release configuration.")?;
+    let bundle = reconcile(
+        [
+            app.bundle_id,
+            context.bundle_id,
+            settings
+                .product_bundle_identifier
+                .filter(|s| !expression(s)),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .ok()
+    .flatten()
+    .filter(|id| bundle_id(id))
+    .ok_or("Reconcile the intended bundle ID with the Release app target.")?;
+    let team = app
+        .apple_team_override
+        .or(studio.apple_development_team)
+        .filter(|s| manifest::team_id(s))
+        .ok_or("Declare the intended Apple team in studio or app configuration.")?;
+    if settings
+        .development_team
+        .as_deref()
+        .is_some_and(|s| !expression(s) && s != team)
+    {
+        return Err("Reconcile the intended Apple team with the Release configuration.");
+    }
+    let purchase_qa = toggles.values()[1] == Some(true)
+        || app.revenuecat_project_id.is_some()
+        || app
+            .asc_store_product_ids
+            .as_ref()
+            .is_some_and(|list| !list.is_empty())
+        || context.services.revenuecat.is_some()
+        || context
+            .services
+            .app_store_connect
+            .as_ref()
+            .is_some_and(|asc| asc.lifetime_iap.is_some());
+    let cloudkit_qa = toggles.values()[5] == Some(true)
+        || app.cloudkit_container_id.is_some()
+        || context.services.cloudkit.is_some();
+    let asc_app_id = reconcile(
+        [
+            scalar_text(app.asc_app_id.as_ref()),
+            context
+                .services
+                .app_store_connect
+                .and_then(|asc| asc.app_id.map(Scalar::text)),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .map_err(|_| "The App Store Connect app ID conflicts with project evidence.")?;
+    if asc_app_id.as_deref().is_some_and(|id| !numeric(id)) {
+        return Err("The App Store Connect app ID must be numeric.");
+    }
+    Ok(DistributionSelection {
+        bundle: native.bundle,
+        kind: native.kind,
+        scheme: native.scheme,
+        app_project: native.app_project,
+        app_target: native.app_target,
+        bundle_id: bundle,
+        team,
+        asc_app_id,
+        asc_disabled: toggles.values()[0] == Some(false),
+        purchase_qa,
+        cloudkit_qa,
+        private_pins: [
+            studio.primary_simulator_udid,
+            studio.icloud_peer_simulator_udid,
+        ],
     })
 }
 
@@ -375,27 +590,27 @@ impl BuildProject {
             .then_some(list["buildConfigurations"].as_array()?.as_slice())
     }
 
-    fn debug(&self, item: &Value) -> Option<Option<Settings>> {
-        let mut debug = None;
+    fn configuration(&self, item: &Value, name: &str) -> Option<Option<Settings>> {
+        let mut selected = None;
         for id in self.configs(item)? {
             let config = self.object(id)?;
-            if config["name"] == "Debug" {
-                if debug.is_some()
+            if config["name"] == name {
+                if selected.is_some()
                     || config["isa"] != "XCBuildConfiguration"
                     || !config["buildSettings"].is_object()
                 {
                     return None;
                 }
-                debug = Some(Settings::deserialize(&config["buildSettings"]).ok()?);
+                selected = Some(Settings::deserialize(&config["buildSettings"]).ok()?);
             }
         }
-        Some(debug)
+        Some(selected)
     }
 
-    fn debug_settings(&self, target: &Value) -> Option<Settings> {
+    fn settings(&self, target: &Value, name: &str) -> Option<Settings> {
         Some(
-            self.debug(target)??
-                .over(self.debug(self.root()?)?.unwrap_or_default()),
+            self.configuration(target, name)??
+                .over(self.configuration(self.root()?, name)?.unwrap_or_default()),
         )
     }
 }
@@ -411,10 +626,11 @@ fn attr(element: &BytesStart<'_>, key: &[u8]) -> Option<String> {
     )
 }
 
-fn running_app<'a>(
+fn action_app<'a>(
     root: &Path,
     scheme: &SchemeFile<'_>,
     projects: &BTreeMap<&'a Path, BuildProject>,
+    flag: &[u8],
 ) -> Option<(&'a Path, String)> {
     let mut ancestors = Vec::new();
     let mut seen_reference = false;
@@ -433,8 +649,7 @@ fn running_app<'a>(
                     [true, true] => name == b"BuildActionEntries",
                     [true, true, true] => {
                         seen_reference = false;
-                        name == b"BuildActionEntry"
-                            && attr(e, b"buildForRunning").as_deref() == Some("YES")
+                        name == b"BuildActionEntry" && attr(e, flag).as_deref() == Some("YES")
                     }
                     [true, true, true, true] if name == b"BuildableReference" => {
                         seen_reference = true;

@@ -90,13 +90,9 @@ fn build(
         &selection.minimum,
     )
     .map_err(|message| (FailureCode::DestinationUnavailable, message))?;
-    let destination = format!("platform=iOS Simulator,id={}", selection.primary_udid);
-    let private_pin = if selection.private_destination {
-        Some(selection.primary_udid)
-    } else {
-        report.destination_udid = Some(selection.primary_udid);
-        None
-    };
+    if !selection.private_destination {
+        report.destination_udid = Some(selection.primary_udid.clone());
+    }
 
     let cache = Cache::acquire(&host.home, &root, &selection.bundle, &selection.scheme).map_err(
         |error| match error {
@@ -104,26 +100,47 @@ fn build(
             CacheError::Io => (FailureCode::IoError, CACHE_IO.into()),
         },
     )?;
+    let result = compile(
+        &xcode,
+        &host.home,
+        &selection,
+        &selection.primary_udid,
+        &cache,
+        timeout,
+        report,
+    );
+    if selection.private_destination {
+        report.redact_destination(&selection.primary_udid);
+    }
+    result
+}
+
+pub(crate) fn compile(
+    xcode: &Xcode,
+    home: &Path,
+    selection: &config::BuildSelection,
+    pin: &str,
+    cache: &Cache,
+    timeout: Duration,
+    report: &mut BuildReport,
+) -> Result<(), Failed> {
+    cache
+        .invalidate_run_receipt()
+        .map_err(|_| (FailureCode::IoError, CACHE_IO.into()))?;
     report.derived_data_path = Some(path_text(&cache.derived));
     let (log, log_path) = cache
         .log()
         .map_err(|_| (FailureCode::IoError, CACHE_IO.into()))?;
     report.log_path = Some(path_text(&log_path));
 
-    let mut command = build_process::command(&xcode.executable, &xcode.developer, &host.home);
+    let mut command =
+        xcode.project_command(home, selection.kind, &selection.bundle, &selection.scheme);
     command
-        .arg(match selection.kind {
-            BundleKind::Project => "-project",
-            BundleKind::Workspace => "-workspace",
-        })
-        .arg(&selection.bundle)
         .args([
-            "-scheme",
-            &selection.scheme,
             "-configuration",
             "Debug",
             "-destination",
-            &destination,
+            &destination(pin),
             "-derivedDataPath",
         ])
         .arg(&cache.derived)
@@ -141,9 +158,6 @@ fn build(
         report.pass();
     }
     report.record(evidence);
-    if let Some(pin) = private_pin {
-        report.redact_destination(&pin);
-    }
     if let Some(code) = execution.failure {
         return Err((
             code,
@@ -172,11 +186,15 @@ fn build(
     Ok(())
 }
 
-fn path_text(path: &Path) -> String {
+pub(crate) fn destination(pin: &str) -> String {
+    format!("platform=iOS Simulator,id={pin}")
+}
+
+pub(crate) fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-enum CacheError {
+pub(crate) enum CacheError {
     Busy,
     Io,
 }
@@ -187,14 +205,19 @@ impl From<io::Error> for CacheError {
     }
 }
 
-struct Cache {
+pub(crate) struct Cache {
     _lock: File,
-    slot: PathBuf,
-    derived: PathBuf,
+    pub slot: PathBuf,
+    pub derived: PathBuf,
 }
 
 impl Cache {
-    fn acquire(home: &Path, root: &Path, bundle: &Path, scheme: &str) -> Result<Self, CacheError> {
+    pub(crate) fn acquire(
+        home: &Path,
+        root: &Path,
+        bundle: &Path,
+        scheme: &str,
+    ) -> Result<Self, CacheError> {
         let base = home.join("Library/Caches/biner/build-v1");
         let identity = slot_identity(root, bundle, scheme);
         let hash = identity.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &b| {
@@ -205,36 +228,10 @@ impl Cache {
         if base.starts_with(root) || slot.starts_with(root) || !local(home) {
             return Err(CacheError::Io);
         }
-        let mut path = home.to_owned();
-        for (part, mask) in [
-            ("Library", 0o022),
-            ("Caches", 0o022),
-            ("biner", 0o077),
-            ("build-v1", 0o077),
-            (&name, 0o077),
-        ] {
-            path.push(part);
-            directory(&path, mask)?;
-        }
-
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(slot.join("lock"))?;
-        private_file(&lock)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            return Err(
-                if io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
-                    CacheError::Busy
-                } else {
-                    CacheError::Io
-                },
-            );
-        }
+        private_cache(home, root)?;
+        directory(&base, 0o077)?;
+        directory(&slot, 0o077)?;
+        let lock = exclusive_lock(&slot.join("lock"))?;
         label(&slot, &identity)?;
         let derived = slot.join("DerivedData");
         directory(&derived, 0o077)?;
@@ -245,7 +242,14 @@ impl Cache {
         })
     }
 
-    fn log(&self) -> io::Result<(File, PathBuf)> {
+    pub(crate) fn invalidate_run_receipt(&self) -> io::Result<()> {
+        match fs::remove_file(self.slot.join("run-product.json")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) fn log(&self) -> io::Result<(File, PathBuf)> {
         let attempt = tempfile::Builder::new()
             .prefix("attempt-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -264,6 +268,40 @@ impl Cache {
     }
 }
 
+pub(crate) fn private_cache(home: &Path, root: &Path) -> io::Result<PathBuf> {
+    let mut path = home.join("Library/Caches/biner");
+    if path.starts_with(root) || !local(home) {
+        return Err(io::Error::other(
+            "cache is not outside the project on a local filesystem",
+        ));
+    }
+    path = home.to_owned();
+    for (part, mask) in [("Library", 0o022), ("Caches", 0o022), ("biner", 0o077)] {
+        path.push(part);
+        directory(&path, mask)?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    private_file(&file)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Ok(file)
+    } else if io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Err(CacheError::Busy)
+    } else {
+        Err(CacheError::Io)
+    }
+}
+
 fn slot_identity(root: &Path, bundle: &Path, scheme: &str) -> Vec<u8> {
     let fields = [
         root.as_os_str().as_bytes(),
@@ -278,7 +316,7 @@ fn slot_identity(root: &Path, bundle: &Path, scheme: &str) -> Vec<u8> {
     identity
 }
 
-fn directory(path: &Path, mask: u32) -> io::Result<()> {
+pub(crate) fn directory(path: &Path, mask: u32) -> io::Result<()> {
     let metadata = match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match fs::DirBuilder::new().mode(0o700).create(path) {
@@ -317,7 +355,7 @@ fn local(_: &Path) -> bool {
     false
 }
 
-fn private_file(file: &File) -> io::Result<()> {
+pub(crate) fn private_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -361,23 +399,46 @@ fn label(slot: &Path, identity: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-struct BuildHost {
-    cwd: PathBuf,
-    home: PathBuf,
+pub(crate) struct BuildHost {
+    pub cwd: PathBuf,
+    pub home: PathBuf,
     developer_override: Option<OsString>,
     plutil: PathBuf,
     xcode_select: PathBuf,
-    xcrun: PathBuf,
+    pub xcrun: PathBuf,
     uname: PathBuf,
 }
 
-struct Xcode {
-    developer: PathBuf,
+pub(crate) struct Xcode {
+    pub developer: PathBuf,
     executable: PathBuf,
 }
 
+impl Xcode {
+    pub(crate) fn export_command(&self, home: &Path) -> std::process::Command {
+        build_process::command(&self.executable, &self.developer, home)
+    }
+
+    pub(crate) fn project_command(
+        &self,
+        home: &Path,
+        kind: BundleKind,
+        bundle: &Path,
+        scheme: &str,
+    ) -> std::process::Command {
+        let mut cmd = build_process::command(&self.executable, &self.developer, home);
+        cmd.arg(match kind {
+            BundleKind::Project => "-project",
+            BundleKind::Workspace => "-workspace",
+        })
+        .arg(bundle)
+        .args(["-scheme", scheme]);
+        cmd
+    }
+}
+
 impl BuildHost {
-    fn system() -> Option<Self> {
+    pub(crate) fn system() -> Option<Self> {
         Some(Self {
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             home: account_home()?,
@@ -389,7 +450,17 @@ impl BuildHost {
         })
     }
 
-    fn xcode(&self, root: &Path) -> Option<Xcode> {
+    pub(crate) fn plist(&self, path: &Path) -> Option<serde_json::Value> {
+        process::plist(path, |args| {
+            process::system_probe(&self.plutil, args, Probe::AppleLarge, None)
+        })
+    }
+
+    pub(crate) fn xcode(&self, root: &Path) -> Option<Xcode> {
+        self.xcode_for(root, "iPhoneSimulator")
+    }
+
+    pub(crate) fn xcode_for(&self, root: &Path, platform: &str) -> Option<Xcode> {
         let developer = process::normalize_developer(
             self.developer_override.clone(),
             || {
@@ -420,7 +491,7 @@ impl BuildHost {
                 return None;
             }
         }
-        let sdks = developer.join("Platforms/iPhoneSimulator.platform/Developer/SDKs");
+        let sdks = developer.join(format!("Platforms/{platform}.platform/Developer/SDKs"));
         if !sdks
             .canonicalize()
             .is_ok_and(|p| p.starts_with(&developer) && p.is_dir())
@@ -448,14 +519,8 @@ impl BuildHost {
         if boot != State::Pass {
             return Err(format!("{reason} {BOOT_ADVICE}"));
         }
-        let arch = process::system_probe(&self.uname, &["-m"], Probe::Apple, None)
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok());
-        let arch = arch
-            .as_deref()
-            .map(str::trim)
-            .filter(|arch| matches!(*arch, "arm64" | "x86_64"))
+        let arch = self
+            .arch()
             .ok_or_else(|| format!("Host architecture could not be verified. {BOOT_ADVICE}"))?;
         let (status, reason, _) = simulator::pinned(
             &list,
@@ -463,12 +528,18 @@ impl BuildHost {
             None,
             Some(minimum),
             Some(true),
-            Some(arch),
+            Some(&arch),
         );
         if status != State::Pass {
             return Err(format!("{reason} {PIN_ADVICE}"));
         }
         Ok(())
+    }
+
+    pub(crate) fn arch(&self) -> Option<String> {
+        let out = process::system_probe(&self.uname, &["-m"], Probe::Apple, None).ok()?;
+        let arch = std::str::from_utf8(&out.stdout).ok()?.trim();
+        (out.status.success() && matches!(arch, "arm64" | "x86_64")).then(|| arch.to_owned())
     }
 }
 

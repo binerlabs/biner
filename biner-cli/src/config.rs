@@ -14,7 +14,10 @@ use std::{
 mod build_selection;
 #[path = "config_manifest.rs"]
 mod manifest;
-pub(crate) use build_selection::{BundleKind, build_scope, resolve_build};
+pub(crate) use build_selection::{
+    BuildSelection, BundleKind, DistributionSelection, TestKind, TestSelection, build_scope,
+    resolve_build, resolve_distribution, resolve_simulator, resolve_tests,
+};
 
 const LIMIT: u64 = 1024 * 1024;
 const BINER_TOML: &str = "biner.toml";
@@ -551,11 +554,11 @@ fn document<T: Default>(
     parsed.unwrap_or_default()
 }
 
-fn documents(root: &Path, home: Option<&Path>) -> (Loaded, Context, Gen, bool) {
+fn documents(root: &Path, home: Option<&Path>, initialize: bool) -> (Loaded, Context, Gen, bool) {
     let mut invalid = false;
     let context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
     let spec = document(root, "project.yml", yaml, &mut invalid);
-    let settings = manifest::load(root, home).and_then(|(pins, toggles)| {
+    let settings = manifest::load(root, home, initialize).and_then(|(pins, toggles)| {
         if pins.studio.migrated {
             manifest::evidence(&pins, &toggles, &context)?;
         }
@@ -1750,7 +1753,7 @@ pub fn inspect(
             format!("{name} {}.", if exists { "present" } else { "not present" }),
         );
     }
-    let (settings, context, spec, mut invalid) = documents(root, home);
+    let (settings, context, spec, mut invalid) = documents(root, home, true);
     let options_error = settings.as_ref().err().copied();
     invalid |= options_error.is_some();
     let (Pins { studio, app }, toggles) = settings.unwrap_or_default();

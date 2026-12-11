@@ -10,6 +10,259 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+fn isolated_runtime_fixture(name: &str) -> bool {
+    const MARKER: &str = "BINER_ISOLATED_RUNTIME_FIXTURE";
+    if env::var(MARKER).as_deref() == Ok(name) {
+        return true;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+        .env_clear()
+        .env(MARKER, name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    false
+}
+
+#[test]
+fn run_builds_incrementally_and_reuses_only_the_verified_product() {
+    use crate::operation::{Deadline, Report, Role};
+    if !isolated_runtime_fixture("run_builds_incrementally_and_reuses_only_the_verified_product") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let blocked = inventory(
+        vec![device(PRIMARY, "Shutdown"), device(PEER, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let active = inventory(
+        vec![device(PRIMARY, "Booted"), device(PEER, "Shutdown")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let state = f.base.join("sim-inventory");
+    let ledger = f.base.join("sim-actions");
+    let launch_argv = f.base.join("launch-argv");
+    write(&state, blocked.to_string());
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"if [ "$1" = vtool ]; then
+  printf ' platform IOSSIMULATOR\n'
+  exit
+fi
+[ "$1" = simctl ] || exit 91
+case "$2" in
+ list) /bin/cat {state} ;;
+ bootstatus) [ "$3" = {pin} ] && printf 'ready\n' ;;
+ install) [ "$3" = {pin} ] && [ -f "$4/Info.plist" ] || exit 91 ;;
+ launch) [ "$3" = --terminate-running-process ] && [ "$4" = {pin} ] || exit 91
+         printf '%s\n' "$@" > {launch_argv}
+         printf '%s: 4321\n' "$5" ;;
+ *) exit 91 ;;
+esac
+printf '%s\n' "$2" >> {ledger}"#,
+            state = shell_path(&state),
+            ledger = shell_path(&ledger),
+            launch_argv = shell_path(&launch_argv),
+            pin = shell_quote(PRIMARY),
+        ),
+    );
+    f.native(&format!(
+        r#"case "${{11}}" in
+  build)
+    dir="${{10}}/Build/Products/Debug-iphonesimulator/Fixture.app"
+    /bin/mkdir -p "$dir"
+    printf '%s' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.fixture.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>' > "$dir/Info.plist"
+    printf 'binary' > "$dir/Fixture"
+    /bin/chmod 700 "$dir/Fixture"
+    printf 'incremental build without validation output\n' ;;
+  -showBuildSettings)
+    printf '[{{"target":"{TARGET}","buildSettings":{{"CONFIGURATION":"Debug","PLATFORM_NAME":"iphonesimulator","PRODUCT_BUNDLE_IDENTIFIER":"com.fixture.app","PRODUCT_TYPE":"com.apple.product-type.application","PROJECT_FILE_PATH":"%s","TARGET_BUILD_DIR":"%s/Build/Products/Debug-iphonesimulator","FULL_PRODUCT_NAME":"Fixture.app","EXECUTABLE_PATH":"Fixture.app/Fixture"}}}}]\n' {project} "${{10}}" ;;
+  *) exit 91 ;;
+esac"#,
+        project = shell_path(&f.bundle),
+    ));
+    let invoke = |reuse, args: &[String]| {
+        let mut report = Report::new("run");
+        let result = crate::run::execute(
+            &f.host(),
+            Some(&f.root),
+            Role::Primary,
+            reuse,
+            args,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        );
+        (result, serde_json::to_value(report).unwrap())
+    };
+    assert!(invoke(false, &[]).0.is_err());
+    assert_eq!(f.spawns(), 0);
+    write(&state, active.to_string());
+    assert!(invoke(true, &[]).0.is_err());
+    assert_eq!(f.spawns(), 0);
+    let (result, report) = invoke(false, &[]);
+    result.unwrap();
+    assert_eq!(report["result"]["pid"], 4321);
+    assert_eq!(f.spawns(), 2);
+    assert!(!report.to_string().contains(PRIMARY));
+    let args = ["-fixture".to_owned(), "literal ; with spaces".to_owned()];
+    let (reused, report_with_args) = invoke(true, &args);
+    assert!(reused.is_ok());
+    assert!(
+        fs::read_to_string(&launch_argv)
+            .unwrap()
+            .ends_with("com.fixture.app\n-fixture\nliteral ; with spaces\n")
+    );
+    assert!(
+        !report_with_args
+            .to_string()
+            .contains("literal ; with spaces")
+    );
+    assert_eq!(f.spawns(), 2);
+    let app = PathBuf::from(report["result"]["app_path"].as_str().unwrap());
+    write(&app.join("Resource"), "substituted resource");
+    assert!(invoke(true, &[]).0.is_err());
+    fs::remove_file(app.join("Resource")).unwrap();
+    fs::remove_file(app.join("Fixture")).unwrap();
+    symlink("/bin/sh", app.join("Fixture")).unwrap();
+    assert!(invoke(true, &[]).0.is_err());
+    assert_eq!(
+        fs::read_to_string(ledger)
+            .unwrap()
+            .lines()
+            .filter(|s| *s == "launch")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn runtime_switches_cloudkit_pair_sequentially_and_refuses_unknown_boots() {
+    if !isolated_runtime_fixture(
+        "runtime_switches_cloudkit_pair_sequentially_and_refuses_unknown_boots",
+    ) {
+        return;
+    }
+    use crate::{
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+    };
+    let (_tmp, f) = Fixture::new();
+    f.migrated();
+    write(
+        &f.root.join("biner.toml"),
+        format!("{MIGRATED_APP}\n[app]\ncloudkit_container_id = \"iCloud.com.fixture.app\"\n"),
+    );
+    let state = f.base.join("sim-inventory");
+    let ledger = f.base.join("sim-actions");
+    let make = |primary, peer| {
+        inventory(
+            vec![device(PRIMARY, primary), device(PEER, peer)],
+            vec![runtime("27.0", "arm64")],
+        )
+    };
+    let shutdown = make("Shutdown", "Shutdown");
+    write(&state, shutdown.to_string());
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"[ "$1" = simctl ] || exit 91
+case "$2" in
+ list) /bin/cat {state}; exit ;;
+ boot) case "$3" in
+  {primary}) printf '%s' {primary_booted} > {state} ;;
+  {peer}) printf '%s' {peer_booted} > {state} ;;
+  *) exit 91 ;;
+ esac ;;
+ shutdown) [ "$3" = {primary} ] || exit 91; printf '%s' {shut} > {state} ;;
+ bootstatus) ;;
+ *) exit 91 ;;
+esac
+printf '%s %s\n' "$2" "$3" >> {ledger}"#,
+            state = shell_path(&state),
+            ledger = shell_path(&ledger),
+            primary = shell_quote(PRIMARY),
+            peer = shell_quote(PEER),
+            primary_booted = shell_quote(&make("Booted", "Shutdown").to_string()),
+            peer_booted = shell_quote(&make("Shutdown", "Booted").to_string()),
+            shut = shell_quote(&shutdown.to_string()),
+        ),
+    );
+    let host = f.host();
+    let ready = |role| {
+        let mut report = Report::<()>::new("run");
+        Runtime::resolve(
+            &host,
+            Some(&f.root),
+            role,
+            false,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(10)),
+        )?
+        .ready()
+    };
+    ready(Role::Primary).unwrap();
+    ready(Role::Peer).unwrap();
+    let expected = format!(
+        "boot {PRIMARY}\nbootstatus {PRIMARY}\nshutdown {PRIMARY}\nboot {PEER}\nbootstatus {PEER}\n"
+    );
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), expected);
+    for state_value in [
+        make("Booted", "Booted"),
+        make("Unknown", "Shutdown"),
+        make("Booting", "Booted"),
+    ] {
+        write(&state, state_value.to_string());
+        assert!(ready(Role::Primary).is_err());
+    }
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), expected);
+}
+
+#[test]
+fn archive_selection_uses_release_action_without_simulator_pins() {
+    let (_tmp, f) = Fixture::new();
+    f.migrated();
+    let app = f.root.join("biner.toml");
+    write(
+        &app,
+        "schema_version = 1\nscope = \"app\"\n[app]\napple_team_override = \"TESTTEAM01\"\nbundle_id = \"com.fixture.app\"\n",
+    );
+    let machine = f.base.join("biner.local.toml");
+    write(
+        &machine,
+        "schema_version = 1\nscope = \"local\"\n[machine]\n",
+    );
+    chmod(&machine, 0o600);
+    let scheme = f.bundle.join(SHARED);
+    let release = |configuration| {
+        format!(
+            r#"<Scheme>
+        <BuildAction><BuildActionEntries><BuildActionEntry buildForArchiving="YES" buildForRunning="NO">
+            <BuildableReference BlueprintIdentifier="{APP_ID}" BlueprintName="{TARGET}" ReferencedContainer="container:{BUNDLE}"/>
+        </BuildActionEntry></BuildActionEntries></BuildAction>
+        <ArchiveAction buildConfiguration="{configuration}"/>
+        </Scheme>"#
+        )
+    };
+    write(&scheme, release("Release"));
+    let host = f.host();
+    let resolve =
+        || config::resolve_distribution(&f.root, None, &f.home, false, |path| host.plist(path));
+    let selected = resolve().unwrap();
+    assert_eq!(selected.bundle_id, "com.fixture.app");
+    assert_eq!(selected.team, "TESTTEAM01");
+    assert!(selected.private_pins.iter().all(Option::is_none));
+    write(&scheme, release("Debug"));
+    assert!(matches!(resolve(), Err(reason) if reason.contains("Release Archive action")));
+    assert_eq!(f.spawns(), 0);
+}
+
 const PROJECT: &str = "Native Project";
 const BUNDLE: &str = "Native Project.xcodeproj";
 const TARGET: &str = "Running App";

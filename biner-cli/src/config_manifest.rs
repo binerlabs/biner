@@ -193,10 +193,14 @@ fn initialize(root: &Path, path: &Path, typed: bool) -> io::Result<()> {
     }
 }
 
-pub(super) fn load(root: &Path, home: Option<&Path>) -> Result<(Pins, Toggles), &'static str> {
+pub(super) fn load(
+    root: &Path,
+    home: Option<&Path>,
+    initialize_app: bool,
+) -> Result<(Pins, Toggles), &'static str> {
     let path = root.join(BINER_TOML);
     let table: Table = match read(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && initialize_app => {
             initialize(root, &path, studio_root(root, home).is_some())
                 .map_err(|_| "Could not create required biner.toml in the project root.")?;
             read(&path)
@@ -973,7 +977,7 @@ openaso = true
         fs::set_permissions(studio.join(LOCAL), fs::Permissions::from_mode(0o600)).unwrap();
         let app_path = app.join(BINER_TOML);
         fs::write(&app_path, app_config).unwrap();
-        let (pins, toggles) = load(&app, Some(&studio)).unwrap();
+        let (pins, toggles) = load(&app, Some(&studio), true).unwrap();
         assert_eq!(toggles.openaso, Some(true));
         assert_eq!(
             pins.studio.shared_env_file,
@@ -993,17 +997,23 @@ openaso = true
             app_config.replace("revenuecat_package_ids = [\"pkg_fixture\"]\n", ""),
         )
         .unwrap();
-        assert!(matches!(load(&app, Some(&studio)), Err(MARKDOWN_CONFLICT)));
+        assert!(matches!(
+            load(&app, Some(&studio), true),
+            Err(MARKDOWN_CONFLICT)
+        ));
         fs::write(&app_path, app_config).unwrap();
         fs::write(
             &rules,
             format!("```yaml\n{legacy}```\n```yaml\napp:\n  name: Fixture\n```\n"),
         )
         .unwrap();
-        assert!(matches!(load(&app, Some(&studio)), Err(MARKDOWN_INVALID)));
+        assert!(matches!(
+            load(&app, Some(&studio), true),
+            Err(MARKDOWN_INVALID)
+        ));
         fs::write(&rules, "# Rules without operational values\n").unwrap();
         for _ in 0..2 {
-            assert!(load(&app, Some(&studio)).is_ok());
+            assert!(load(&app, Some(&studio), true).is_ok());
             assert_eq!(fs::read_to_string(&app_path).unwrap(), app_config);
         }
     }

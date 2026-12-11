@@ -1,2 +1,5 @@
 .DS_Store
 biner.local.toml
+.asc/config.json
+AuthKey_*.p8
+biner-release-qa.local.json

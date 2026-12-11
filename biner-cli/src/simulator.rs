@@ -74,6 +74,50 @@ pub(crate) fn boot_policy(data: &SimulatorInventory) -> (State, String, Option<&
     }
 }
 
+/// Runtime operations must distinguish no booted simulator from an unidentified one.
+pub(crate) fn runtime_boot<'a>(
+    data: &'a SimulatorInventory,
+    transition: Option<(&str, &str)>,
+) -> Result<(Option<&'a str>, bool), &'static str> {
+    let mut active = None;
+    let mut pending = false;
+    for dev in data.devices.values().flatten() {
+        match dev.state.as_deref() {
+            Some("Shutdown") => (),
+            Some("Booted") => {
+                let pin = dev
+                    .udid
+                    .as_deref()
+                    .filter(|s| udid(s))
+                    .ok_or("A booted simulator has no verifiable UDID.")?;
+                if active.replace(pin).is_some() {
+                    return Err("Multiple simulators are booted. Restore the one-device limit.");
+                }
+            }
+            state => {
+                if pending
+                    || !transition.is_some_and(|(pin, expected)| {
+                        state == Some(expected)
+                            && dev
+                                .udid
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(pin))
+                    })
+                {
+                    return Err(
+                        "Simulator inventory contains an unknown or unexpected transitional state.",
+                    );
+                }
+                pending = true;
+            }
+        }
+    }
+    if active.is_some() && pending {
+        return Err("Another simulator booted during a simulator transition.");
+    }
+    Ok((active, pending))
+}
+
 pub(crate) fn pinned(
     data: &SimulatorInventory,
     pin: Option<&str>,

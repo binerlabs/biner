@@ -1,11 +1,21 @@
+mod archive;
+mod archive_fs;
 mod build;
 mod build_process;
 mod build_report;
 mod config;
 mod doctor;
+mod logs;
+mod operation;
 mod process;
+mod release;
+mod release_asc;
 mod report;
+mod run;
+mod runtime;
+mod screenshot;
 mod simulator;
+mod testing;
 
 use clap::{Parser, Subcommand};
 use std::{io, path::PathBuf, process::ExitCode};
@@ -48,6 +58,87 @@ enum Action {
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600), default_value_t = 900)]
         timeout: u64,
     },
+    /// Plan a release or explicitly authorize App Store Connect delivery.
+    Release {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Exact xcarchive from a successful Biner archive report.
+        #[arg(long, value_name = "PATH")]
+        archive: PathBuf,
+        /// Allow upload and attachment, or the more narrowly selected authorized action.
+        #[arg(long)]
+        execute: bool,
+        /// Also submit the exact prepared version for App Review.
+        #[arg(long, requires = "execute", conflicts_with = "publish_approved")]
+        submit: bool,
+        /// Request publication of the exact approved manual-release version. Never uploads.
+        #[arg(long, requires = "execute")]
+        publish_approved: bool,
+        /// Owner-approved private QA evidence bound to this archive SHA-256.
+        #[arg(long, value_name = "PATH")]
+        qa_evidence: Option<PathBuf>,
+    },
+    /// Verify a signed Release device archive and optionally export a local App Store IPA.
+    Archive {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Export a local App Store Connect IPA without uploading it.
+        #[arg(long)]
+        export: bool,
+    },
+    /// Capture a PNG of the active pinned simulator without changing its state.
+    Screenshot {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Publish to a nonexisting PNG path instead of the private Biner cache.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Capture the peer only during an explicit sequential CloudKit QA phase.
+        #[arg(long, value_enum, default_value = "primary")]
+        simulator: operation::Role,
+    },
+    /// Read recent diagnostics for the installed app on the active pinned simulator.
+    Logs {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Recent time window: 1m to 24h, with an m, h or d suffix.
+        #[arg(long, default_value = "10m", value_parser = logs::parse_since)]
+        since: u32,
+        /// Maximum unified log entries to return, newest first.
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
+        /// Read the peer only during an explicit sequential CloudKit QA phase.
+        #[arg(long, value_enum, default_value = "primary")]
+        simulator: operation::Role,
+    },
+    /// Execute the selected shared scheme's iOS tests on one pinned simulator.
+    Test {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Select enabled unit targets, UI targets, or both.
+        #[arg(long, value_enum, default_value = "all")]
+        kind: config::TestKind,
+        /// Select one configured target, suite or test identifier.
+        #[arg(long, value_name = "TEST-ID")]
+        only: Option<String>,
+        /// Use the peer only for an explicit sequential CloudKit QA phase.
+        #[arg(long, value_enum, default_value = "primary")]
+        simulator: operation::Role,
+    },
+    /// Build, install and launch the intended iOS app on a pinned simulator.
+    Run {
+        #[command(flatten)]
+        common: operation::Common,
+        /// Reuse a verified product from a prior run; does not check source freshness.
+        #[arg(long)]
+        no_build: bool,
+        /// Pass a literal argument to the Debug app; repeat as --launch-arg=ARG (max 32).
+        #[arg(long, value_name = "ARG", require_equals = true, value_parser = run::parse_launch_arg)]
+        launch_arg: Vec<String>,
+        /// Use the peer only for an explicit sequential CloudKit QA phase.
+        #[arg(long, value_enum, default_value = "primary")]
+        simulator: operation::Role,
+    },
 }
 
 fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) -> u8 {
@@ -60,6 +151,37 @@ fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) 
 
 fn main() -> ExitCode {
     let code = match Cli::parse().command {
+        Action::Release {
+            common,
+            archive,
+            execute,
+            submit,
+            publish_approved,
+            qa_evidence,
+        } => release::run(
+            common,
+            &archive,
+            release::Mode::from_flags(execute, submit, publish_approved),
+            qa_evidence.as_deref(),
+        ),
+        Action::Archive { common, export } => archive::run(common, export),
+        Action::Screenshot {
+            common,
+            output,
+            simulator,
+        } => screenshot::run(common, simulator, output.as_deref()),
+        Action::Logs {
+            common,
+            since,
+            limit,
+            simulator,
+        } => logs::run(common, simulator, since, limit),
+        Action::Test {
+            common,
+            kind,
+            only,
+            simulator,
+        } => testing::run(common, simulator, kind, only.as_deref()),
         Action::Doctor {
             json,
             auth,
@@ -80,6 +202,12 @@ fn main() -> ExitCode {
             let report = build::run(project.as_deref(), timeout);
             write_build(&report, io::stdout().lock(), json)
         }
+        Action::Run {
+            common,
+            no_build,
+            launch_arg,
+            simulator,
+        } => run::run(common, simulator, no_build, &launch_arg),
     };
     ExitCode::from(code)
 }

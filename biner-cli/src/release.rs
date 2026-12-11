@@ -1,0 +1,868 @@
+use crate::{
+    archive::{self, Context, Identity, Receipt},
+    archive_fs, build,
+    operation::{self, Common, Deadline, Failed, Outcome, Report},
+    release_asc::{self, Asc, BuildState, Cli, ReleaseType, Transport, Version, VersionState},
+    runtime,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Component, Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    #[default]
+    Plan,
+    Attach,
+    Submit,
+    Publish,
+}
+
+impl Mode {
+    pub fn from_flags(execute: bool, submit: bool, publish: bool) -> Self {
+        if publish {
+            Self::Publish
+        } else if submit {
+            Self::Submit
+        } else if execute {
+            Self::Attach
+        } else {
+            Self::Plan
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct ResultFields {
+    mode: Mode,
+    identity: Option<Identity>,
+    archive_sha256: Option<String>,
+    ipa_sha256: Option<String>,
+    qa_verified: bool,
+    remote_verified: bool,
+    release_mode: Option<ReleaseType>,
+    apple_may_publish_after_approval: Option<bool>,
+    will_export_if_needed: bool,
+    actions: &'static [&'static str],
+    readiness_blockers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QaEvidence {
+    schema_version: u8,
+    identity: Identity,
+    archive_sha256: String,
+    source_lineage: String,
+    simulator_tests: Attestation,
+    visual_qa: Attestation,
+    privacy_and_review_requirements: Attestation,
+    purchase_qa: Option<Attestation>,
+    cloudkit_qa: Option<Attestation>,
+    approved_release_mode: ReleaseType,
+    earliest_release_date: Option<String>,
+    #[serde(default)]
+    approved_existing_review_item_ids: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attestation {
+    status: QaStatus,
+    evidence: String,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+enum QaStatus {
+    Pass,
+    Fail,
+    #[serde(rename = "NOT_TESTED")]
+    NotTested,
+}
+
+impl QaEvidence {
+    fn verify(&self, identity: &Identity, digest: &str, purchase: bool, cloudkit: bool) -> Outcome {
+        let useful =
+            |e: &str| !e.trim().is_empty() && e.len() <= 256 && !e.chars().any(char::is_control);
+        if self.schema_version != 1 || &self.identity != identity || self.archive_sha256 != digest {
+            return Err(Failed::blocked(
+                "qa_lineage_mismatch",
+                "QA evidence must bind the exact archived bundle, version, build and archive SHA-256.",
+            ));
+        }
+        let passed =
+            |check: &Attestation| check.status == QaStatus::Pass && useful(&check.evidence);
+        if !useful(&self.source_lineage)
+            || !passed(&self.simulator_tests)
+            || !passed(&self.visual_qa)
+            || !passed(&self.privacy_and_review_requirements)
+            || (purchase && !self.purchase_qa.as_ref().is_some_and(passed))
+            || (cloudkit && !self.cloudkit_qa.as_ref().is_some_and(passed))
+            || self.approved_existing_review_item_ids.len() > 20
+            || self
+                .approved_existing_review_item_ids
+                .iter()
+                .any(|id| !release_asc::identifier(id))
+        {
+            return Err(Failed::blocked(
+                "qa_evidence_incomplete",
+                "Record approved source lineage, simulator and visual QA, app-specific assertions when configured, and required privacy/review evidence.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn run(common: Common, archive_path: &Path, mode: Mode, evidence: Option<&Path>) -> u8 {
+    Report::<ResultFields>::perform("release", &common, |report, d| {
+        report.result.mode = mode;
+        report.result.actions = match mode {
+            Mode::Plan => &[
+                "validate exact local artifact",
+                "no remote requests or writes",
+                "execution may export locally before upload",
+                "existing automatic or scheduled modes may publish after approval",
+            ],
+            Mode::Attach => &[
+                "validate and reconcile",
+                "upload exact IPA if needed",
+                "attach exact build without submitting",
+            ],
+            Mode::Submit => &[
+                "validate and reconcile",
+                "upload and attach if needed",
+                "submit exact eligible version for review",
+                "existing automatic or scheduled modes may publish after approval",
+            ],
+            Mode::Publish => &[
+                "reconcile exact approved manual version and attached build",
+                "request publication only",
+            ],
+        };
+        let host = runtime::system_host()?;
+        let ctx = Context::resolve(&host, common.project.as_deref(), false, report, d)?;
+        report.stage = "validating_artifact";
+        let (path, mut receipt) = archive::reopen(&ctx, archive_path)?;
+        let attempt = path.parent().unwrap();
+        report.artifact("xcarchive", &path);
+        report.result.identity = Some(receipt.identity.clone());
+        report.result.archive_sha256 = Some(receipt.archive_sha256.clone());
+        report.result.will_export_if_needed = receipt.ipa.is_none() && mode != Mode::Publish;
+        if mode == Mode::Plan {
+            if receipt.ipa.is_some() {
+                ready_ipa(&ctx, attempt, &receipt, report)?;
+            }
+            if let Some(evidence) = evidence {
+                read_qa(&ctx, evidence, &receipt)?;
+                report.result.qa_verified = true;
+            }
+            report.stage = "PLANNED";
+            if !common.json {
+                report
+                    .text
+                    .push("Local plan only. No ASC requests or writes.".into());
+            }
+            return Ok(());
+        }
+        if ctx.selected.asc_disabled {
+            return Err(Failed::blocked(
+                "asc_disabled",
+                "The selected app configuration disables App Store Connect.",
+            ));
+        }
+        let qa = read_qa(
+            &ctx,
+            evidence.ok_or_else(|| {
+                Failed::blocked(
+                    "qa_evidence_missing",
+                    "Pass --qa-evidence with approved evidence for this exact archive.",
+                )
+            })?,
+            &receipt,
+        )?;
+        report.result.qa_verified = true;
+        let mut asc = Asc(Cli::verify(&ctx)?);
+        let exact = &receipt.identity;
+        let store = attempt.parent().unwrap().join("reconcile");
+        build::directory(&store, 0o077)?;
+        let version_key = key(&[&ctx.selected.team, &exact.bundle_id, &exact.version]);
+        let _lock = build::exclusive_lock(&store.join(format!("{version_key}.lock")))?;
+        report.stage = "reconciling";
+        let app = asc.bind_app(
+            exact,
+            ctx.selected.asc_app_id.as_deref(),
+            &ctx.selected.team,
+            d,
+        )?;
+        let initial = asc.version(&app, exact, d)?;
+        version_policy(&initial, &qa, report)?;
+        if mode != Mode::Publish && initial.state == VersionState::Ineligible {
+            return Err(ineligible());
+        }
+        if mode == Mode::Publish
+            && !matches!(
+                initial.state,
+                VersionState::Approved | VersionState::Distributing | VersionState::Released
+            )
+        {
+            return Err(Failed::blocked(
+                "not_approved",
+                "The exact version is not approved for manual release. Wait for Apple review; do not upload or submit again.",
+            ));
+        }
+        // A second invocation may have exported this archive before this version lock was acquired.
+        if receipt.ipa.is_none() {
+            let fresh: Receipt = operation::read_receipt(&attempt.join(archive::RECEIPT))?;
+            if fresh.archive_sha256 != receipt.archive_sha256 || fresh.identity != receipt.identity
+            {
+                return Err(integrity());
+            }
+            receipt.ipa = fresh.ipa;
+        }
+        let ipa = if receipt.ipa.is_some() {
+            ready_ipa(&ctx, attempt, &receipt, report)?
+        } else if mode == Mode::Publish
+            || initial.state != VersionState::Editable
+            || initial.attached.is_some()
+        {
+            return Err(Failed::blocked(
+                "ipa_evidence_missing",
+                "An existing App Store build requires the original exported Biner IPA and its provenance; no replacement IPA will be exported for it.",
+            ));
+        } else {
+            report.stage = "exporting";
+            let ipa = archive::export_ipa(&ctx, attempt, &path, &mut receipt, report)?;
+            report.result.ipa_sha256 = Some(ipa.sha256);
+            attempt.join(ipa.relative_path)
+        };
+        let digest = report.result.ipa_sha256.clone().ok_or_else(integrity)?;
+        let journal_key = key(&[
+            &app,
+            &receipt.identity.version,
+            &receipt.identity.build_number,
+            &receipt.archive_sha256,
+            &digest,
+        ]);
+        let journal_path = store.join(format!("{journal_key}.json"));
+        let journal = Journal::open(journal_path, &app, &initial.id, &receipt.identity, &digest)?;
+        let mut engine = Engine {
+            asc: &mut asc,
+            app: &app,
+            identity: &receipt.identity,
+            ipa: &ipa,
+            qa: &qa,
+            journal,
+            expected_version: initial.id,
+            deadline: d,
+            poll_interval: Duration::from_secs(4),
+        };
+        let outcome = engine.reconcile(mode, report);
+        if engine.journal.path.is_file() {
+            report.artifact("release_receipt", &engine.journal.path);
+        }
+        if !common.json {
+            if let Some(mode) = report.result.release_mode {
+                report.text.push(format!("Existing release mode: {mode:?}"));
+            }
+            if report.result.apple_may_publish_after_approval == Some(true) {
+                report.text.push("Apple may publish this version under its existing release mode after approval.".into());
+            }
+        }
+        outcome
+    })
+}
+
+fn read_qa(ctx: &Context<'_>, evidence: &Path, archive: &Receipt) -> Outcome<QaEvidence> {
+    let path: PathBuf = ctx.host.cwd.join(evidence).components().collect();
+    let bad = || {
+        Failed::blocked(
+            "qa_evidence_unavailable",
+            "Use a bounded, owner-only JSON QA evidence file at a canonical path without symlinks.",
+        )
+    };
+    if evidence.components().any(|c| c == Component::ParentDir)
+        || path.canonicalize().ok().as_deref() != Some(&path)
+    {
+        return Err(bad());
+    }
+    let qa: QaEvidence = operation::read_receipt(&path).map_err(|_| bad())?;
+    qa.verify(
+        &archive.identity,
+        &archive.archive_sha256,
+        ctx.selected.purchase_qa,
+        ctx.selected.cloudkit_qa,
+    )?;
+    Ok(qa)
+}
+
+fn ready_ipa(
+    ctx: &Context<'_>,
+    attempt: &Path,
+    receipt: &Receipt,
+    report: &mut Report<ResultFields>,
+) -> Outcome<PathBuf> {
+    let ipa = receipt.ipa.as_ref().ok_or_else(integrity)?;
+    if !ipa
+        .relative_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        || ipa.relative_path.extension().is_none_or(|ext| ext != "ipa")
+    {
+        return Err(integrity());
+    }
+    let path = attempt.join(&ipa.relative_path);
+    if archive::verify_ipa(ctx, attempt, &path, &receipt.identity)? != ipa.sha256 {
+        return Err(integrity());
+    }
+    report.result.ipa_sha256 = Some(ipa.sha256.clone());
+    report.artifact("app_store_ipa", &path);
+    Ok(path)
+}
+
+fn key(parts: &[&str]) -> String {
+    let mut sha = Sha256::new();
+    for value in parts {
+        sha.update(value.as_bytes());
+        sha.update([0]);
+    }
+    archive_fs::hex(&sha.finalize())
+}
+
+fn integrity() -> Failed {
+    Failed::blocked(
+        "artifact_integrity",
+        "The exact archive, IPA or receipt could not be linked to verified release evidence. Use the original artifact and receipt.",
+    )
+}
+
+fn ineligible() -> Failed {
+    Failed::blocked(
+        "asc_version_ineligible",
+        "The exact version is not editable or at a supported completed review state. Inspect the existing App Store version.",
+    )
+}
+
+fn ambiguous() -> Failed {
+    Failed::blocked(
+        "upload_provenance_ambiguous",
+        "ASC has a matching version/build or a prior upload intent, but Biner cannot link it to this exact IPA. Reconcile in ASC; Biner will not re-upload or attach an ambiguous build.",
+    )
+}
+
+fn uncertain() -> Failed {
+    Failed::blocked(
+        "asc_mutation_unconfirmed",
+        "A prior write may have reached ASC but fresh reads have not confirmed the outcome. Reconcile the exact resources before resuming; Biner will not replay it.",
+    )
+}
+
+fn version_policy(
+    version: &Version,
+    qa: &QaEvidence,
+    report: &mut Report<ResultFields>,
+) -> Outcome {
+    report.result.remote_verified = true;
+    report.result.release_mode = Some(version.release);
+    report.result.apple_may_publish_after_approval = Some(version.release != ReleaseType::Manual);
+    if version.release != qa.approved_release_mode
+        || (version.release == ReleaseType::Scheduled
+            && (version.earliest_release_date.is_none()
+                || version.earliest_release_date != qa.earliest_release_date))
+    {
+        return Err(Failed::blocked(
+            "release_mode_conflict",
+            "ASC release mode or schedule differs from approved QA evidence. Biner will not change it.",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+struct State {
+    schema_version: u8,
+    app: String,
+    version: String,
+    identity: Identity,
+    digest: String,
+    upload_started: Option<u64>,
+    upload_id: Option<String>,
+    build_id: Option<String>,
+    attachment_started: Option<u64>,
+    draft_started: Option<u64>,
+    draft_id: Option<String>,
+    item_started: Option<u64>,
+    submission_started: Option<u64>,
+    publication_started: Option<u64>,
+}
+
+struct Journal {
+    path: PathBuf,
+    state: State,
+}
+
+impl Journal {
+    fn open(
+        path: PathBuf,
+        app: &str,
+        version: &str,
+        identity: &Identity,
+        digest: &str,
+    ) -> Outcome<Self> {
+        let state: State = match operation::read_receipt(&path) {
+            Ok(state) => state,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => State {
+                schema_version: 1,
+                app: app.into(),
+                version: version.into(),
+                identity: identity.clone(),
+                digest: digest.into(),
+                upload_started: None,
+                upload_id: None,
+                build_id: None,
+                attachment_started: None,
+                draft_started: None,
+                draft_id: None,
+                item_started: None,
+                submission_started: None,
+                publication_started: None,
+            },
+            Err(_) => return Err(integrity()),
+        };
+        if state.schema_version != 1
+            || state.app != app
+            || state.version != version
+            || &state.identity != identity
+            || state.digest != digest
+            || [&state.upload_id, &state.build_id, &state.draft_id]
+                .into_iter()
+                .flatten()
+                .any(|id| !release_asc::identifier(id))
+        {
+            return Err(integrity());
+        }
+        Ok(Self { path, state })
+    }
+
+    fn persist(&self) -> Outcome {
+        Ok(operation::save_receipt(&self.path, &self.state)?)
+    }
+}
+
+struct Engine<'a, T> {
+    asc: &'a mut Asc<T>,
+    app: &'a str,
+    identity: &'a Identity,
+    ipa: &'a Path,
+    qa: &'a QaEvidence,
+    journal: Journal,
+    expected_version: String,
+    deadline: Deadline,
+    poll_interval: Duration,
+}
+
+impl<T: Transport> Engine<'_, T> {
+    fn fresh_version(&mut self, report: &mut Report<ResultFields>) -> Outcome<Version> {
+        let version = self.asc.version(self.app, self.identity, self.deadline)?;
+        if version.id != self.expected_version {
+            return Err(ineligible());
+        }
+        version_policy(&version, self.qa, report)?;
+        Ok(version)
+    }
+
+    fn local_integrity(&self) -> Outcome {
+        if archive_fs::digest_file(self.ipa, self.deadline)? != self.journal.state.digest {
+            return Err(integrity());
+        }
+        Ok(())
+    }
+
+    fn readiness(&mut self, version: &Version, report: &mut Report<ResultFields>) -> Outcome {
+        report.result.readiness_blockers =
+            self.asc
+                .readiness(self.app, version, self.identity, self.ipa, self.deadline)?;
+        if !report.result.readiness_blockers.is_empty() {
+            return Err(Failed::blocked(
+                "asc_readiness_blocked",
+                "Resolve the listed ASC readiness checks. Biner does not change metadata, reviews, privacy, pricing or compliance.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self, mode: Mode, report: &mut Report<ResultFields>) -> Outcome {
+        if mode == Mode::Plan {
+            return Ok(());
+        }
+        let mut version = self.fresh_version(report)?;
+        if version.state == VersionState::Ineligible {
+            return Err(ineligible());
+        }
+        if mode == Mode::Publish
+            && (version.release != ReleaseType::Manual
+                || !matches!(
+                    version.state,
+                    VersionState::Approved | VersionState::Distributing | VersionState::Released
+                ))
+        {
+            return Err(Failed::blocked(
+                "manual_release_not_ready",
+                "Publication requires the exact version in the approved manual release flow; automatic and scheduled modes are left to Apple.",
+            ));
+        }
+        let d = self.deadline;
+        let uploads = self.asc.uploads(self.app, self.identity, d)?;
+        let builds = self.asc.builds(self.app, self.identity, d)?;
+        let upload_id = if let Some(id) = self.journal.state.upload_id.clone() {
+            if uploads.as_deref().is_some_and(|actual| actual != id) {
+                return Err(ambiguous());
+            }
+            id
+        } else {
+            if uploads.is_some()
+                || builds.is_some()
+                || self.journal.state.upload_started.is_some()
+                || version.attached.is_some()
+            {
+                return Err(ambiguous());
+            }
+            if mode == Mode::Publish || version.state != VersionState::Editable {
+                return Err(ineligible());
+            }
+            self.readiness(&version, report)?;
+            // Reconcile both server resources again immediately before upload, after validation and export.
+            version = self.fresh_version(report)?;
+            if version.state != VersionState::Editable
+                || version.attached.is_some()
+                || self.asc.uploads(self.app, self.identity, d)?.is_some()
+                || self.asc.builds(self.app, self.identity, d)?.is_some()
+            {
+                return Err(ambiguous());
+            }
+            self.local_integrity()?;
+            self.journal.state.upload_started = Some(operation::now());
+            self.journal.persist()?;
+            report.stage = "upload_requested";
+            let id = self.asc.upload(self.app, self.identity, self.ipa, d)?;
+            self.journal.state.upload_id = Some(id.clone());
+            self.journal.persist()?;
+            report.stage = "UPLOADED";
+            id
+        };
+        let build = self.processed(&upload_id, report)?;
+        version = self.fresh_version(report)?;
+        if version.attached.as_deref().is_some_and(|id| id != build) {
+            return Err(attach_conflict());
+        }
+        if mode == Mode::Publish {
+            if version.attached.as_deref() != Some(&build) {
+                return Err(attach_conflict());
+            }
+            return self.publish(&version, report);
+        }
+        if version.attached.is_none() {
+            if version.state != VersionState::Editable {
+                return Err(ineligible());
+            }
+            if self.journal.state.attachment_started.is_some() {
+                return Err(uncertain());
+            }
+            self.readiness(&version, report)?;
+            version = self.fresh_version(report)?;
+            if version.state != VersionState::Editable || version.attached.is_some() {
+                return Err(attach_conflict());
+            }
+            self.local_integrity()?;
+            self.journal.state.attachment_started = Some(operation::now());
+            self.journal.persist()?;
+            report.stage = "attachment_requested";
+            self.asc.attach(&version.id, &build, d)?;
+            version = self.fresh_version(report)?;
+            if version.attached.as_deref() != Some(&build) {
+                return Err(uncertain());
+            }
+        }
+        report.stage = observed_stage(version.state).unwrap_or("BUILD_ATTACHED");
+        if mode == Mode::Submit && version.state == VersionState::Editable {
+            self.submit(&version, &build, report)?;
+        } else if version.state == VersionState::Ineligible {
+            return Err(ineligible());
+        }
+        Ok(())
+    }
+
+    fn processed(&mut self, upload_id: &str, report: &mut Report<ResultFields>) -> Outcome<String> {
+        let wait = self.deadline.capped(Duration::from_secs(50));
+        for pass in 0..5 {
+            let upload = self.asc.upload_state(upload_id, self.identity, wait)?;
+            if upload.id != upload_id || upload.state == BuildState::Invalid {
+                return Err(Failed::blocked(
+                    "asc_build_invalid",
+                    "ASC rejected the selected upload. Inspect processing errors; Biner does not re-upload a conflicting build number.",
+                ));
+            }
+            if let Some(build_id) = upload.build_id {
+                if self
+                    .journal
+                    .state
+                    .build_id
+                    .as_deref()
+                    .is_some_and(|stored| stored != build_id)
+                {
+                    return Err(ambiguous());
+                }
+                if let Some(build) = self.asc.builds(self.app, self.identity, wait)? {
+                    if build.id != build_id {
+                        return Err(ambiguous());
+                    }
+                    match build.state {
+                        BuildState::Invalid => {
+                            return Err(Failed::blocked(
+                                "asc_build_invalid",
+                                "The exact build is invalid or expired in ASC.",
+                            ));
+                        }
+                        BuildState::Ready if upload.state == BuildState::Ready => {
+                            if self.journal.state.build_id.is_none() {
+                                self.journal.state.build_id = Some(build_id.clone());
+                                self.journal.persist()?;
+                            }
+                            return Ok(build_id);
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            report.stage = "PROCESSING";
+            if pass == 4 || wait.left().is_err() {
+                break;
+            }
+            thread::sleep(self.poll_interval.min(wait.left()?));
+            if wait.left().is_err() {
+                break;
+            }
+        }
+        Err(Failed::blocked(
+            "asc_processing",
+            "The upload has not produced a verified eligible build. Rerun the same authorized command to reconcile; do not upload again.",
+        ))
+    }
+
+    fn require_version(
+        &mut self,
+        build: &str,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome<Version> {
+        let version = self.fresh_version(report)?;
+        if version.state != VersionState::Editable || version.attached.as_deref() != Some(build) {
+            return Err(attach_conflict());
+        }
+        Ok(version)
+    }
+
+    fn submit(
+        &mut self,
+        version: &Version,
+        build: &str,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
+        let d = self.deadline;
+        if self.journal.state.submission_started.is_some() {
+            let id = self
+                .journal
+                .state
+                .draft_id
+                .as_deref()
+                .ok_or_else(uncertain)?;
+            let state = self.asc.submission_state(self.app, id, &version.id, d)?;
+            report.stage = observed_stage(state).ok_or_else(uncertain)?;
+            return Ok(());
+        }
+        self.readiness(version, report)?;
+        let drafts = self.asc.drafts(self.app, d)?;
+        let draft = if let Some(stored) = self.journal.state.draft_id.as_deref() {
+            let matches: Vec<_> = drafts.iter().filter(|draft| draft.id == stored).collect();
+            let [draft] = matches.as_slice() else {
+                return Err(uncertain());
+            };
+            if draft.version.as_deref().is_some_and(|id| id != version.id) {
+                return Err(review_conflict());
+            }
+            draft.id.clone()
+        } else {
+            if self.journal.state.draft_started.is_some() {
+                return Err(uncertain());
+            }
+            match drafts.as_slice() {
+                [draft] if draft.version.as_deref().is_none_or(|id| id == version.id) => {
+                    draft.id.clone()
+                }
+                [] if self.qa.approved_existing_review_item_ids.is_empty() => {
+                    self.require_version(build, report)?;
+                    self.local_integrity()?;
+                    self.journal.state.draft_started = Some(operation::now());
+                    self.journal.persist()?;
+                    self.asc.create_draft(self.app, d)?
+                }
+                _ => return Err(review_conflict()),
+            }
+        };
+        if self.journal.state.draft_id.is_none() {
+            self.journal.state.draft_id = Some(draft.clone());
+            self.journal.persist()?;
+        }
+        let items = self.asc.items(&draft, d)?;
+        if !approved_items(
+            &items,
+            &version.id,
+            &self.qa.approved_existing_review_item_ids,
+        )? {
+            if self.journal.state.item_started.is_some() {
+                return Err(uncertain());
+            }
+            self.require_version(build, report)?;
+            self.local_integrity()?;
+            self.journal.state.item_started = Some(operation::now());
+            self.journal.persist()?;
+            self.asc.add_version_item(&draft, &version.id, d)?;
+        }
+        let current = self.require_version(build, report)?;
+        self.readiness(&current, report)?;
+        if !approved_items(
+            &self.asc.items(&draft, d)?,
+            &version.id,
+            &self.qa.approved_existing_review_item_ids,
+        )? {
+            return Err(review_conflict());
+        }
+        self.require_version(build, report)?;
+        self.local_integrity()?;
+        self.journal.state.submission_started = Some(operation::now());
+        self.journal.persist()?;
+        report.stage = "submission_requested";
+        self.asc.submit(&draft, d)?;
+        let current = self.fresh_version(report)?;
+        if current.attached.as_deref() != Some(build) {
+            return Err(attach_conflict());
+        }
+        let state = if let Some(stage) = observed_stage(current.state) {
+            stage
+        } else {
+            observed_stage(
+                self.asc
+                    .submission_state(self.app, &draft, &version.id, d)?,
+            )
+            .ok_or_else(uncertain)?
+        };
+        report.stage = state;
+        Ok(())
+    }
+
+    fn publish(&mut self, version: &Version, report: &mut Report<ResultFields>) -> Outcome {
+        report.stage = observed_stage(version.state).ok_or_else(ineligible)?;
+        if version.state == VersionState::Released {
+            return Ok(());
+        }
+        if version.state == VersionState::Distributing {
+            return Err(distribution_pending());
+        }
+        if version.state != VersionState::Approved || version.release != ReleaseType::Manual {
+            return Err(ineligible());
+        }
+        if self.journal.state.publication_started.is_some() {
+            return Err(uncertain());
+        }
+        let current = self.fresh_version(report)?;
+        if current.state != VersionState::Approved
+            || current.release != ReleaseType::Manual
+            || current.attached != version.attached
+        {
+            return Err(ineligible());
+        }
+        self.local_integrity()?;
+        self.journal.state.publication_started = Some(operation::now());
+        self.journal.persist()?;
+        report.stage = "publication_requested";
+        self.asc.publish(&version.id, self.deadline)?;
+        let current = self.fresh_version(report)?;
+        if current.attached != version.attached || current.release != ReleaseType::Manual {
+            return Err(ineligible());
+        }
+        match current.state {
+            VersionState::Released => {
+                report.stage = "RELEASED";
+                Ok(())
+            }
+            VersionState::Distributing => {
+                report.stage = "DISTRIBUTING";
+                Err(distribution_pending())
+            }
+            _ => Err(uncertain()),
+        }
+    }
+}
+
+fn approved_items(
+    items: &[(String, Option<String>)],
+    version: &str,
+    permitted: &BTreeSet<String>,
+) -> Outcome<bool> {
+    let mut observed = BTreeSet::new();
+    let mut selected = false;
+    for (id, target) in items {
+        match target.as_deref() {
+            Some(id) if id == version && !selected => selected = true,
+            Some(_) => return Err(review_conflict()),
+            None if permitted.contains(id) && observed.insert(id.clone()) => (),
+            None => return Err(review_conflict()),
+        }
+    }
+    if &observed != permitted {
+        return Err(review_conflict());
+    }
+    Ok(selected)
+}
+
+fn attach_conflict() -> Failed {
+    Failed::blocked(
+        "asc_build_attachment_conflict",
+        "The version has a different or unresolved build association. Biner will not replace an attached build.",
+    )
+}
+
+fn review_conflict() -> Failed {
+    Failed::blocked(
+        "asc_review_items_conflict",
+        "The existing draft or its review items cannot be matched to the exact version and approved item IDs. No unrelated item will be submitted.",
+    )
+}
+
+fn distribution_pending() -> Failed {
+    Failed::blocked(
+        "asc_distribution_pending",
+        "ASC reports that distribution is pending. No additional publication request is needed; check the exact version later.",
+    )
+}
+
+#[cfg(test)]
+#[path = "release_tests.rs"]
+mod tests;
+
+fn observed_stage(state: VersionState) -> Option<&'static str> {
+    match state {
+        VersionState::Submitted => Some("SUBMITTED"),
+        VersionState::InReview => Some("IN_REVIEW"),
+        VersionState::Approved => Some("APPROVED"),
+        VersionState::Distributing => Some("DISTRIBUTING"),
+        VersionState::Released => Some("RELEASED"),
+        _ => None,
+    }
+}

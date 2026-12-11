@@ -1,0 +1,889 @@
+use crate::{
+    archive::{Context, Identity},
+    config,
+    operation::{self, Deadline, Failed, Outcome},
+    process,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::OsStr,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+const ASC_VERSION: &str = "7.16.0";
+const READ_WRITE_GUARD: &str =
+    r#"(version 1) (allow default) (deny file-write* (require-not (literal "/dev/null")))"#;
+
+pub(crate) struct Response {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub(crate) trait Transport {
+    fn call(&mut self, mutate: bool, args: &[&OsStr], deadline: Deadline) -> Outcome<Response>;
+}
+
+pub(crate) struct Cli {
+    executable: PathBuf,
+    scoped_config: PathBuf,
+}
+
+impl Cli {
+    pub fn verify(ctx: &Context<'_>) -> Outcome<Self> {
+        let scoped_config = config::asc_config(&ctx.root);
+        if config::secret(&scoped_config) != config::Secret::Safe
+            || scoped_config
+                .parent()
+                .is_none_or(|p| operation::owned_path(&ctx.root, p, true).is_err())
+        {
+            return Err(Failed::blocked(
+                "asc_credentials_unavailable",
+                "Configure the project's owner-only .asc/config.json. Global accounts and Keychain are not used.",
+            ));
+        }
+        let executable = process::Tools::new(Some(&ctx.root))
+            .resolve("asc")
+            .filter(|p| trusted(p))
+            .map(Path::to_owned)
+            .ok_or_else(|| {
+                Failed::blocked(
+                    "asc_unavailable",
+                    "Use trusted ASC CLI 7.16.0 outside the project on PATH.",
+                )
+            })?;
+        let mut cli = Self {
+            executable,
+            scoped_config,
+        };
+        let mut version = cli.command(false);
+        version.env_remove("ASC_CONFIG_PATH").arg("--version");
+        let version =
+            operation::capture(version, ctx.deadline.capped(Duration::from_secs(5)), 8192)?;
+        if !version.status.success()
+            || version.truncated
+            || std::str::from_utf8(&version.stdout)
+                .ok()
+                .and_then(|s| s.split_ascii_whitespace().next())
+                != Some(ASC_VERSION)
+        {
+            return Err(Failed::blocked(
+                "asc_contract_unsupported",
+                "This release adapter supports ASC CLI 7.16.0 only.",
+            ));
+        }
+        // Check once more before providing credentials to the transport.
+        cli.scoped_config = cli.scoped_config.canonicalize().map_err(|_| {
+            Failed::blocked(
+                "asc_credentials_unavailable",
+                "Could not verify the scoped ASC configuration path.",
+            )
+        })?;
+        Ok(cli)
+    }
+
+    fn command(&self, mutate: bool) -> Command {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args(["-p", READ_WRITE_GUARD])
+            .arg(&self.executable)
+            .current_dir(process::EMPTY)
+            .env_clear()
+            .envs([
+                ("PATH", process::SYSTEM_PATH),
+                ("HOME", process::EMPTY),
+                ("XDG_CONFIG_HOME", process::EMPTY),
+                ("XDG_CACHE_HOME", process::EMPTY),
+                ("XDG_STATE_HOME", process::EMPTY),
+                ("LC_ALL", "C"),
+                ("ASC_BYPASS_KEYCHAIN", "1"),
+                ("ASC_MAX_RETRIES", "0"),
+                ("DO_NOT_TRACK", "1"),
+                ("CI", "1"),
+            ])
+            .env("ASC_CONFIG_PATH", &self.scoped_config)
+            .args(["--strict-auth", "--no-telemetry", "--error-format", "json"]);
+        if !mutate {
+            cmd.arg("--read-only");
+        }
+        cmd
+    }
+}
+
+impl Transport for Cli {
+    fn call(&mut self, mutate: bool, args: &[&OsStr], deadline: Deadline) -> Outcome<Response> {
+        let mut cmd = self.command(mutate);
+        cmd.args(args).args(["--output", "json"]);
+        let deadline = if mutate {
+            deadline
+        } else {
+            deadline.capped(Duration::from_secs(30))
+        };
+        let out = operation::capture_with_stderr(cmd, deadline, 4 * 1024 * 1024, 64 * 1024)?;
+        if out.truncated {
+            return Err(contract());
+        }
+        Ok(Response {
+            code: out.status.code().ok_or_else(contract)?,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+}
+
+fn trusted(executable: &Path) -> bool {
+    executable.is_absolute()
+        && executable.ancestors().all(|p| {
+            p.symlink_metadata().is_ok_and(|m| {
+                (m.uid() == 0 || m.uid() == unsafe { libc::geteuid() })
+                    && m.mode() & 0o022 == 0
+                    && !m.is_symlink()
+            })
+        })
+}
+
+fn contract() -> Failed {
+    Failed::blocked(
+        "asc_evidence_unverified",
+        "ASC did not return complete evidence for the exact selected app, version or build. No unverified response authorizes a write.",
+    )
+}
+
+#[derive(Deserialize)]
+struct ApiError {
+    schema_version: u8,
+    error: ApiErrorBody,
+}
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    exit_code: i32,
+    http_status: Option<u16>,
+}
+
+fn response_failure(response: &Response) -> Failed {
+    let status = std::str::from_utf8(&response.stderr)
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str::<ApiError>(s.lines().rev().find(|l| !l.trim().is_empty())?).ok()
+        })
+        .filter(|e| e.schema_version == 1 && e.error.exit_code == response.code)
+        .and_then(|e| e.error.http_status);
+    match status {
+        Some(401) => Failed::blocked(
+            "asc_authentication_failed",
+            "ASC rejected the scoped credential.",
+        ),
+        Some(403 | 404) => Failed::blocked(
+            "asc_access_denied",
+            "ASC denied scoped access or did not find the exact requested resource.",
+        ),
+        Some(429) => Failed::blocked(
+            "asc_rate_limited",
+            "ASC rate limited the request. Reconcile remote state before resuming; no write was automatically replayed by Biner.",
+        ),
+        Some(409 | 422) => Failed::blocked(
+            "asc_conflict",
+            "ASC rejected the current action. Check the exact resource state and reconcile before resuming.",
+        ),
+        _ => Failed::blocked(
+            "asc_operation_unverified",
+            "ASC failed or did not return a usable result. If a write was attempted, reconcile before resuming.",
+        ),
+    }
+}
+
+pub(crate) fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReleaseType {
+    Manual,
+    Automatic,
+    Scheduled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VersionState {
+    Editable,
+    Submitted,
+    InReview,
+    Approved,
+    Distributing,
+    Released,
+    Ineligible,
+}
+
+impl VersionState {
+    pub fn parse(state: &str) -> Self {
+        match state {
+            "PREPARE_FOR_SUBMISSION" | "READY_FOR_REVIEW" => Self::Editable,
+            "WAITING_FOR_REVIEW" => Self::Submitted,
+            "IN_REVIEW" => Self::InReview,
+            "PENDING_DEVELOPER_RELEASE" => Self::Approved,
+            "PENDING_APPLE_RELEASE"
+            | "PROCESSING_FOR_DISTRIBUTION"
+            | "PROCESSING_FOR_APP_STORE" => Self::Distributing,
+            "READY_FOR_DISTRIBUTION" | "READY_FOR_SALE" => Self::Released,
+            _ => Self::Ineligible,
+        }
+    }
+}
+
+pub(crate) struct Version {
+    pub id: String,
+    pub state: VersionState,
+    pub release: ReleaseType,
+    pub earliest_release_date: Option<String>,
+    pub attached: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildState {
+    Ready,
+    Processing,
+    Invalid,
+}
+
+pub(crate) struct Build {
+    pub id: String,
+    pub state: BuildState,
+}
+
+pub(crate) struct Upload {
+    pub id: String,
+    pub state: BuildState,
+    pub build_id: Option<String>,
+}
+
+pub(crate) struct Draft {
+    pub id: String,
+    pub version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Linked {
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    #[serde(flatten)]
+    link: Linked,
+    #[serde(default)]
+    attributes: Value,
+    #[serde(default)]
+    relationships: Value,
+}
+
+impl Resource {
+    fn id(&self, kind: &str) -> Outcome<&str> {
+        if self.link.kind == kind && identifier(&self.link.id) {
+            Ok(&self.link.id)
+        } else {
+            Err(contract())
+        }
+    }
+
+    fn relation(&self, field: &str, kind: &str) -> Outcome<Option<&str>> {
+        let data = &self.relationships[field]["data"];
+        if data.is_null() {
+            return Ok(None);
+        }
+        if data["type"] != kind {
+            return Err(contract());
+        }
+        Ok(Some(
+            data["id"]
+                .as_str()
+                .filter(|id| identifier(id))
+                .ok_or_else(contract)?,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct Data<T> {
+    data: T,
+    #[serde(default)]
+    links: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Validation {
+    app_id: String,
+    version_id: String,
+    version_string: String,
+    platform: String,
+    strict: bool,
+    summary: ValidationSummary,
+    checks: Option<Vec<Check>>,
+}
+#[derive(Deserialize)]
+struct ValidationSummary {
+    errors: usize,
+    warnings: usize,
+    blocking: usize,
+}
+#[derive(Deserialize)]
+struct Check {
+    id: String,
+    severity: String,
+}
+
+pub(crate) struct Asc<T>(pub T);
+
+impl<T: Transport> Asc<T> {
+    fn call(
+        &mut self,
+        mutate: bool,
+        args: &[impl AsRef<OsStr>],
+        deadline: Deadline,
+    ) -> Outcome<Response> {
+        let args = args.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        self.0.call(mutate, &args, deadline)
+    }
+
+    fn parse<R: serde::de::DeserializeOwned>(
+        &mut self,
+        mutate: bool,
+        args: &[impl AsRef<OsStr>],
+        deadline: Deadline,
+    ) -> Outcome<R> {
+        let reply = self.call(mutate, args, deadline)?;
+        if reply.code != 0 {
+            return Err(response_failure(&reply));
+        }
+        serde_json::from_slice(&reply.stdout).map_err(|_| contract())
+    }
+
+    fn list(&mut self, args: &[&str], deadline: Deadline) -> Outcome<Vec<Resource>> {
+        let page: Data<Vec<Resource>> = self.parse(false, args, deadline)?;
+        if page.data.len() > 2000 || page.links["next"].as_str().is_some_and(|s| !s.is_empty()) {
+            return Err(contract());
+        }
+        Ok(page.data)
+    }
+
+    pub fn bind_app(
+        &mut self,
+        identity: &Identity,
+        declared: Option<&str>,
+        team: &str,
+        d: Deadline,
+    ) -> Outcome<String> {
+        let fail = || {
+            Failed::blocked(
+                "asc_app_team_mismatch",
+                "ASC did not prove the exact app ID, bundle ID and developer team under the scoped account.",
+            )
+        };
+        let apps = self.list(
+            &[
+                "apps",
+                "list",
+                "--bundle-id",
+                &identity.bundle_id,
+                "--paginate",
+            ],
+            d,
+        )?;
+        let [app] = apps.as_slice() else {
+            return Err(fail());
+        };
+        let app_id = app.id("apps")?;
+        if app.attributes["bundleId"] != identity.bundle_id
+            || !app_id.bytes().all(|b| b.is_ascii_digit())
+            || declared.is_some_and(|id| id != app_id)
+        {
+            return Err(fail());
+        }
+        let bindings = self.list(
+            &[
+                "bundle-ids",
+                "list",
+                "--identifier",
+                &identity.bundle_id,
+                "--include",
+                "app",
+                "--paginate",
+            ],
+            d,
+        )?;
+        let [binding] = bindings.as_slice() else {
+            return Err(fail());
+        };
+        binding.id("bundleIds")?;
+        if binding.attributes["identifier"] != identity.bundle_id
+            || binding.attributes["seedId"] != team
+            || !matches!(
+                binding.attributes["platform"].as_str(),
+                Some("IOS" | "UNIVERSAL")
+            )
+            || binding.relation("app", "apps")? != Some(app_id)
+        {
+            return Err(fail());
+        }
+        Ok(app_id.into())
+    }
+
+    pub fn version(&mut self, app: &str, identity: &Identity, d: Deadline) -> Outcome<Version> {
+        let versions = self.list(
+            &[
+                "versions",
+                "list",
+                "--app",
+                app,
+                "--platform",
+                "IOS",
+                "--version",
+                &identity.version,
+                "--include",
+                "app",
+                "--paginate",
+            ],
+            d,
+        )?;
+        let [row] = versions.as_slice() else {
+            return Err(Failed::blocked(
+                "asc_version_unverified",
+                "The exact existing iOS App Store version was not found uniquely.",
+            ));
+        };
+        let id = row.id("appStoreVersions")?;
+        if row.attributes["versionString"] != identity.version
+            || row.attributes["platform"] != "IOS"
+            || row.relation("app", "apps")? != Some(app)
+        {
+            return Err(contract());
+        }
+        let state = row.attributes["appVersionState"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| row.attributes["appStoreState"].as_str())
+            .ok_or_else(contract)?;
+        let release = match row.attributes["releaseType"].as_str() {
+            Some("MANUAL") => ReleaseType::Manual,
+            Some("AFTER_APPROVAL") => ReleaseType::Automatic,
+            Some("SCHEDULED") => ReleaseType::Scheduled,
+            _ => {
+                return Err(Failed::blocked(
+                    "asc_release_mode_unknown",
+                    "ASC did not report a supported approved release mode.",
+                ));
+            }
+        };
+        let path = format!("/v1/appStoreVersions/{id}/relationships/build");
+        let response: Data<Option<Linked>> = self.parse(false, &["api", "GET", &path], d)?;
+        let attached = response
+            .data
+            .map(|linked| {
+                if linked.kind == "builds" && identifier(&linked.id) {
+                    Ok(linked.id)
+                } else {
+                    Err(contract())
+                }
+            })
+            .transpose()?;
+        Ok(Version {
+            id: id.into(),
+            state: VersionState::parse(state),
+            release,
+            earliest_release_date: row.attributes["earliestReleaseDate"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            attached,
+        })
+    }
+
+    pub fn builds(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        d: Deadline,
+    ) -> Outcome<Option<Build>> {
+        let rows = self.list(
+            &[
+                "builds",
+                "list",
+                "--app",
+                app,
+                "--version",
+                &identity.version,
+                "--build-number",
+                &identity.build_number,
+                "--platform",
+                "IOS",
+                "--processing-state",
+                "all",
+                "--paginate",
+            ],
+            d,
+        )?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [item] if item.attributes["version"] == identity.build_number => {
+                let state = match (
+                    item.attributes["processingState"].as_str(),
+                    item.attributes["expired"].as_bool(),
+                ) {
+                    (Some("VALID"), Some(false)) => BuildState::Ready,
+                    (Some("PROCESSING"), Some(false)) => BuildState::Processing,
+                    (Some("FAILED" | "INVALID"), _) | (_, Some(true)) => BuildState::Invalid,
+                    _ => return Err(contract()),
+                };
+                Ok(Some(Build {
+                    id: item.id("builds")?.into(),
+                    state,
+                }))
+            }
+            _ => Err(contract()),
+        }
+    }
+
+    pub fn uploads(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        d: Deadline,
+    ) -> Outcome<Option<String>> {
+        let rows = self.list(
+            &[
+                "builds",
+                "uploads",
+                "list",
+                "--app",
+                app,
+                "--cf-bundle-short-version",
+                &identity.version,
+                "--cf-bundle-version",
+                &identity.build_number,
+                "--platform",
+                "IOS",
+                "--paginate",
+            ],
+            d,
+        )?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [item] => Ok(Some(upload_identity(item, identity)?.into())),
+            _ => Err(contract()),
+        }
+    }
+
+    pub fn upload_state(&mut self, id: &str, identity: &Identity, d: Deadline) -> Outcome<Upload> {
+        if !identifier(id) {
+            return Err(contract());
+        }
+        let path = format!("/v1/buildUploads/{id}");
+        let response: Data<Resource> =
+            self.parse(false, &["api", "GET", &path, "--query", "include=build"], d)?;
+        let item = response.data;
+        if upload_identity(&item, identity)? != id {
+            return Err(contract());
+        }
+        let state = match item.attributes["state"]["state"].as_str() {
+            Some("COMPLETE") => BuildState::Ready,
+            Some("PROCESSING" | "AWAITING_UPLOAD") => BuildState::Processing,
+            Some("FAILED") => BuildState::Invalid,
+            _ => return Err(contract()),
+        };
+        Ok(Upload {
+            id: id.into(),
+            state,
+            build_id: item.relation("build", "builds")?.map(str::to_owned),
+        })
+    }
+
+    pub fn readiness(
+        &mut self,
+        app: &str,
+        version: &Version,
+        identity: &Identity,
+        ipa: &Path,
+        d: Deadline,
+    ) -> Outcome<Vec<String>> {
+        let args = [
+            "validate".as_ref(),
+            "--app".as_ref(),
+            app.as_ref(),
+            "--version-id".as_ref(),
+            version.id.as_ref(),
+            "--platform".as_ref(),
+            "IOS".as_ref(),
+            "--strict".as_ref(),
+            "--ipa".as_ref(),
+            ipa.as_os_str(),
+        ];
+        let response = self.call(false, &args, d)?;
+        let validation: Validation = match serde_json::from_slice(&response.stdout) {
+            Ok(report) => report,
+            Err(_) if response.code != 0 => return Err(response_failure(&response)),
+            Err(_) => return Err(contract()),
+        };
+        if validation.app_id != app
+            || validation.version_id != version.id
+            || validation.version_string != identity.version
+            || validation.platform != "IOS"
+            || !validation.strict
+        {
+            return Err(contract());
+        }
+        let checks = validation.checks.unwrap_or_default();
+        let mut codes = Vec::new();
+        let mut errors = 0;
+        let mut warnings = 0;
+        for check in checks {
+            match check.severity.as_str() {
+                "info" => continue,
+                "error" => errors += 1,
+                "warning" => warnings += 1,
+                _ => return Err(contract()),
+            }
+            if !(version.attached.is_none()
+                && check.id == "build.required.missing"
+                && check.severity == "error")
+            {
+                if !identifier(&check.id) {
+                    return Err(contract());
+                }
+                if codes.len() < 40 {
+                    codes.push(check.id);
+                }
+            }
+        }
+        if errors != validation.summary.errors
+            || warnings != validation.summary.warnings
+            || errors + warnings != validation.summary.blocking
+            || (response.code == 0) != (validation.summary.blocking == 0)
+        {
+            return Err(contract());
+        }
+        Ok(codes)
+    }
+
+    pub fn upload(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        ipa: &Path,
+        d: Deadline,
+    ) -> Outcome<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct UploadResult {
+            upload_id: String,
+            #[serde(default)]
+            already_uploaded: bool,
+        }
+        let values = [
+            "builds",
+            "upload",
+            "--app",
+            app,
+            "--version",
+            &identity.version,
+            "--build-number",
+            &identity.build_number,
+            "--platform",
+            "IOS",
+            "--if-exists",
+            "fail",
+            "--ipa",
+        ];
+        let mut args = values.iter().map(OsStr::new).collect::<Vec<_>>();
+        args.push(ipa.as_os_str());
+        let sent: UploadResult = self.parse(true, &args, d)?;
+        if sent.already_uploaded || !identifier(&sent.upload_id) {
+            return Err(contract());
+        }
+        Ok(sent.upload_id)
+    }
+
+    pub fn attach(&mut self, version: &str, build: &str, deadline: Deadline) -> Outcome {
+        self.mutate(
+            &[
+                "versions",
+                "attach-build",
+                "--version-id",
+                version,
+                "--build-id",
+                build,
+            ],
+            deadline,
+        )
+    }
+
+    pub fn drafts(&mut self, app: &str, d: Deadline) -> Outcome<Vec<Draft>> {
+        let rows = self.list(
+            &[
+                "review",
+                "submissions-list",
+                "--app",
+                app,
+                "--platform",
+                "IOS",
+                "--state",
+                "READY_FOR_REVIEW",
+                "--include",
+                "app,appStoreVersionForReview",
+                "--paginate",
+            ],
+            d,
+        )?;
+        rows.into_iter()
+            .map(|row| {
+                if row.attributes["platform"] != "IOS"
+                    || row.attributes["state"] != "READY_FOR_REVIEW"
+                    || row.relation("app", "apps")? != Some(app)
+                {
+                    return Err(contract());
+                }
+                Ok(Draft {
+                    id: row.id("reviewSubmissions")?.into(),
+                    version: row
+                        .relation("appStoreVersionForReview", "appStoreVersions")?
+                        .map(str::to_owned),
+                })
+            })
+            .collect()
+    }
+
+    pub fn items(&mut self, draft: &str, d: Deadline) -> Outcome<Vec<(String, Option<String>)>> {
+        let rows = self.list(
+            &[
+                "review",
+                "items",
+                "list",
+                "--submission",
+                draft,
+                "--include",
+                "appStoreVersion",
+                "--paginate",
+            ],
+            d,
+        )?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.id("reviewSubmissionItems")?.into(),
+                    row.relation("appStoreVersion", "appStoreVersions")?
+                        .map(str::to_owned),
+                ))
+            })
+            .collect()
+    }
+
+    pub fn create_draft(&mut self, app: &str, d: Deadline) -> Outcome<String> {
+        let response: Data<Resource> = self.parse(
+            true,
+            &[
+                "review",
+                "submissions-create",
+                "--app",
+                app,
+                "--platform",
+                "IOS",
+            ],
+            d,
+        )?;
+        Ok(response.data.id("reviewSubmissions")?.into())
+    }
+
+    pub fn add_version_item(&mut self, draft: &str, version: &str, d: Deadline) -> Outcome {
+        self.mutate(
+            &[
+                "review",
+                "items",
+                "add",
+                "--submission",
+                draft,
+                "--item-type",
+                "appStoreVersions",
+                "--item-id",
+                version,
+            ],
+            d,
+        )
+    }
+
+    pub fn submission_state(
+        &mut self,
+        app: &str,
+        draft: &str,
+        version: &str,
+        d: Deadline,
+    ) -> Outcome<VersionState> {
+        let response: Data<Resource> = self.parse(
+            false,
+            &[
+                "review",
+                "submissions-get",
+                "--id",
+                draft,
+                "--include",
+                "app,appStoreVersionForReview",
+            ],
+            d,
+        )?;
+        let item = response.data;
+        if item.id("reviewSubmissions")? != draft
+            || item.attributes["platform"] != "IOS"
+            || item.relation("app", "apps")? != Some(app)
+            || item.relation("appStoreVersionForReview", "appStoreVersions")? != Some(version)
+        {
+            return Err(contract());
+        }
+        match item.attributes["state"].as_str() {
+            Some("WAITING_FOR_REVIEW") => Ok(VersionState::Submitted),
+            Some("IN_REVIEW") => Ok(VersionState::InReview),
+            Some("READY_FOR_REVIEW") => Ok(VersionState::Editable),
+            _ => Err(contract()),
+        }
+    }
+
+    pub fn submit(&mut self, draft: &str, d: Deadline) -> Outcome {
+        self.mutate(
+            &["review", "submissions-submit", "--id", draft, "--confirm"],
+            d,
+        )
+    }
+
+    pub fn publish(&mut self, version: &str, d: Deadline) -> Outcome {
+        self.mutate(
+            &["versions", "release", "--version-id", version, "--confirm"],
+            d,
+        )
+    }
+
+    fn mutate(&mut self, args: &[&str], d: Deadline) -> Outcome {
+        let response = self.call(true, args, d)?;
+        if response.code != 0 {
+            return Err(response_failure(&response));
+        }
+        // Write acknowledgments are never used as proof; callers must read back the resource.
+        Ok(())
+    }
+}
+
+fn upload_identity<'a>(item: &'a Resource, expected: &Identity) -> Outcome<&'a str> {
+    if item.attributes["cfBundleShortVersionString"] != expected.version
+        || item.attributes["cfBundleVersion"] != expected.build_number
+        || item.attributes["platform"] != "IOS"
+    {
+        return Err(contract());
+    }
+    item.id("buildUploads")
+}
