@@ -1,6 +1,6 @@
 //! Sentry CLI 4.7.0 (`getsentry/toolkit`, tag `cli@4.7.0`). The CLI owns
 //! transport backoff. Never replay a failed project create from this adapter.
-use super::{Change, Discovery};
+use super::{Change, Discovery, session::Session};
 use crate::{
     config::{self, AutomationProject},
     operation::{self, Deadline, Failed, Outcome},
@@ -51,15 +51,14 @@ fn slug(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 24 && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn id(item: &Value) -> Outcome<&str> {
     item["id"]
         .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 24
-                && !s.starts_with('0')
-                && s.bytes().all(|b| b.is_ascii_digit())
-        })
+        .filter(|s| valid_id(s))
         .ok_or_else(invalid)
 }
 
@@ -97,7 +96,9 @@ impl<'a> Target<'a> {
             })?;
         let team = p.spec.setup.sentry_team.as_deref();
         let platform = p.spec.setup.sentry_platform.as_deref();
-        if team.is_some_and(|v| !slug(v))
+        let project_id = config::scalar_text(p.app.sentry_project_id.as_ref());
+        if p.app.sentry_project_id.is_some() && !project_id.as_deref().is_some_and(valid_id)
+            || team.is_some_and(|v| !slug(v))
             || platform.is_some_and(|v| v != PLATFORM)
             || env::var_os("SENTRY_ORG").is_some_and(|v| v != org)
             || env::var_os("SENTRY_PROJECT").is_some_and(|v| {
@@ -111,7 +112,7 @@ impl<'a> Target<'a> {
             project,
             team,
             platform,
-            project_id: config::scalar_text(p.app.sentry_project_id.as_ref()),
+            project_id,
         })
     }
 
@@ -244,6 +245,7 @@ fn lookup(
     let org = format!("{}/", target.org);
     let mut cursor = None::<String>;
     let mut seen = BTreeSet::new();
+    let mut ids = BTreeSet::new();
     let mut found = None;
     for _ in 0..20 {
         let mut args = vec![
@@ -261,16 +263,25 @@ fn lookup(
             if row["orgSlug"] != target.org {
                 return Err(mismatch());
             }
-            let slug = row["slug"].as_str().ok_or_else(invalid)?;
+            let slug = row["slug"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
             let row_id = id(row)?;
+            if !ids.insert(row_id.to_owned()) {
+                return Err(invalid());
+            }
             if slug == wanted {
                 if found.replace(row_id.to_owned()).is_some() {
                     return Err(mismatch());
                 }
-            } else if resource == "project"
-                && row["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+            } else if slug.trim().eq_ignore_ascii_case(wanted)
+                || resource == "project"
+                    && row["name"]
+                        .as_str()
+                        .ok_or_else(invalid)?
+                        .trim()
+                        .eq_ignore_ascii_case(wanted)
             {
                 return Err(mismatch());
             }
@@ -309,16 +320,71 @@ fn create_action(target: &Target<'_>, org_id: &str, team: &str, team_id: &str) -
     }
 }
 
+fn organization(target: &Target<'_>, call: &mut Call<'_>) -> Outcome<Value> {
+    let org = call(&["org", "view", target.org, "--fresh", "--json"])?;
+    if org["slug"] != target.org || org["status"].get("id").is_some_and(|v| v != "active") {
+        return Err(mismatch());
+    }
+    Ok(org)
+}
+
+fn project_row<'a>(
+    target: &Target<'_>,
+    view: &'a Value,
+    expected_id: &str,
+    org_id: &str,
+) -> Outcome<&'a Value> {
+    let [row] = view.as_array().ok_or_else(invalid)?.as_slice() else {
+        return Err(mismatch());
+    };
+    if id(row)? != expected_id
+        || row["slug"] != target.project
+        || row["platform"] != PLATFORM
+        || row["organization"]["slug"] != target.org
+        || id(&row["organization"])? != org_id
+        || row["hasAccess"] == false
+        || row.get("status").is_some_and(|s| s != "active")
+    {
+        return Err(mismatch());
+    }
+    Ok(row)
+}
+
+fn session_binding(target: &Target<'_>, call: &mut Call<'_>) -> Outcome<Discovery> {
+    let project = target.project_id.as_deref().ok_or_else(mismatch)?;
+    let org = organization(target, call)?;
+    let org_id = id(&org)?;
+    let view = call(&["project", "view", &target.scope(), "--fresh", "--json"])?;
+    let row = project_row(target, &view, project, org_id)?;
+    if row["hasAccess"] != true
+        || target.team.is_some_and(|team| {
+            !row["teams"]
+                .as_array()
+                .is_some_and(|teams| teams.iter().any(|t| t["slug"] == team))
+        })
+    {
+        return Err(mismatch());
+    }
+    Ok(Discovery {
+        evidence: json!({"org":target.org, "org_id":org_id, "project_slug":target.project,
+            "project_id":project, "platform":PLATFORM, "bound":true, "sdk_verified":null}),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let target = Target::from(p)?;
+    let cli = Session::open(&p.root, "sentry", d)?;
+    session_binding(&target, &mut |args| cli.json(args))
+}
+
 fn discover(
     target: &Target<'_>,
     call: &mut Call<'_>,
     sdk: impl FnOnce(&str) -> bool,
 ) -> Outcome<Discovery> {
-    let org = call(&["org", "view", target.org, "--fresh", "--json"])?;
+    let org = organization(target, call)?;
     let org_id = id(&org)?;
-    if org["slug"] != target.org || org["status"].get("id").is_some_and(|v| v != "active") {
-        return Err(mismatch());
-    }
     let team_id = target
         .team
         .map(|team| {
@@ -365,19 +431,7 @@ fn discover(
         id
     };
     let view = call(&["project", "view", &target.scope(), "--fresh", "--json"])?;
-    let [row] = view.as_array().ok_or_else(invalid)?.as_slice() else {
-        return Err(mismatch());
-    };
-    if id(row)? != expected_id
-        || row["slug"] != target.project
-        || row["platform"] != PLATFORM
-        || row["organization"]["slug"] != target.org
-        || id(&row["organization"])? != org_id
-        || row["hasAccess"] == false
-        || row.get("status").is_some_and(|s| s != "active")
-    {
-        return Err(mismatch());
-    }
+    let row = project_row(target, &view, expected_id, org_id)?;
     if let Some(team) = target.team {
         let teams = row["teams"].as_array().ok_or_else(invalid)?;
         if !teams
@@ -388,24 +442,56 @@ fn discover(
         }
     }
     discovery.evidence["project_id"] = json!(expected_id);
+    discovery.evidence["platform"] = json!(PLATFORM);
+    discovery.evidence["team"] = json!(target.team);
     if target.project_id.is_none() {
         discovery.evidence["manifest_patch"] = json!({"app":{"sentry_project_id":expected_id}});
         discovery.blockers.push("Verify the observed project and bind app.sentry_project_id in biner.toml; a matching slug alone is not authorization.".into());
     } else {
         discovery.evidence["bound"] = json!(true);
-        let verified = row["dsn"].as_str().is_some_and(|dsn| {
-            dsn.starts_with("https://")
-                && dsn
-                    .rsplit_once('/')
-                    .is_some_and(|(_, id)| id == expected_id)
-                && sdk(dsn)
-        });
+        let verified = row["dsn"]
+            .as_str()
+            .is_some_and(|dsn| public_dsn(dsn, expected_id) && sdk(dsn));
         discovery.evidence["sdk_verified"] = json!(verified);
         if !verified {
             discovery.blockers.push("Verify access to the primary Sentry DSN and match SENTRY_DSN in the Release target's approved setup.sdk_config with Sentry linked.".into());
         }
     }
     Ok(discovery)
+}
+
+fn public_dsn(dsn: &str, expected_id: &str) -> bool {
+    let Some((key, endpoint)) = dsn.strip_prefix("https://").and_then(|s| s.split_once('@')) else {
+        return false;
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && endpoint.split_once('/').is_some_and(|(host, id)| {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                && id == expected_id
+        })
+}
+
+pub(crate) fn local(p: &AutomationProject) -> Outcome {
+    Target::from(p).map(|_| ())
+}
+
+pub(crate) fn observed(action: &Change, fresh: &Discovery, receipt: Option<&str>) -> bool {
+    let e = &fresh.evidence;
+    action
+        .target
+        .split_once('/')
+        .is_some_and(|(org, slug)| e["org"] == org && e["project_slug"] == slug)
+        && e["org_id"] == action.after["organization_id"]
+        && e["team_id"] == action.after["team_id"]
+        && e["team"] == action.after["team"]
+        && e["platform"] == action.after["platform"]
+        && e["project_id"]
+            .as_str()
+            .is_some_and(|id| valid_id(id) && receipt.is_none_or(|r| r == id))
 }
 
 pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
@@ -416,7 +502,7 @@ pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> 
     })
 }
 
-fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<()> {
+fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<String> {
     let current = discover(target, call, |_| false)?;
     if current.changes.as_slice() != std::slice::from_ref(action) {
         return Err(plan::stale());
@@ -440,17 +526,21 @@ fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<
     {
         return Err(mismatch());
     }
-    id(project)?;
-    Ok(())
+    Ok(id(project)?.to_owned())
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<()> {
+pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
     let target = Target::from(p)?;
     let cli = Cli::new(&p.root, d)?;
     create(&target, action, &mut |args| cli.call(&target, args, d))
 }
 
-pub(crate) fn read(p: &AutomationProject, args: &[&str], d: Deadline) -> Outcome<Value> {
+pub(crate) fn read(
+    p: &AutomationProject,
+    args: &[&str],
+    d: Deadline,
+    cli_session: bool,
+) -> Outcome<Value> {
     let target = Target::from(p)?;
     let [
         "explore",
@@ -475,6 +565,11 @@ pub(crate) fn read(p: &AutomationProject, args: &[&str], d: Deadline) -> Outcome
         || *filter != format!("release:{bundle}@*")
     {
         return Err(mismatch());
+    }
+    if cli_session {
+        let cli = Session::open(&p.root, "sentry", d)?;
+        session_binding(&target, &mut |a| cli.json(a))?;
+        return cli.json(args);
     }
     let cli = Cli::new(&p.root, d)?;
     discover(&target, &mut |args| cli.call(&target, args, d), |_| false)?;
@@ -537,6 +632,11 @@ pub(super) fn sdk_bindings(p: &AutomationProject, expected: &[(&str, &str)], d: 
     let Ok(selected) = selected else {
         return false;
     };
+    if p.app.bundle_id.as_deref() != Some(selected.bundle_id.as_str())
+        || p.team().is_some_and(|team| team != selected.team)
+    {
+        return false;
+    }
     let mut bases = candidates.iter().filter(|(project, name, _)| {
         *project == selected.app_project && *name == selected.app_target
     });
@@ -699,7 +799,17 @@ fn verify_config(
         }
         let (key, value) = line.split_once('=')?;
         let key = key.trim();
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(
+                key,
+                "SENTRY_AUTH_TOKEN"
+                    | "RC_API_KEY"
+                    | "POSTHOG_PERSONAL_API_KEY"
+                    | "CLOUDFLARE_API_TOKEN"
+                    | "CLOUDKIT_MANAGEMENT_TOKEN"
+            )
+        {
             return None;
         }
         if let Some((_, wanted)) = expected.iter().find(|(k, _)| *k == key) {
@@ -830,12 +940,32 @@ fi
     }
 
     #[test]
+    fn session_requires_exact_access_and_does_not_report_dsn_or_sdk_readiness() {
+        let mut scope = target();
+        assert!(session_binding(&scope, &mut |_| panic!("no listing")).is_err());
+        scope.project_id = Some("30".into());
+        assert!(session_binding(&scope, &mut |a| response(a, true)).is_err());
+        let mut with_access = |a: &[&str]| {
+            let mut reply = response(a, true)?;
+            if a[0] == "project" {
+                reply[0]["hasAccess"] = json!(true);
+            }
+            Ok(reply)
+        };
+        let observed = session_binding(&scope, &mut with_access).unwrap();
+        assert!(observed.evidence["sdk_verified"].is_null());
+        assert!(!observed.evidence.to_string().contains("private-sentinel"));
+        scope.project_id = Some("31".into());
+        assert!(session_binding(&scope, &mut with_access).is_err());
+    }
+
+    #[test]
     fn approved_create_and_verified_readback_never_adopt_by_slug() {
         let mut scope = target();
         let mut plan = discover(&scope, &mut |a| response(a, false), |_| false).unwrap();
         let action = plan.changes.pop().unwrap();
         let mut created = false;
-        create(&scope, &action, &mut |args| {
+        let receipt = create(&scope, &action, &mut |args| {
             if args.starts_with(&["project","create"]) {
                 assert_eq!(args, ["project","create","studio/reader:apple-ios","--team","ios","--no-default-rules","--json"]);
                 assert!(!created);
@@ -843,8 +973,12 @@ fi
                 Ok(json!({"orgSlug":"studio","teamSlug":"ios","project":{"id":"30","platform":"apple-ios","slug":"reader"}}))
             } else { response(args, false) }
         }).unwrap();
-        let observed = discover(&scope, &mut |a| response(a, created), |_| true).unwrap();
+        let mut observed = discover(&scope, &mut |a| response(a, created), |_| true).unwrap();
         assert!(observed.changes.is_empty() && !observed.blockers.is_empty());
+        assert!(super::observed(&action, &observed, Some(&receipt)));
+        assert!(!super::observed(&action, &observed, Some("31")));
+        observed.evidence["team_id"] = json!("21");
+        assert!(!super::observed(&action, &observed, None));
         assert_eq!(
             observed.evidence["manifest_patch"]["app"]["sentry_project_id"],
             "30"
@@ -880,6 +1014,8 @@ fi
             "wrong-team",
             "wrong-id",
             "partial-view",
+            "duplicate-row",
+            "conflicting-slug",
         ] {
             let result = discover(
                 &target(),
@@ -896,6 +1032,16 @@ fi
                         }
                         ("wrong-id", "project", "view") => value[0]["id"] = json!("99"),
                         ("partial-view", "project", "view") => value = json!([]),
+                        ("duplicate-row", "project", "list") => {
+                            value["data"] = json!([
+                                {"id":"30","orgSlug":"studio","slug":"a","name":"a"},
+                                {"id":"30","orgSlug":"studio","slug":"b","name":"b"}
+                            ]);
+                        }
+                        ("conflicting-slug", "project", "list") => {
+                            value["data"][0]["slug"] = json!("Reader");
+                            value["data"][0]["name"] = json!("Reader iOS");
+                        }
                         _ => {}
                     }
                     Ok(value)
@@ -938,6 +1084,11 @@ fi
 
     #[test]
     fn sdk_requires_approved_private_literal_and_single_safe_include() {
+        assert!(!public_dsn(
+            "https://key:secret@o10.ingest.sentry.io/30",
+            "30"
+        ));
+        assert!(!public_dsn("https://key@o10.ingest.sentry.io/31", "30"));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let base = root.join("Base.xcconfig");
@@ -960,6 +1111,7 @@ fi
             "POSTHOG_HOST = https:/$()/eu.i.posthog.com\nPOSTHOG_API_KEY = $(DYNAMIC)",
             "POSTHOG_HOST = https:/$()/eu.i.posthog.com\nPOSTHOG_API_KEY = phc_example\nPOSTHOG_API_KEY = other",
             "#include \"Other.xcconfig\"\nPOSTHOG_HOST = https:/$()/eu.i.posthog.com\nPOSTHOG_API_KEY = phc_example",
+            "POSTHOG_HOST = https:/$()/eu.i.posthog.com\nPOSTHOG_API_KEY = phc_example\nRC_API_KEY = sk_private",
         ] {
             fs::write(&approved, replacement).unwrap();
             assert!(!matches());

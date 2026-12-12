@@ -3,6 +3,7 @@ pub(crate) mod cloudflare;
 pub(crate) mod posthog;
 pub(crate) mod revenuecat;
 pub(crate) mod sentry;
+mod session;
 
 use crate::{
     operation::{self, Deadline, Failed, Outcome},
@@ -33,7 +34,8 @@ fn request_allowed(host: &str, path: &str, token: &str) -> bool {
         _ => return false,
     };
     path.starts_with(prefix)
-        && !path.contains([char::from(0), '\\', '#', '@'])
+        && path.is_ascii()
+        && !path.contains(['%', '\\', '#', '@'])
         && !path.contains("..")
         && !path.contains("//")
         && !path.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -169,6 +171,8 @@ mod tests {
         for (host, path, token) in [
             ("us.posthog.com.evil", "/api/projects/", "valid"),
             ("api.cloudflare.com", "/client/v4/../foreign", "valid"),
+            ("api.cloudflare.com", "/client/v4/%2e%2e/foreign", "valid"),
+            ("us.posthog.com", "/api/org%2fother/projects/", "valid"),
             ("eu.posthog.com", "/api/", "key\nX-Fake: bad"),
             ("us.posthog.com", "https://other.test/api/", "test"),
         ] {

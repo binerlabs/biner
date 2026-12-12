@@ -699,7 +699,7 @@ fn unlink(parent: &File, name: &CStr, flags: i32) -> io::Result<()> {
 
 struct Locked {
     directory: File,
-    _lock: File,
+    _lock: build::Lock,
 }
 
 impl Scope<'_> {

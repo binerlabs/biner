@@ -17,7 +17,7 @@ use std::{
     path::{Component, Path},
 };
 
-const REPORT: &str = "App Store Downloads Standard";
+const REPORT: &str = "App Downloads Standard";
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LINE: u64 = 64 * 1024;
 const TYPES: [(&str, &str); 5] = [
@@ -111,10 +111,15 @@ fn report(cli: &mut impl Transport, app: &str, d: Deadline) -> Outcome<ReportId>
         let mut matches = page(&reports)?.iter().filter(|row| {
             matches!(
                 row["attributes"]["name"].as_str(),
-                Some(REPORT | "App Store Downloads")
+                Some(REPORT | "App Store Downloads Standard" | "App Store Downloads")
             )
         });
-        let item = matches.next().ok_or_else(|| Failed::blocked("downloads_report_missing", "Check access to App Store Downloads Standard and wait for Apple to prepare that report."))?;
+        let item = matches.next().ok_or_else(|| {
+            Failed::blocked(
+                "downloads_report_missing",
+                "Check access to App Downloads Standard and wait for Apple to prepare that report.",
+            )
+        })?;
         if matches.next().is_some() {
             return Err(invalid());
         }
@@ -346,8 +351,38 @@ fn batches(meta: &Value, dir: &Path, app: &str, w: &Window, d: Deadline) -> Outc
         .collect())
 }
 
+fn daily_instances(cli: &mut impl Transport, report: &str, d: Deadline) -> Outcome {
+    let reply = read(
+        cli,
+        &[
+            "analytics",
+            "instances",
+            "list",
+            "--report-id",
+            report,
+            "--granularity",
+            "DAILY",
+            "--limit",
+            "1",
+        ],
+        d,
+    )?;
+    match reply["data"].as_array().ok_or_else(invalid)?.as_slice() {
+        [] if reply["links"]["next"].is_null() => Err(Failed::blocked(
+            "downloads_not_reported",
+            "Apple lists the downloads report but has not published a daily instance. Retry after processing; this is not zero downloads.",
+        )),
+        [instance] if instance["attributes"]["granularity"] == "DAILY" => {
+            id(instance, "analyticsReportInstances")?;
+            Ok(())
+        }
+        _ => Err(invalid()),
+    }
+}
+
 fn downloads(cli: &mut Cli, app: &str, w: &Window, d: Deadline) -> Outcome<Vec<Metric>> {
     let target = report(cli, app, d)?;
+    daily_instances(cli, &target.report, d)?;
     let temp = scratch()?;
     let dir = temp.path().canonicalize()?;
     let output = dir.join("reports");
@@ -591,7 +626,7 @@ mod tests {
         Deadline(Instant::now() + Duration::from_secs(5))
     }
 
-    struct Fake(usize);
+    struct Fake(usize, Value);
     impl Transport for Fake {
         fn call(&mut self, mutate: bool, args: &[&OsStr], _: Deadline) -> Outcome<Response> {
             assert!(!mutate);
@@ -617,8 +652,25 @@ mod tests {
                         ]
                         .map(OsStr::new)
                     );
-                    json!([{"type":"analyticsReports","id":"detail","attributes":{"name":"App Store Downloads Detailed"}},
-                        {"type":"analyticsReports","id":"standard","attributes":{"name":REPORT}}])
+                    self.1.take()
+                }
+                3 => {
+                    assert_eq!(
+                        args,
+                        [
+                            "analytics",
+                            "instances",
+                            "list",
+                            "--report-id",
+                            "standard",
+                            "--granularity",
+                            "DAILY",
+                            "--limit",
+                            "1"
+                        ]
+                        .map(OsStr::new)
+                    );
+                    self.1.take()
                 }
                 _ => unreachable!(),
             };
@@ -632,8 +684,22 @@ mod tests {
 
     #[test]
     fn only_existing_standard_reports_are_selected() {
-        let target = report(&mut Fake(0), "11", deadline()).unwrap();
+        let mut rows = json!([{"type":"analyticsReports","id":"detail","attributes":{"name":"App Downloads Detailed"}},
+            {"type":"analyticsReports","id":"standard","attributes":{"name":"App Downloads Standard"}}]);
+        let target = report(&mut Fake(0, rows.clone()), "11", deadline()).unwrap();
         assert_eq!(target.report, "standard");
+        rows[0]["attributes"]["name"] = json!("App Store Downloads Standard");
+        assert!(report(&mut Fake(0, rows), "11", deadline()).is_err());
+    }
+
+    #[test]
+    fn unpublished_downloads_are_neither_zero_nor_an_access_error() {
+        let missing = daily_instances(&mut Fake(2, json!([])), "standard", deadline()).unwrap_err();
+        assert_eq!(missing.code, "downloads_not_reported");
+        let mut rows = json!([{"type":"analyticsReportInstances","id":"day1","attributes":{"granularity":"DAILY"}}]);
+        daily_instances(&mut Fake(2, rows.clone()), "standard", deadline()).unwrap();
+        rows[0]["attributes"]["granularity"] = json!("WEEKLY");
+        assert!(daily_instances(&mut Fake(2, rows), "standard", deadline()).is_err());
     }
 
     #[test]

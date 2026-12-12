@@ -255,6 +255,20 @@ fn entitlement(
 }
 
 impl Config {
+    fn missing_purchase(&self, p: &AutomationProject) -> bool {
+        self.purchase_mode.is_none()
+            || self.purchase.len() < 2
+            || self.purchase_mode == Some(Store::RevenuecatTestStore)
+                && (p.app.revenuecat_project_id.is_none()
+                    || !p.enabled(config::Service::RevenueCat))
+    }
+
+    fn missing_cloud(&self) -> bool {
+        self.cloudkit_primary.is_empty()
+            || self.cloudkit_peer.is_empty()
+            || self.cloudkit_return.is_empty()
+    }
+
     fn batches(&self) -> [(&'static str, Vec<&str>); 4] {
         [
             (
@@ -289,6 +303,33 @@ fn prepare(
     fields: &mut ResultFields,
 ) -> Outcome<Prepared> {
     let q = &p.spec.qa;
+    // Report known gates even when there is no native target or journey yet.
+    fields.purchase_required = p.enabled(config::Service::RevenueCat)
+        || p.app.revenuecat_project_id.is_some()
+        || p.app.revenuecat_apple_app_id.is_some()
+        || p.spec.setup.catalog.is_some()
+        || p.spec.setup.revenuecat_catalog.is_some()
+        || [
+            &p.app.asc_store_product_ids,
+            &p.app.asc_iap_resource_ids,
+            &p.app.asc_subscription_group_ids,
+            &p.app.revenuecat_product_ids,
+            &p.app.revenuecat_entitlement_ids,
+            &p.app.revenuecat_offering_ids,
+            &p.app.revenuecat_package_ids,
+        ]
+        .into_iter()
+        .any(|v| v.as_ref().is_some_and(|v| !v.is_empty()))
+        || q.purchase_mode.is_some()
+        || !q.purchase.is_empty();
+    fields.cloudkit_required = p.enabled(config::Service::CloudKit)
+        || p.app.cloudkit_container_id.is_some()
+        || p.spec.setup.enable_icloud
+        || p.spec.setup.cloudkit_environment.is_some()
+        || p.spec.setup.cloudkit_schema.is_some()
+        || !q.cloudkit_primary.is_empty()
+        || !q.cloudkit_peer.is_empty()
+        || !q.cloudkit_return.is_empty();
     if q.journey.is_empty() || !q.screens.iter().any(|s| s.required) {
         return Err(plan_missing());
     }
@@ -336,50 +377,16 @@ fn prepare(
     let (native_purchase, native_cloud) =
         TestSelection::native_gates(&p.root, &build, |path| host.plist(path))
             .map_err(unresolved)?;
-    fields.purchase_required = release.purchase_qa
-        || native_purchase
-        || p.spec.setup.catalog.is_some()
-        || p.spec.setup.revenuecat_catalog.is_some()
-        || p.app.revenuecat_apple_app_id.is_some()
-        || [
-            &p.app.asc_iap_resource_ids,
-            &p.app.asc_subscription_group_ids,
-            &p.app.revenuecat_product_ids,
-            &p.app.revenuecat_entitlement_ids,
-            &p.app.revenuecat_offering_ids,
-            &p.app.revenuecat_package_ids,
-        ]
-        .into_iter()
-        .any(|v| v.as_ref().is_some_and(|v| !v.is_empty()))
-        || q.purchase_mode.is_some()
-        || !q.purchase.is_empty();
+    fields.purchase_required |= release.purchase_qa || native_purchase;
+    fields.cloudkit_required |= release.cloudkit_qa || native_cloud;
     let debug_cloud = entitlement(host, p, build.entitlements_file.as_deref(), true)?;
     let release_cloud = entitlement(host, p, release.entitlements_file.as_deref(), false)?;
-    fields.cloudkit_required = release.cloudkit_qa
-        || native_cloud
-        || debug_cloud
-        || release_cloud
-        || p.spec.setup.enable_icloud
-        || p.spec.setup.cloudkit_schema.is_some()
-        || !q.cloudkit_primary.is_empty()
-        || !q.cloudkit_peer.is_empty()
-        || !q.cloudkit_return.is_empty();
-    if fields.purchase_required
-        && (q.purchase_mode.is_none()
-            || q.purchase.len() < 2
-            || q.purchase_mode == Some(Store::RevenuecatTestStore)
-                && (p.app.revenuecat_project_id.is_none()
-                    || !p.enabled(config::Service::RevenueCat)))
-    {
+    fields.cloudkit_required |= debug_cloud || release_cloud;
+    if fields.purchase_required && q.missing_purchase(p) {
         return Err(purchase_missing());
     }
     if fields.cloudkit_required
-        && (!debug_cloud
-            || !release_cloud
-            || build.cloudkit_peer.is_none()
-            || q.cloudkit_primary.is_empty()
-            || q.cloudkit_peer.is_empty()
-            || q.cloudkit_return.is_empty())
+        && (!debug_cloud || !release_cloud || build.cloudkit_peer.is_none() || q.missing_cloud())
     {
         return Err(cloud_missing());
     }
@@ -501,8 +508,21 @@ pub(crate) fn perform(
             if !e.blocked {
                 return Err(e);
             }
-            report.text.push(e.message.clone());
             report.result.blockers.push(e.message);
+            let q = &p.spec.qa;
+            if report.result.purchase_required
+                && e.code != "purchase_qa_unverified"
+                && q.missing_purchase(p)
+            {
+                report.result.blockers.push(purchase_missing().message);
+            }
+            if report.result.cloudkit_required
+                && e.code != "cloudkit_qa_unverified"
+                && q.missing_cloud()
+            {
+                report.result.blockers.push(cloud_missing().message);
+            }
+            report.text.extend_from_slice(&report.result.blockers);
         }
         report.status = "PLANNED";
         report.stage = "PLANNED";
@@ -565,6 +585,7 @@ pub(crate) fn perform(
 #[serde(deny_unknown_fields)]
 struct Candidate {
     schema_version: u8,
+    run_id: String,
     root: PathBuf,
     target: String,
     scheme: String,
@@ -822,6 +843,11 @@ fn collect(
     }
     Ok(Candidate {
         schema_version: 1,
+        run_id: folder
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(stale)?
+            .into(),
         root: p.root.clone(),
         target: build.app_target.clone(),
         scheme: build.scheme.clone(),
@@ -943,8 +969,17 @@ impl ActiveStore {
                     .is_none_or(|ids| ids.iter().any(|id| id == product)) =>
             {
                 let path = local_file(root, configuration_file)?;
-                if path.metadata()?.len() == 0
-                    || archive_fs::digest_file(&path, d)? != *configuration_sha256
+                d.left()?;
+                let mut bytes = Vec::new();
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)?
+                    .take(4 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > 4 * 1024 * 1024
+                    || plan::hash(&bytes) != *configuration_sha256
+                    || !storekit_product(&bytes, product)
                 {
                     return Err(purchase_missing());
                 }
@@ -961,6 +996,41 @@ impl ActiveStore {
         }
         Ok(())
     }
+}
+
+fn storekit_product(bytes: &[u8], product: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Product {
+        #[serde(rename = "productID")]
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct Group {
+        subscriptions: Vec<Product>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Catalog {
+        products: Vec<Product>,
+        non_renewing_subscriptions: Vec<Product>,
+        subscription_groups: Vec<Group>,
+    }
+    let Ok(catalog) = serde_json::from_slice::<Catalog>(bytes) else {
+        return false;
+    };
+    catalog
+        .products
+        .iter()
+        .chain(&catalog.non_renewing_subscriptions)
+        .chain(
+            catalog
+                .subscription_groups
+                .iter()
+                .flat_map(|g| &g.subscriptions),
+        )
+        .filter(|p| p.id == product)
+        .count()
+        == 1
 }
 
 fn assertion_missing() -> Failed {
@@ -1291,6 +1361,7 @@ fn reopen(
     let proof: Candidate = operation::read_receipt(&path).map_err(|_| stale())?;
     let build = &prepared.build;
     if proof.schema_version != 1
+        || folder.file_name().and_then(|s| s.to_str()) != Some(proof.run_id.as_str())
         || proof.root != p.root
         || proof.target != build.app_target
         || proof.scheme != build.scheme
@@ -1669,13 +1740,38 @@ mod tests {
         let verify =
             |store: &ActiveStore, mode| store.verify(&app, Some(mode), dir.path(), d, "product");
         let path = dir.path().join("QA.storekit");
-        fs::write(&path, b"active store").unwrap();
+        let catalog = br#"{"products":[{"productID":"product"}]}"#;
+        fs::write(&path, catalog).unwrap();
         let local = ActiveStore::StorekitTesting {
             configuration_file: "QA.storekit".into(),
-            configuration_sha256: plan::hash(b"active store"),
+            configuration_sha256: plan::hash(catalog),
             session_active: true,
         };
         verify(&local, Store::StorekitTesting).unwrap();
+        assert!(
+            local
+                .verify(
+                    &app,
+                    Some(Store::StorekitTesting),
+                    dir.path(),
+                    d,
+                    "unrelated"
+                )
+                .is_err()
+        );
+        assert!(storekit_product(
+            br#"{"subscriptionGroups":[{"subscriptions":[{"productID":"annual"}]}]}"#,
+            "annual"
+        ));
+        assert!(storekit_product(
+            br#"{"nonRenewingSubscriptions":[{"productID":"season"}]}"#,
+            "season"
+        ));
+        assert!(!storekit_product(
+            br#"{"products":[{"productID":"a"},{"productID":"a"}]}"#,
+            "a"
+        ));
+        assert!(!storekit_product(b"not a catalog", "product"));
         fs::write(&path, b"replaced").unwrap();
         assert!(verify(&local, Store::StorekitTesting).is_err());
         for (project, active, sandbox, sdk, valid) in [
@@ -1763,6 +1859,7 @@ mod tests {
         };
         let candidate = Candidate {
             schema_version: 1,
+            run_id: "run-example".into(),
             root: "app".into(),
             target: "App".into(),
             scheme: "App".into(),

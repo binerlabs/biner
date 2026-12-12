@@ -41,9 +41,11 @@ pub(crate) struct Args {
 pub(crate) struct ResultFields {
     pub approval_digest: Option<String>,
     pub blockers: Vec<String>,
+    #[serde(skip)]
+    pub blocked_reason: Option<&'static str>,
     pub fingerprint: String,
     inventory: input::Inventory,
-    version_id: Option<String>,
+    pub version_id: Option<String>,
     changes: Vec<remote::Change>,
     verified: BTreeMap<String, Vec<String>>,
     delivery: &'static str,
@@ -89,6 +91,7 @@ pub(crate) fn perform(
     if let Err(error) = &outcome
         && error.blocked
     {
+        report.result.blocked_reason = Some(error.code);
         let reason = format!("{}: {}", error.code, error.message);
         if !report.result.blockers.contains(&reason) {
             report.result.blockers.push(reason);

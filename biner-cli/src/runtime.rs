@@ -9,7 +9,6 @@ use crate::{
 use serde::Serialize;
 use std::{
     ffi::OsStr,
-    fs::File,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -24,7 +23,7 @@ pub(crate) struct Runtime<'a> {
     pub arch: String,
     pub role: Role,
     pub deadline: Deadline,
-    _host_lock: File,
+    _host_lock: build::Lock,
 }
 
 impl<'a> Runtime<'a> {

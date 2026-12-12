@@ -22,18 +22,30 @@ const CHARTS: [&str; 7] = [
 const DELAY: &str =
     "Only complete daily chart points. Missing days excluded; store corrections can arrive later.";
 
-pub(super) fn collect(p: &AutomationProject, w: &Window, d: Deadline) -> Outcome<Vec<Metric>> {
-    // The same project/app reads as inspect, independent of ASC product access and SDK readiness.
-    let app = revenuecat::binding(p, d)?;
+fn first_app(chart: &str) -> bool {
+    matches!(chart, "trial_conversion_rate" | "conversion_to_paying")
+}
+
+pub(super) fn collect(
+    p: &AutomationProject,
+    w: &Window,
+    d: Deadline,
+    cli_session: bool,
+) -> Outcome<Vec<Metric>> {
+    let bound = revenuecat::binding(p, d, cli_session)?;
     let mut metrics = vec![];
     for chart in CHARTS {
-        let result = query(chart, &app, w, |args| revenuecat::read(p, args, d));
+        let result = query(chart, bound.app, w, |args| bound.chart(args));
         match result {
             Ok(mut points) => metrics.append(&mut points),
             Err(e) => metrics.push(
                 Metric::new(
                     chart,
-                    "RevenueCat chart for the verified App Store app.",
+                    if first_app(chart) {
+                        "RevenueCat First App cohort for this app, not an app-only activity filter."
+                    } else {
+                        "RevenueCat chart for the verified App Store app."
+                    },
                     "unavailable",
                     DELAY,
                 )
@@ -47,7 +59,7 @@ pub(super) fn collect(p: &AutomationProject, w: &Window, d: Deadline) -> Outcome
 fn unsupported() -> Failed {
     Failed::blocked(
         "unsupported_capability",
-        "Check RevenueCat Charts access and daily resolution, exact App filter, measure labels and selectors for this chart.",
+        "Check RevenueCat Charts access and daily resolution, the exact App or First App filter, measure labels and selectors for this chart.",
     )
 }
 
@@ -66,17 +78,21 @@ fn query(
     {
         return Err(unsupported());
     }
+    let (key, label) = if first_app(chart) {
+        ("first_app_id", "First App")
+    } else {
+        ("app_id", "App")
+    };
     let mut filters = options["filters"]
         .as_array()
         .ok_or_else(unsupported)?
         .iter()
-        .filter(|f| f["display_name"] == "App" && f["object"] == "chart_filter_option");
+        .filter(|f| f["id"] == key || f["display_name"] == label);
     let filter = filters.next().ok_or_else(unsupported)?;
-    let key = filter["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(unsupported)?;
     if filters.next().is_some()
+        || filter["object"] != "chart_filter_option"
+        || filter["id"] != key
+        || filter["display_name"] != label
         || filter["options"]
             .as_array()
             .ok_or_else(unsupported)?
@@ -105,6 +121,7 @@ fn query(
     ];
     let selector = match chart {
         "revenue" => Some(("revenue_type", "revenue")),
+        "trial_conversion_rate" => Some(("measure", "trial_starts")),
         "conversion_to_paying" => Some(("conversion_timeframe", "7_days")),
         _ => None,
     };
@@ -112,7 +129,7 @@ fn query(
     if let Some((key, value)) = selector {
         if !options["user_selectors"][key]["options"]
             .as_array()
-            .is_some_and(|list| list.iter().any(|v| v["id"] == value))
+            .is_some_and(|list| list.iter().filter(|v| v["id"] == value).count() == 1)
         {
             return Err(unsupported());
         }
@@ -122,6 +139,8 @@ fn query(
     let data = read(&args)?;
     if data["object"] != "chart_data"
         || data["resolution"] != "day"
+        || data.get("start_date").is_some_and(|v| v != w.first_unix)
+        || data.get("end_date").is_some_and(|v| v != w.end_unix - DAY)
         || !data["unsupported_params"].is_null()
         || !(data["segments"].is_null() || data["segments"].as_array().is_some_and(Vec::is_empty))
         || selector.is_some_and(|(key, value)| data["user_selectors"][key] != value)
@@ -324,7 +343,7 @@ fn parse(chart: &'static str, data: &Value, w: &Window) -> Outcome<Vec<Metric>> 
         "actives" => add(
             chart,
             "Active paid subscriptions at the end of the last available day.",
-            &["Active Subscriptions"],
+            &["Actives", "Active Subscriptions"],
             None,
             None,
         ),
@@ -335,6 +354,7 @@ fn parse(chart: &'static str, data: &Value, w: &Window) -> Outcome<Vec<Metric>> 
                 ("direct_subscriptions", "Direct Subscriptions"),
                 ("paid_product_changes", "Product Changes"),
                 ("resubscriptions", "Resubscriptions"),
+                ("actives_new", "Total Paid Subscriptions"),
             ] {
                 add(key, label, &[label], None, None);
             }
@@ -355,14 +375,14 @@ fn parse(chart: &'static str, data: &Value, w: &Window) -> Outcome<Vec<Metric>> 
         "trial_conversion_rate" => {
             add(
                 chart,
-                "Paid conversions divided by trial starts in the same complete trial-start cohorts.",
+                "First App cohort for this app: paid conversions divided by trial starts for the same complete trial-start dates. May include activity in other apps.",
                 &["Conversions"],
                 Some("Trial Starts"),
                 None,
             );
             add(
                 "expired_trials",
-                "Trials that expired without converting; not paid subscriptions or cancellation events.",
+                "First App cohort for this app: trials that expired without converting. May include trials in other apps.",
                 &["Expirations"],
                 None,
                 None,
@@ -370,8 +390,8 @@ fn parse(chart: &'static str, data: &Value, w: &Window) -> Outcome<Vec<Metric>> 
         }
         "conversion_to_paying" => add(
             chart,
-            "Paying customers net of first purchase refunds divided by new customers, same mature first-seen/purchase cohorts and 7-day timeframe.",
-            &["Paying Customers"],
+            "First App cohort for this app: paying customers net of first purchase refunds divided by new customers for mature first-seen/purchase cohorts, days 0–7. May include purchases in other apps.",
+            &["Paying Customers (7 days)", "Paying Customers"],
             Some("New Customers"),
             None,
         ),
@@ -388,7 +408,7 @@ mod tests {
     // projects_PROJ_charts_mrr{,_options}.json. Labels from the chart definitions.
     fn options() -> Value {
         json!({"object":"chart_options","resolutions":[{"id":"0","display_name":"day"}],
-            "filters":[{"object":"chart_filter_option","id":"app","display_name":"App","options":[{"id":"app_x"}]}]})
+            "filters":[{"object":"chart_filter_option","id":"app_id","display_name":"App","options":[{"id":"app_x"}]}]})
     }
 
     fn point(day: u64, measure: u32, value: u32) -> Value {
@@ -405,7 +425,7 @@ mod tests {
                 assert_eq!(args,["charts","options","trials"]);
                 return Ok(options());
             }
-            assert_eq!(args,["charts","show","trials","--filter",r#"filters=[{"name":"app","values":["app_x"]}]"#,"--filter","resolution=0","--filter","start_date=2024-02-23","--filter","end_date=2024-02-29"]);
+            assert_eq!(args,["charts","show","trials","--filter",r#"filters=[{"name":"app_id","values":["app_x"]}]"#,"--filter","resolution=0","--filter","start_date=2024-02-23","--filter","end_date=2024-02-29"]);
             Ok(json!({"object":"chart_data","resolution":"day","measures":[{"unit":"#","display_name":"Active Trials"}],
                   "values":[point(w.end_unix - DAY,0,1),point(w.first_unix,0,3),point(w.end_unix,0,7)]}))
         }).unwrap();
@@ -418,6 +438,128 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn refuses_wrong_or_ambiguous_filter_before_requesting_data() {
+        let w = Window::new(1_709_251_200, 7).unwrap();
+        for (chart, key, label) in [
+            ("trials", "first_app_id", "First App"),
+            ("revenue", "first_app_id", "App"),
+            ("trial_conversion_rate", "app_id", "App"),
+            ("conversion_to_paying", "app_id", "First App"),
+        ] {
+            assert!(
+                query(chart, "app_x", &w, |args| {
+                    assert_eq!(args[1], "options");
+                    let mut opts = options();
+                    opts["filters"][0]["id"] = json!(key);
+                    opts["filters"][0]["display_name"] = json!(label);
+                    Ok(opts)
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            query("actives", "app_x", &w, |args| {
+                assert_eq!(args[1], "options");
+                let mut opts = options();
+                opts["filters"][0]["options"] = json!([{"id":"app_x"},{"id":"app_x"}]);
+                Ok(opts)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn first_app_cohorts_use_exact_selectors_and_exclude_immature_days() {
+        let w = Window::new(1_709_251_200, 8).unwrap();
+        for (chart, key, value, numerator, denominator) in [
+            (
+                "conversion_to_paying",
+                "conversion_timeframe",
+                "7_days",
+                "Paying Customers (7 days)",
+                "New Customers",
+            ),
+            (
+                "trial_conversion_rate",
+                "measure",
+                "trial_starts",
+                "Conversions",
+                "Trial Starts",
+            ),
+        ] {
+            let mut opts = options();
+            opts["filters"][0]["id"] = json!("first_app_id");
+            opts["filters"][0]["display_name"] = json!("First App");
+            opts["user_selectors"] = json!({(key):{"options":[{"id":value}]}});
+            let mut data = json!({
+                "object":"chart_data","resolution":"day","start_date":w.first_unix,"end_date":w.end_unix-DAY,
+                "user_selectors":{(key):value},
+                "measures":[{"unit":"#","display_name":numerator},{"unit":"#","display_name":denominator},{"unit":"#","display_name":"Expirations"}],
+                "values":[point(w.first_unix,0,1),point(w.first_unix,1,4),point(w.first_unix,2,3)]
+            });
+            if chart == "conversion_to_paying" {
+                data["values"].as_array_mut().unwrap().extend([
+                    point(w.first_unix + DAY, 0, 3),
+                    point(w.first_unix + DAY, 1, 4),
+                ]);
+            }
+            let result = query(chart, "app_x", &w, |args| {
+                if args[1] == "options" {
+                    return Ok(opts.clone());
+                }
+                assert_eq!(
+                    args[4],
+                    r#"filters=[{"name":"first_app_id","values":["app_x"]}]"#
+                );
+                assert_eq!(args[12], format!("selectors={}", json!({(key):value})));
+                Ok(data.clone())
+            })
+            .unwrap();
+            assert!(
+                result
+                    .iter()
+                    .all(|m| m.definition.contains("First App cohort"))
+            );
+            assert!(matches!(
+                result[0].value,
+                Some(Amount::Conversion {
+                    numerator: 1,
+                    denominator: 4,
+                    ..
+                })
+            ));
+            data["user_selectors"][key] = json!("other");
+            assert!(
+                query(chart, "app_x", &w, |args| Ok(if args[1] == "options" {
+                    opts.clone()
+                } else {
+                    data.clone()
+                }))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn reads_active_snapshot_and_vendor_total_separately_from_paid_start_types() {
+        let w = Window::new(1_709_251_200, 7).unwrap();
+        let actives = json!({"measures":[{"unit":"#","display_name":"Actives"}],
+            "values":[point(w.first_unix,0,2),point(w.first_unix+DAY,0,9)]});
+        assert!(matches!(
+            parse("actives", &actives, &w).unwrap()[0].value,
+            Some(Amount::Count(9))
+        ));
+        let data = json!({"measures":[
+            {"unit":"#","display_name":"Trial Conversions"},{"unit":"#","display_name":"Intro Offers"},
+            {"unit":"#","display_name":"Direct Subscriptions"},{"unit":"#","display_name":"Product Changes"},
+            {"unit":"#","display_name":"Resubscriptions"},{"unit":"#","display_name":"Total Paid Subscriptions"}],
+            "values":[point(w.first_unix,0,1),point(w.first_unix,1,2),point(w.first_unix,2,3),point(w.first_unix,3,4),point(w.first_unix,4,5),point(w.first_unix,5,15)]});
+        let result = parse("actives_new", &data, &w).unwrap();
+        assert!(matches!(result[2].value, Some(Amount::Count(3))));
+        assert!(matches!(result[5].value, Some(Amount::Count(15))));
     }
 
     #[test]

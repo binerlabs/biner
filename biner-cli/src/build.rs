@@ -206,7 +206,7 @@ impl From<io::Error> for CacheError {
 }
 
 pub(crate) struct Cache {
-    _lock: File,
+    _lock: Lock,
     pub slot: PathBuf,
     pub derived: PathBuf,
 }
@@ -301,7 +301,23 @@ fn cache_path(
     Ok(path)
 }
 
-pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
+pub(crate) struct Lock(File);
+
+impl Lock {
+    pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, even with
+        // CLOEXEC. Release our flock before closing the owner's descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn exclusive_lock(path: &Path) -> Result<Lock, CacheError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -313,10 +329,10 @@ pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
     lock_file(file)
 }
 
-pub(crate) fn lock_file(file: File) -> Result<File, CacheError> {
+pub(crate) fn lock_file(file: File) -> Result<Lock, CacheError> {
     private_file(&file)?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        Ok(file)
+        Ok(Lock(file))
     } else if io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
         Err(CacheError::Busy)
     } else {

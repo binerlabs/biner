@@ -140,6 +140,13 @@ fn scope(p: &AutomationProject) -> Outcome<(&str, &str)> {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         })
         .ok_or_else(scope_error)?;
+    if p.app.asc_app_id.is_some()
+        && !p.asc_id().is_some_and(|s| {
+            !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return Err(scope_error());
+    }
     Ok((team, bundle))
 }
 
@@ -160,6 +167,39 @@ struct Registration {
     name: String,
 }
 
+// bundleIds normally omits app, and requesting include=app returns HTTP 400.
+// Join only exact identifiers under the same scoped credential.
+fn registration_app(
+    t: &mut impl Transport,
+    row: &Value,
+    bundle: &str,
+    d: Deadline,
+) -> Outcome<Option<String>> {
+    let app = if let Some(link) = row["relationships"].get("app") {
+        match link.get("data") {
+            Some(Value::Null) => return Ok(None),
+            Some(value) => id(value, "apps")?.to_owned(),
+            None => return Err(incomplete()),
+        }
+    } else {
+        let apps = list(
+            t,
+            &["apps", "list", "--bundle-id", bundle, "--paginate"],
+            "apps",
+            d,
+        )?;
+        match apps.as_slice() {
+            [] => return Ok(None),
+            [app] if app["attributes"]["bundleId"] == bundle => id(app, "apps")?.to_owned(),
+            _ => return Err(scope_error()),
+        }
+    };
+    if !app.bytes().all(|b| b.is_ascii_digit()) || app.starts_with('0') {
+        return Err(scope_error());
+    }
+    Ok(Some(app))
+}
+
 fn registration(
     t: &mut impl Transport,
     team: &str,
@@ -168,15 +208,7 @@ fn registration(
 ) -> Outcome<Option<Registration>> {
     let bindings = list(
         t,
-        &[
-            "bundle-ids",
-            "list",
-            "--identifier",
-            bundle,
-            "--include",
-            "app",
-            "--paginate",
-        ],
+        &["bundle-ids", "list", "--identifier", bundle, "--paginate"],
         "bundleIds",
         d,
     )?;
@@ -192,11 +224,7 @@ fn registration(
     {
         return Err(scope_error());
     }
-    let app = match row["relationships"]["app"].get("data") {
-        Some(Value::Null) => None,
-        Some(v) => Some(id(v, "apps")?.to_owned()),
-        None => return Err(incomplete()),
-    };
+    let app = registration_app(t, row, bundle, d)?;
     Ok(Some(Registration {
         id: id(row, "bundleIds")?.into(),
         app,
@@ -235,31 +263,21 @@ fn registration_change(
     // existing iOS registration on this prefix with a linked numeric ASC app.
     let rows = list(
         t,
-        &[
-            "bundle-ids",
-            "list",
-            "--seed-id",
-            team,
-            "--include",
-            "app",
-            "--paginate",
-        ],
+        &["bundle-ids", "list", "--seed-id", team, "--paginate"],
         "bundleIds",
         d,
     )?;
     let mut witnesses = BTreeSet::new();
     for row in &rows {
         let attrs = &row["attributes"];
-        if attrs["seedId"] != team || text(attrs, "identifier")? == bundle {
+        let other = text(attrs, "identifier")?;
+        if attrs["seedId"] != team || other.eq_ignore_ascii_case(bundle) {
             return Err(scope_error());
         }
         if matches!(attrs["platform"].as_str(), Some("IOS" | "UNIVERSAL"))
-            && !row["relationships"]["app"]["data"].is_null()
+            && identifier(other)
+            && let Some(app) = registration_app(t, row, other, d)?
         {
-            let app = id(&row["relationships"]["app"]["data"], "apps")?;
-            if !app.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(scope_error());
-            }
             witnesses.insert((id(row, "bundleIds")?, app));
         }
     }
@@ -438,7 +456,7 @@ fn version<T: Transport>(
     Ok(())
 }
 
-fn write_resource(t: &mut impl Transport, action: &Change, d: Deadline) -> Outcome {
+fn write_resource(t: &mut impl Transport, action: &Change, d: Deadline) -> Outcome<String> {
     let target = action.target.as_str();
     let after = &action.after;
     let mut args = match action.kind.as_str() {
@@ -486,19 +504,26 @@ fn write_resource(t: &mut impl Transport, action: &Change, d: Deadline) -> Outco
         "create_version" => "appStoreVersions",
         _ => "bundleIdCapabilities",
     };
-    id(&reply["data"], kind)?;
-    Ok(())
+    Ok(id(&reply["data"], kind)?.to_owned())
 }
 
 pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
-    discover(p, None, d)
+    discover(p, d).map(|(result, _, _)| result)
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome {
-    discover(p, Some(action), d).map(|_| ())
+pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
+    let (result, mut cli, files) = discover(p, d)?;
+    if result.changes.as_slice() != std::slice::from_ref(action) {
+        return Err(stale());
+    }
+    if let Some(files) = files {
+        files.apply(&cli, action, d)
+    } else {
+        write_resource(&mut cli, action, d)
+    }
 }
 
-fn discover(p: &AutomationProject, approved: Option<&Change>, d: Deadline) -> Outcome<Discovery> {
+fn discover(p: &AutomationProject, d: Deadline) -> Outcome<(Discovery, Cli, Option<Files>)> {
     let (team, bundle) = scope(p)?;
     let mut asc = Asc(Cli::verify_root(&p.root, d)?);
     let mut result = Discovery {
@@ -548,17 +573,7 @@ fn discover(p: &AutomationProject, approved: Option<&Change>, d: Deadline) -> Ou
             }
         }
     }
-    if let Some(action) = approved {
-        if result.changes.as_slice() != std::slice::from_ref(action) {
-            return Err(stale());
-        }
-        if let Some(files) = files {
-            files.apply(&asc.0, action, d)?;
-        } else {
-            write_resource(&mut asc.0, action, d)?;
-        }
-    }
-    Ok(result)
+    Ok((result, asc.0, files))
 }
 
 #[derive(Serialize)]
@@ -756,7 +771,7 @@ impl Files {
         retry_read(write, d, || cli.invoke(write, args, &self.root, d))
     }
 
-    fn apply(&self, cli: &impl FileTransport, action: &Change, d: Deadline) -> Outcome {
+    fn apply(&self, cli: &impl FileTransport, action: &Change, d: Deadline) -> Outcome<String> {
         let app = text(&action.after, "app")?;
         let manifest = self.root.join("catalog.json");
         let plan = self.root.join("plan.json");
@@ -784,13 +799,20 @@ impl Files {
             return Err(incomplete());
         }
         let actual = changed_item(&receipt)?.ok_or_else(incomplete)?;
+        let resource = text(actual, "id")?;
         if actual["status"] != "applied"
-            || !identifier(text(actual, "id")?)
+            || !identifier(resource)
             || item_target(app, actual)? != action.target
+            || action.kind
+                != format!(
+                    "catalog_{}_{}",
+                    text(actual, "kind")?,
+                    text(actual, "action")?
+                )
         {
             return Err(incomplete());
         }
-        Ok(())
+        Ok(resource.to_owned())
     }
 }
 
@@ -835,6 +857,9 @@ fn safe_item(item: &Value) -> Outcome {
     let kind = text(item, "kind")?;
     if action == "noop" {
         return Ok(());
+    }
+    if action == "update" && !item["id"].as_str().is_some_and(identifier) {
+        return Err(incomplete());
     }
     if !matches!(action, "create" | "update")
         || !matches!(
@@ -917,6 +942,34 @@ fn catalog_rows<'a>(source: &'a Value, key: &str) -> Outcome<&'a [Value]> {
             .filter(|v| v.len() <= 200)
             .ok_or_else(bad_catalog),
     }
+}
+
+fn unique_catalog_keys(source: &Value) -> Outcome {
+    let mut groups = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for group in catalog_rows(source, "groups")? {
+        let name = text(group, "referenceName").map_err(|_| bad_catalog())?;
+        if !groups.insert(name)
+            || group.get("id").is_some_and(|value| {
+                !value
+                    .as_str()
+                    .is_some_and(|id| identifier(id) && ids.insert(id))
+            })
+        {
+            return Err(bad_catalog());
+        }
+    }
+    let mut products = BTreeSet::new();
+    for product in catalog_rows(source, "subscriptions")?
+        .iter()
+        .chain(catalog_rows(source, "inAppPurchases")?)
+    {
+        let store = text(product, "productId").map_err(|_| bad_catalog())?;
+        if !identifier(store) || !products.insert(store) {
+            return Err(bad_catalog());
+        }
+    }
+    Ok(())
 }
 
 fn pricing_currency(
@@ -1170,6 +1223,7 @@ fn catalog(
     if let Some(path) = p.spec.setup.catalog.as_deref() {
         let raw = input(&p.root, &local_path(&p.root, path, "json")?)?;
         let source: Value = serde_json::from_slice(&raw).map_err(|_| bad_catalog())?;
+        unique_catalog_keys(&source)?;
         pricing_currency(cli, &source, p.spec.setup.catalog_currency.as_deref(), d)?;
         for row in catalog_rows(&source, "subscriptions")?
             .iter()
@@ -1187,11 +1241,12 @@ fn catalog(
                 if !inv.groups.contains_key(id) {
                     return Err(incomplete());
                 }
-            } else if let Some((id, _)) = inv.groups.iter().find(|(_, n)| *n == name)
-                && !groups.contains(id)
-            {
+            } else if let Some((id, _)) = inv.groups.iter().find(|(_, n)| *n == name) {
                 if inv.groups.values().filter(|n| *n == name).count() != 1 {
                     return Err(incomplete());
+                }
+                if groups.contains(id) {
+                    continue;
                 }
                 result.evidence["group_id"] = json!(id);
                 let target = item_target(app, &json!({"kind":"group","key":name}))?;
@@ -1235,10 +1290,13 @@ fn catalog(
 
 // An absent diff alone is never proof: the provider may now be blocked at an
 // earlier prerequisite, or responding for a different account.
-pub(crate) fn observed(action: &Change, observed: &Discovery) -> bool {
+pub(crate) fn observed(action: &Change, observed: &Discovery, receipt: Option<&str>) -> bool {
     let evidence = &observed.evidence;
     let expected = &action.after;
-    let has_id = |v: &Value| v.as_str().is_some_and(identifier);
+    let has_id = |v: &Value| {
+        v.as_str()
+            .is_some_and(|id| identifier(id) && receipt.is_none_or(|sent| sent == id))
+    };
     match action.kind.as_str() {
         "register_bundle" => {
             evidence["team"] == expected["team"]
@@ -1260,9 +1318,16 @@ pub(crate) fn observed(action: &Change, observed: &Discovery) -> bool {
         "enable_icloud" => {
             evidence["registration_id"] == action.target
                 && has_id(&evidence["capability_id"])
-                && ["team", "bundle", "environment", "container"]
-                    .into_iter()
-                    .all(|field| evidence[field] == expected[field])
+                && evidence["app_id"] == expected["app"]
+                && [
+                    "team",
+                    "bundle",
+                    "environment",
+                    "container",
+                    "entitlements_sha256",
+                ]
+                .into_iter()
+                .all(|field| evidence[field] == expected[field])
         }
         kind if kind.starts_with("catalog_") => {
             let actual = &evidence["matched_catalog_items"][&action.target];
@@ -1273,7 +1338,7 @@ pub(crate) fn observed(action: &Change, observed: &Discovery) -> bool {
                 && (action.before["resource_id"].is_null()
                     || *actual == action.before["resource_id"])
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -1309,14 +1374,10 @@ pub(crate) fn local(p: &AutomationProject, service: config::Service, d: Deadline
                 {
                     return Err(bad_catalog());
                 }
-                for row in catalog_rows(&source, "groups")? {
-                    text(row, "referenceName").map_err(|_| bad_catalog())?;
-                }
+                unique_catalog_keys(&source)?;
                 for key in ["subscriptions", "inAppPurchases"] {
                     for row in catalog_rows(&source, key)? {
-                        if !identifier(text(row, "productId").map_err(|_| bad_catalog())?)
-                            || text(row, "name").is_err()
-                        {
+                        if text(row, "name").is_err() {
                             return Err(bad_catalog());
                         }
                         if key == "inAppPurchases"
@@ -1703,6 +1764,7 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
     let cap = icloud_capability(&mut asc.0, &reg.id, d)?;
     let mut result = Discovery {
         evidence: json!({"team":team,"bundle":bundle,"registration_id":reg.id,"container":container,
+        "app_id":reg.app,"entitlements_sha256":entitlements,
         "environment":environment,"capability_id":cap,"entitlements":"PASS","profile_link":"NOT_TESTED","sync_qa":"NOT_TESTED"}),
         ..Discovery::default()
     };
@@ -1734,7 +1796,11 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
     Ok(result)
 }
 
-pub(crate) fn apply_cloudkit(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome {
+pub(crate) fn apply_cloudkit(
+    p: &AutomationProject,
+    action: &Change,
+    d: Deadline,
+) -> Outcome<String> {
     let fresh = inspect_cloudkit(p, d)?;
     if fresh.changes.as_slice() != std::slice::from_ref(action) {
         return Err(stale());
@@ -1795,6 +1861,52 @@ mod tests {
 
     fn binding(bundle: &str, team: &str, app: Value) -> Value {
         json!({"id":"REG1","type":"bundleIds","attributes":{"name":"Fixture","identifier":bundle,"platform":"IOS","seedId":team},"relationships":{"app":{"data":app}}})
+    }
+
+    #[test]
+    fn omitted_bundle_link_requires_unique_pinned_app_and_exact_team() {
+        let app = json!({"type":"apps","id":"200","attributes":{"bundleId":BUNDLE}});
+        let mut row = binding(BUNDLE, TEAM, Value::Null);
+        row["relationships"] = json!({"profiles":{"links":{}}});
+        let mut wire = Wire::pages(vec![json!([row]), json!([app])]);
+        assert_eq!(
+            registration(&mut wire, TEAM, BUNDLE, deadline())
+                .unwrap()
+                .unwrap()
+                .app
+                .as_deref(),
+            Some("200")
+        );
+        assert_eq!(
+            wire.calls[0].1,
+            ["bundle-ids", "list", "--identifier", BUNDLE, "--paginate"]
+        );
+        for (pin, team, apps, ok) in [
+            (Some("200"), TEAM, json!([app]), true),
+            (None, TEAM, json!([app]), false),
+            (Some("201"), TEAM, json!([app]), false),
+            (Some("200"), "WRONGTEAM1", json!([app]), false),
+            (Some("200"), TEAM, json!([app, app]), false),
+        ] {
+            let mut asc = Asc(Wire::pages(vec![apps, json!([row])]));
+            assert_eq!(asc.bind_bundle(BUNDLE, pin, team, deadline()).is_ok(), ok);
+            assert!(
+                asc.0
+                    .calls
+                    .iter()
+                    .all(|(write, args)| !write && !args.iter().any(|arg| arg == "--include"))
+            );
+        }
+        for link in [Value::Null, json!({"type":"apps","id":"201"})] {
+            let mut asc = Asc(Wire::pages(vec![
+                json!([app]),
+                json!([binding(BUNDLE, TEAM, link)]),
+            ]));
+            assert!(
+                asc.bind_bundle(BUNDLE, Some("200"), TEAM, deadline())
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1953,6 +2065,27 @@ mod tests {
     }
 
     #[test]
+    fn ambiguity_cannot_select_a_catalog_resource_or_bundle_witness() {
+        for source in [
+            json!({"groups":[{"referenceName":"Plus"},{"referenceName":"Plus"}]}),
+            json!({"groups":[{"id":"1","referenceName":"A"},{"id":"1","referenceName":"B"}]}),
+            json!({"subscriptions":[{"productId":"pro"}],"inAppPurchases":[{"productId":"pro"}]}),
+        ] {
+            assert!(unique_catalog_keys(&source).is_err());
+        }
+        let update = json!({"kind":"group","key":"Plus","action":"update","status":"pending"});
+        assert!(safe_item(&update).is_err());
+        let witness = binding(
+            &BUNDLE.to_uppercase(),
+            TEAM,
+            json!({"type":"apps","id":"200"}),
+        );
+        let mut wire = Wire::pages(vec![json!([]), json!([witness])]);
+        assert!(registration_change(&mut wire, TEAM, BUNDLE, "Fixture", deadline()).is_err());
+        assert!(wire.calls.iter().all(|(write, _)| !*write));
+    }
+
+    #[test]
     fn catalog_binds_bytes_remote_plan_and_single_effect() {
         let source = json!({"groups":[{"referenceName":"Plus"}],"subscriptions":[{"productId":"monthly","name":"Plus Monthly","group":"Plus",
             "subscriptionPeriod":"ONE_MONTH","pricing":{"baseTerritory":"USA","customerPrice":"9.99","equalize":true}}]});
@@ -2029,14 +2162,17 @@ mod tests {
             evidence: json!({"team":TEAM,"bundle":BUNDLE,"app_id":"123"}),
             ..Discovery::default()
         };
-        assert!(!observed(&change, &read));
+        assert!(!observed(&change, &read, None));
         read.evidence["matched_catalog_items"] = json!({(target.clone()):"302"});
-        assert!(!observed(&change, &read));
+        assert!(!observed(&change, &read, None));
         read.evidence["matched_catalog_items"][&target] = "301".into();
-        assert!(observed(&change, &read));
+        assert!(observed(&change, &read, None));
+        assert!(files.apply(&Catalog, &change, deadline()).is_err());
         change.kind = "catalog_inAppPurchase_create".into();
         change.before = Value::Null;
-        files.apply(&Catalog, &change, deadline()).unwrap();
+        let id = files.apply(&Catalog, &change, deadline()).unwrap();
+        assert!(observed(&change, &read, Some(&id)));
+        assert!(!observed(&change, &read, Some("302")));
         change.after["plan_sha256"] = plan::hash(b"wrong").into();
         assert!(files.apply(&Catalog, &change, deadline()).is_err());
     }

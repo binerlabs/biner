@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::{Condvar, Mutex},
     thread,
     time::Duration,
 };
@@ -141,7 +142,32 @@ development_memory_budget_gb = 16
     )
 }
 
+// Each CLI process launches many short-lived probes, including sandbox-exec.
+// Bound simultaneous probe storms without changing any production deadlines.
+static AVAILABLE: Mutex<usize> = Mutex::new(2);
+static READY: Condvar = Condvar::new();
+
+struct ProbeSlot;
+
+impl ProbeSlot {
+    fn acquire() -> Self {
+        let mut slots = READY
+            .wait_while(AVAILABLE.lock().unwrap(), |n| *n == 0)
+            .unwrap();
+        *slots -= 1;
+        Self
+    }
+}
+
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        *AVAILABLE.lock().unwrap() += 1;
+        READY.notify_one();
+    }
+}
+
 struct Fixture {
+    _slot: ProbeSlot,
     _temp: TempDir,
     base: PathBuf,
     tools: PathBuf,
@@ -151,6 +177,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let slot = ProbeSlot::acquire();
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let tools = base.join("bin");
@@ -159,10 +186,14 @@ impl Fixture {
         for dir in [&tools, &project, &home] {
             fs::create_dir(dir).unwrap();
         }
+        // Keep one immutable executable per fixture. Parallel doctor runs should
+        // not pay macOS first-execution checks for every generated tool or reply.
+        script(&base.join("probe"), r#". "$0.body""#);
         let developer = base.join("developer");
         script(&developer.join("usr/bin/xcodebuild"), "exit 0");
         script(&developer.join("usr/bin/swiftc"), "exit 0");
         let f = Self {
+            _slot: slot,
             _temp: temp,
             base,
             tools,
@@ -189,7 +220,7 @@ impl Fixture {
                 "case \"$1\" in --version) printf 'git version 2.54.0\n';; *) exit 1;; esac",
             ),
             ("xcodebuild", "printf 'Xcode 27.2\nBuild version 27B52\n'"),
-            ("plutil", "/bin/cat \"$6\""),
+            ("plutil", "exec /bin/cat \"$6\""),
             ("xcodegen", "printf 'Version: 2.46.0\n'"),
             ("node", "printf 'v24.14.0\n'"),
             (
@@ -229,7 +260,11 @@ impl Fixture {
     }
 
     fn tool(&self, name: &str, body: &str) {
-        script(&self.tools.join(name), body);
+        let path = self.tools.join(name);
+        if !path.exists() {
+            fs::hard_link(self.base.join("probe"), &path).unwrap();
+        }
+        write(&path.with_extension("body"), body);
     }
     fn file(&self, path: &str, data: &str) {
         write(&self.project.join(path), data);
@@ -279,7 +314,7 @@ fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 fn script(path: &Path, body: &str) {
-    write(path, &format!("#!/bin/sh\n{body}\n"));
+    write(path, &format!("#!/bin/dash\n{body}\n"));
     chmod(path, 0o755);
 }
 fn runtime(id: &str, version: &str, available: bool) -> Value {
@@ -304,6 +339,23 @@ fn report(out: &Output) -> Value {
     assert!(out.stdout.ends_with(b"\n"));
     assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
     serde_json::from_slice(&out.stdout).unwrap()
+}
+#[track_caller]
+fn checked_report(out: &Output, expected: i32) -> Value {
+    let doc = report(out);
+    assert_eq!(
+        exit(out),
+        expected,
+        "required non-passing checks (id, status, ms): {:?}",
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["required"] == true && c["status"] != "PASS")
+            .map(|c| (&c["id"], &c["status"], &c["duration_ms"]))
+            .collect::<Vec<_>>()
+    );
+    doc
 }
 fn row<'a>(doc: &'a Value, id: &str) -> &'a Value {
     doc["checks"]
@@ -450,8 +502,7 @@ fn explicit_and_implicit_project_selection_and_config_generation() {
         .current_dir(f.project.join("site"))
         .output()
         .unwrap();
-    assert_eq!(exit(&first), 0);
-    let doc = report(&first);
+    let doc = checked_report(&first, 0);
     let mut after = snapshot(&f.project);
     let (contents, _) = after.remove(Path::new("biner.toml")).unwrap();
     let config: toml::Table = toml::from_str(std::str::from_utf8(&contents).unwrap()).unwrap();
@@ -559,8 +610,7 @@ fn migrated_discovery_resolves_nearest_studio_without_yaml_or_sibling_defaults()
         .current_dir(f.project.join("Sources/Nested"))
         .output()
         .unwrap();
-    assert_eq!(exit(&nested), 0);
-    let doc = report(&nested);
+    let doc = checked_report(&nested, 0);
     assert_eq!(doc["scope"]["project_path"], f.project.to_str().unwrap());
     check(&doc, "project.config", "PASS", true);
     check(&doc, "project.identity", "PASS", true);
@@ -991,9 +1041,8 @@ fn openaso_mcp_verifies_the_local_server_identity() {
             .unwrap();
         });
         let out = f.project(auth, &[("http_proxy", "http://127.0.0.1:1")]);
-        let doc = report(&out);
+        let doc = checked_report(&out, status);
         check(&doc, "integrations.openaso.mcp", expected, true);
-        assert_eq!(exit(&out), status);
         endpoint.join().unwrap();
     }
 
@@ -1162,8 +1211,7 @@ fn guarded_asc_reads_and_error_classification() {
         ("ASC_PROFILE", REDACT),
     ];
     let local = f.project(false, &env);
-    assert_eq!(exit(&local), 0);
-    let doc = report(&local);
+    let doc = checked_report(&local, 0);
     check(
         &doc,
         "integrations.app_store_connect.auth",
@@ -1171,8 +1219,7 @@ fn guarded_asc_reads_and_error_classification() {
         false,
     );
     let live = f.project(true, &env);
-    assert_eq!(exit(&live), 0);
-    let doc = report(&live);
+    let doc = checked_report(&live, 0);
     for suffix in ["auth", "access"] {
         check(
             &doc,
@@ -1189,7 +1236,7 @@ fn guarded_asc_reads_and_error_classification() {
         ("printf '%s\\n' '{\"schema_version\":1,\"error\":{\"exit_code\":4,\"http_status\":403}}' >&2; exit 4".to_owned(),"UNKNOWN","FAIL",1),
         ("printf '401 is not an envelope\\n' >&2; exit 4".to_owned(),"UNKNOWN","UNKNOWN",3),
     ] {
-        f.asc("7.16.0",&body); let out=f.project(true,&[]); assert_eq!(exit(&out),code); let doc=report(&out);
+        f.asc("7.16.0",&body); let out=f.project(true,&[]); let doc=checked_report(&out,code);
         check(&doc,"integrations.app_store_connect.auth",auth,true); check(&doc,"integrations.app_store_connect.access",access,true);
     }
     f.asc("7.16.1", success);
@@ -1237,8 +1284,7 @@ fn guarded_rc_and_sentry_require_exact_environment() {
         ("SENTRY_URL", "invalid"),
     ];
     let out = f.project(true, &env);
-    assert_eq!(exit(&out), 0);
-    let doc = report(&out);
+    let doc = checked_report(&out, 0);
     for svc in ["revenuecat", "sentry"] {
         for part in ["auth", "access"] {
             check(&doc, &format!("integrations.{svc}.{part}"), "PASS", true);

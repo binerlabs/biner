@@ -1,13 +1,13 @@
 //! https://posthog.com/docs/api/{organizations,projects,queries}. No event
 //! capture, configuration updates, plan changes or automatic project adoption.
-use super::{Change, Discovery, http, sentry};
+use super::{Change, Discovery, http, sentry, session::Session};
 use crate::{
     config::{self, AutomationProject},
     operation::{Deadline, Failed, Outcome},
     plan,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, path::Path};
 
 fn mismatch() -> Failed {
     Failed::blocked(
@@ -75,15 +75,10 @@ impl<'a> Target<'a> {
                 )
             })?;
         let pin = config::scalar_text(p.app.posthog_project_id.as_ref());
-        let id = pin
-            .as_deref()
-            .map(|s| {
-                s.parse::<u64>()
-                    .ok()
-                    .filter(|v| *v != 0 && !s.starts_with('0'))
-                    .ok_or_else(mismatch)
-            })
-            .transpose()?;
+        let id = pin.as_deref().and_then(numeric_id);
+        if p.app.posthog_project_id.is_some() && id.is_none() {
+            return Err(mismatch());
+        }
         let name = p.spec.setup.posthog_project_name.as_deref();
         if name.is_some_and(|s| {
             s.trim() != s || s.is_empty() || s.len() > 100 || s.chars().any(char::is_control)
@@ -286,6 +281,8 @@ fn discover(
     let project = detail(target, id, call)?;
     discovery.evidence["project_id"] = json!(id.to_string());
     if target.id.is_none() {
+        discovery.evidence["name_sha256"] =
+            json!(plan::hash(target.name.ok_or_else(mismatch)?.as_bytes()));
         discovery.evidence["manifest_patch"] = json!({"app":{"posthog_project_id":id.to_string()}});
         discovery.blockers.push("Verify the observed project and bind app.posthog_project_id in biner.toml. A matching name alone is not authorization.".into());
     } else {
@@ -304,6 +301,31 @@ fn discover(
     Ok(discovery)
 }
 
+fn numeric_id(s: &str) -> Option<u64> {
+    s.parse().ok().filter(|_| !s.starts_with(['0', '+']))
+}
+
+pub(crate) fn local(p: &AutomationProject) -> Outcome {
+    Target::from(p).map(|_| ())
+}
+
+pub(crate) fn observed(action: &Change, fresh: &Discovery, receipt: Option<&str>) -> bool {
+    let e = &fresh.evidence;
+    let mut parts = action.target.split('/');
+    let (Some(host), Some(org), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    e["host"] == host
+        && e["org"] == org
+        && e["name_sha256"] == hash
+        && action.after["name_sha256"] == hash
+        && e["project_id"]
+            .as_str()
+            .is_some_and(|id| numeric_id(id).is_some() && receipt.is_none_or(|r| r == id))
+}
+
 pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
     let target = Target::from(p)?;
     let mut client = target.client(d)?;
@@ -312,17 +334,19 @@ pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> 
     })
 }
 
-fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<()> {
+fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<String> {
     let current = discover(target, call, |_, _| false)?;
     if current.changes.as_slice() != std::slice::from_ref(action) {
         return Err(plan::stale());
     }
     let name = target.name.ok_or_else(mismatch)?;
     let created = call(&target.projects(), Some(&json!({"name":name})))?;
-    verify(&created, target, project_id(&created, target.org)?)
+    let id = project_id(&created, target.org)?;
+    verify(&created, target, id)?;
+    Ok(id.to_string())
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<()> {
+pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
     let target = Target::from(p)?;
     let mut client = target.client(d)?;
     create(&target, action, &mut client)
@@ -352,6 +376,148 @@ pub(crate) fn query(p: &AutomationProject, body: &Value, d: Deadline) -> Outcome
     let target = Target::from(p)?;
     let mut client = target.client(d)?;
     aggregate(&target, body, &mut client)
+}
+
+fn verify_cli_project(project: &Value, target: &Target<'_>, id: u64) -> Outcome {
+    verify(project, target, id)?;
+    if project["api_host"] != target.ingest {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+// The CLI's project-get response includes secrets. Check it here and return
+// only the pinned ID, never the project, even to the status reporter.
+fn project_cli(target: &Target<'_>, root: &Path, d: Deadline) -> Outcome<(Session, String)> {
+    let id = target.id.ok_or_else(|| {
+        Failed::blocked(
+            "posthog_project_missing",
+            "Bind app.posthog_project_id before reading an existing PostHog project.",
+        )
+    })?;
+    let cli = Session::open(root, "posthog-cli", d)?;
+    let pin = id.to_string();
+    let project = cli.json(&[
+        "api",
+        "call",
+        "--project-id",
+        &pin,
+        "--json",
+        "project-get",
+        &format!(r#"{{"id":{id}}}"#),
+    ])?;
+    verify_cli_project(&project, target, id)?;
+    Ok((cli, pin))
+}
+
+pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let target = Target::from(p)?;
+    let (_, id) = project_cli(&target, &p.root, d)?;
+    Ok(Discovery {
+        evidence: json!({
+            "host": target.host, "api_host": target.ingest, "org": target.org,
+            "project_id": id, "bound": true, "is_demo": false, "is_pending_deletion": false,
+        }),
+        ..Default::default()
+    })
+}
+
+// Accept only the metrics::events template. In particular, execute-sql must
+// never receive a caller-supplied predicate, unscoped fallback or extra query.
+fn session_sql<'a>(body: &'a Value, bundle: &str, events: &[String]) -> Option<&'a str> {
+    let query = &body["query"];
+    if body.as_object()?.len() != 2
+        || body["refresh"] != "force_blocking"
+        || query.as_object()?.len() != 2
+        || query["kind"] != "HogQLQuery"
+        || bundle.is_empty()
+        || !bundle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    {
+        return None;
+    }
+    let sql = query["query"].as_str()?;
+    let (event, window) = sql
+        .strip_prefix("SELECT count() AS total FROM events WHERE properties.$app_namespace = '")?
+        .strip_prefix(bundle)?
+        .strip_prefix("' AND event = '")?
+        .split_once("' AND toUnixTimestamp(timestamp) >= ")?;
+    if event.trim().is_empty()
+        || event.len() > 100
+        || !event
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_$ .:-".contains(&b))
+        || !events.iter().any(|name| name == event)
+    {
+        return None;
+    }
+    let (start, end) = window.split_once(" AND toUnixTimestamp(timestamp) < ")?;
+    let (start, end) = (numeric_id(start)?, numeric_id(end)?);
+    const DAY: u64 = 86_400;
+    (start.is_multiple_of(DAY)
+        && end.is_multiple_of(DAY)
+        && (DAY..=90 * DAY).contains(&end.checked_sub(start)?)
+        && end <= crate::operation::now())
+    .then_some(sql)
+}
+
+fn cli_count(reply: &Value, query: &Value) -> Outcome<Value> {
+    let incomplete = || {
+        Failed::blocked(
+            "posthog_aggregate_unverified",
+            "PostHog CLI did not return a complete, matching single-count result.",
+        )
+    };
+    if reply.as_object().is_none_or(|o| o.len() != 3)
+        || reply["query"] != *query
+        || reply["__formatted_results_override"] != reply["results"]
+    {
+        return Err(incomplete());
+    }
+    let table = reply["results"].as_str().ok_or_else(incomplete)?;
+    // A missing $app_namespace can produce a warning followed by `total\n0`.
+    // Never strip annotations, interpret prose or take the last numeric line.
+    let raw = table.strip_prefix("total\n").ok_or_else(|| {
+        Failed::blocked(
+            "posthog_attribution_unverified",
+            "Check that PostHog records $app_namespace for this app. An annotated or missing count cannot establish attribution.",
+        )
+    })?;
+    let count = if raw == "0" {
+        0
+    } else {
+        numeric_id(raw)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(incomplete)?
+    };
+    Ok(json!({"results":[[count]]}))
+}
+
+pub(crate) fn session_query(p: &AutomationProject, body: &Value, d: Deadline) -> Outcome<Value> {
+    let target = Target::from(p)?;
+    let sql = session_sql(
+        body,
+        p.app.bundle_id.as_deref().ok_or_else(mismatch)?,
+        &p.spec.metrics.posthog_events,
+    )
+    .ok_or_else(|| {
+        Failed::blocked(
+            "posthog_query_unsupported",
+            "Use the app-scoped event count query from metrics.",
+        )
+    })?;
+    let (cli, id) = project_cli(&target, &p.root, d)?;
+    let reply = cli.json(&[
+        "api",
+        "call",
+        "--project-id",
+        &id,
+        "--json",
+        "execute-sql",
+        &json!({"query":sql}).to_string(),
+    ])?;
+    cli_count(&reply, &body["query"])
 }
 
 #[cfg(test)]
@@ -404,7 +570,7 @@ mod tests {
             .changes
             .remove(0);
         let mut writes = 0;
-        create(&target, &action, &mut |p, b| {
+        let receipt = create(&target, &action, &mut |p, b| {
             if let Some(body) = b {
                 assert_eq!(p, PROJECTS);
                 assert_eq!(*body, json!({"name":"Reader"}));
@@ -416,8 +582,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(writes, 1);
-        let found = discover(&target, &mut |p, b| get(p, b, true), |_, _| true).unwrap();
+        let mut found = discover(&target, &mut |p, b| get(p, b, true), |_, _| true).unwrap();
         assert!(found.changes.is_empty() && !found.blockers.is_empty());
+        assert!(observed(&action, &found, Some(&receipt)));
+        assert!(!observed(&action, &found, Some("43")));
+        found.evidence["org"] = json!("other");
+        assert!(!observed(&action, &found, None));
         assert_eq!(
             found.evidence["manifest_patch"]["app"]["posthog_project_id"],
             "42"
@@ -509,6 +679,90 @@ mod tests {
             region("https://us.i.posthog.com").unwrap().0,
             "us.posthog.com"
         );
+    }
+
+    #[test]
+    fn session_project_requires_exact_region_identity_and_active_flags() {
+        let mut target = target();
+        target.id = Some(42);
+        let mut project = row();
+        project["api_host"] = json!(target.ingest);
+        verify_cli_project(&project, &target, 42).unwrap();
+        for (field, other) in [
+            ("api_host", json!("https://us.i.posthog.com")),
+            ("organization", json!("foreign")),
+            ("id", json!(43)),
+            ("project_id", json!("42")),
+            ("name", json!("reader")),
+            ("is_demo", json!(true)),
+            ("is_pending_deletion", Value::Null),
+        ] {
+            let mut wrong = project.clone();
+            wrong[field] = other;
+            let failure = verify_cli_project(&wrong, &target, 42).unwrap_err();
+            assert!(!failure.message.contains("private_sentinel"));
+        }
+        project["id"] = json!(43);
+        project["project_id"] = json!(43);
+        assert!(verify_cli_project(&project, &target, 42).is_err());
+    }
+
+    #[test]
+    fn session_sql_rejects_changed_predicates_events_and_windows() {
+        let sql = "SELECT count() AS total FROM events WHERE properties.$app_namespace = 'example.reader' AND event = '$screen' AND toUnixTimestamp(timestamp) >= 1709164800 AND toUnixTimestamp(timestamp) < 1709251200";
+        let body =
+            |s: &str| json!({"query":{"kind":"HogQLQuery","query":s},"refresh":"force_blocking"});
+        let events = ["$screen".into()];
+        let valid = |s: &str| session_sql(&body(s), "example.reader", &events).is_some();
+        assert!(valid(sql));
+        for other in [
+            sql.replace("example.reader", "example.other"),
+            sql.replace("$screen", "other"),
+            sql.replace("$screen", "$screen' OR 'a'='a"),
+            sql.replace(" AND event", " OR event"),
+            sql.replace("1709164800", "1709164801"),
+            sql.replace("1709251200", "1709164800"),
+            format!("{sql} UNION SELECT count() FROM events"),
+        ] {
+            assert!(!valid(&other));
+        }
+    }
+
+    #[test]
+    fn session_counts_require_exact_unannotated_single_cell_tables() {
+        let query = json!({"kind":"HogQLQuery","query":"scoped query"});
+        let reply = |table: &str| json!({"query":query,"results":table,"__formatted_results_override":table});
+        for n in [0, 17, i64::MAX] {
+            let result = cli_count(&reply(&format!("total\n{n}")), &query).unwrap();
+            assert_eq!(result, json!({"results":[[n]]}));
+        }
+        let warning = reply("<warning>SECRET_RESPONSE $app_namespace</warning>\n\ntotal\n0");
+        let failure = cli_count(&warning, &query).unwrap_err();
+        assert_eq!(failure.code, "posthog_attribution_unverified");
+        assert!(!failure.message.contains("SECRET_RESPONSE"));
+        for raw in [
+            "",
+            "01",
+            "+1",
+            "-1",
+            "1.0",
+            "0\n1",
+            "1\t2",
+            "9223372036854775808",
+        ] {
+            assert!(cli_count(&reply(&format!("total\n{raw}")), &query).is_err());
+        }
+        for (field, other) in [
+            ("query", json!({"kind":"HogQLQuery","query":"other"})),
+            ("__formatted_results_override", json!("total\n2")),
+            ("hasMore", json!(true)),
+            ("error", json!("SECRET_RESPONSE")),
+            ("query_status", json!({"complete":false})),
+        ] {
+            let mut invalid = reply("total\n1");
+            invalid[field] = other;
+            assert!(cli_count(&invalid, &query).is_err());
+        }
     }
 
     #[test]

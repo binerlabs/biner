@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs, io,
-    os::unix::fs::{MetadataExt, symlink},
+    fs,
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -104,35 +105,46 @@ fn deliver(
 ) -> Outcome {
     let execute = remote.apply.execute;
     report.stage = "website_inputs";
-    let target = Target::resolve(p)?;
-    let site = p.site.as_deref().expect("resolved Cloudflare website");
-    let target_digest = plan::digest(&target)?;
-    report.result.domain = Some(target.domain().into());
-    report.result.worker = Some(target.worker.name.clone());
-    report.result.target_sha256 = Some(target_digest.clone());
-    report.text.push(format!(
-        "Static Worker {} at https://{}/ (production)",
-        target.worker.name,
-        target.domain()
-    ));
-    if p.spec.deploy.environment.as_deref() != Some("production") {
-        return Err(Failed::blocked(
-            "deploy_environment",
-            "Set [deploy] environment = \"production\" in biner.automation.toml. No other mode is inferred.",
+    let site = p
+        .site
+        .as_deref()
+        .ok_or_else(|| Failed::blocked("astro_missing", "Declare one attached Astro website."))?;
+    operation::owned_path(&p.root, site, true)?;
+    let target = (!build_only).then(|| Target::resolve(p)).transpose()?;
+    if let Some(target) = &target {
+        report.result.domain = Some(target.domain().into());
+        report.result.worker = Some(target.worker.name.clone());
+        report.text.push(format!(
+            "Static Worker {} at https://{}/ (production)",
+            target.worker.name,
+            target.domain()
         ));
+        if p.spec.deploy.environment.as_deref() != Some("production") {
+            return Err(Failed::blocked(
+                "deploy_environment",
+                "Set [deploy] environment = \"production\" in biner.automation.toml. No other mode is inferred.",
+            ));
+        }
     }
-    let policy = Pages::resolve(p, &target)?;
+    let policy = Pages::resolve(p)?;
     let node = Node::resolve(&p.root, d)?;
     report.result.node = Some(node.version.clone());
-    let (inputs, snapshot) = fingerprint(site, &node, &target, &policy, d, build_only)?;
-    report.result.fingerprint = inputs.clone();
-    if build_only {
-        report.stage = "astro_build";
+    let Some(target) = target else {
+        report.result.domain = policy.base.strip_prefix("https://").map(str::to_owned);
         let work = staging(host, p)?;
-        let output = build_site(site, work.path(), &node, &policy, &snapshot, d)?;
+        // There is no remote approval to compare. Fingerprint the private
+        // copy actually built, without reading the dependency tree twice.
+        let (inputs, _) = fingerprint(site, &node, None, &policy, Some(work.path()), d)?;
+        report.result.fingerprint = inputs;
+        report.stage = "astro_build";
+        let output = build_site(work.path(), &node, &policy, d)?;
         built(report, &output);
         return Ok(());
-    }
+    };
+    let target_digest = plan::digest(&target)?;
+    report.result.target_sha256 = Some(target_digest.clone());
+    let (inputs, snapshot) = fingerprint(site, &node, Some(&target), &policy, None, d)?;
+    report.result.fingerprint = inputs.clone();
     if !execute && !remote.auth {
         return Err(Failed::blocked(
             "cloudflare_discovery",
@@ -216,7 +228,10 @@ fn deliver(
     }
     report.stage = "astro_build";
     let work = staging(host, p)?;
-    let output = build_site(site, work.path(), &node, &policy, &snapshot, d)?;
+    if Snapshot::capture(site, Some(work.path()), d)? != snapshot {
+        return Err(plan::stale());
+    }
+    let output = build_site(work.path(), &node, &policy, d)?;
     built(report, &output);
     report.stage = "cf_dry_run";
     let upload = staging(host, p)?;
@@ -249,10 +264,10 @@ fn deliver(
         || fingerprint(
             site,
             &node,
-            &target,
-            &Pages::resolve(&fresh, &target)?,
+            Some(&target),
+            &Pages::resolve(&fresh)?,
+            None,
             d,
-            false,
         )?
         .0 != intent.fingerprint
         || tree(&upload.path().join("dist"), None, Tree::Dist, d)? != intent.dist_digest
@@ -365,7 +380,7 @@ const RUNTIME: [(&str, &str, &str); 4] = [
 fn dependency_error() -> Failed {
     Failed::blocked(
         "website_dependencies",
-        "Use one npm package-lock.json (v3), exact Astro 7.5.0 and cf 1.1.0, and run npm ci in the website before planning. Biner does not install dependencies.",
+        "Use npm with one v3 package-lock.json, exact Astro 7.5.0 and scripts.build = \"astro build\" without hooks. Restore the locked dependencies with npm ci. Biner does not install dependencies.",
     )
 }
 
@@ -374,7 +389,7 @@ fn parse_json(root: &Path, file: &Path) -> Outcome<Value> {
         .map_err(|_| Failed::new("website_json", "Fix invalid website package metadata."))
 }
 
-fn check_packages(site: &Path) -> Outcome {
+fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
     for other in [
         "yarn.lock",
         "pnpm-lock.yaml",
@@ -400,11 +415,11 @@ fn check_packages(site: &Path) -> Outcome {
         || !package["workspaces"].is_null()
         || !package["scripts"]["prebuild"].is_null()
         || !package["scripts"]["postbuild"].is_null()
-        || package["packageManager"]
-            .as_str()
-            .is_some_and(|v| !v.starts_with("npm@"))
+        || !package["packageManager"].is_null()
+            && !package["packageManager"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("npm@"))
         || package["dependencies"]["astro"] != "7.5.0"
-        || package["devDependencies"]["cf"] != "1.1.0"
         || lock["lockfileVersion"] != 3
         || installed["lockfileVersion"] != 3
         || [
@@ -423,7 +438,17 @@ fn check_packages(site: &Path) -> Outcome {
     let vendors = installed["packages"]
         .as_object()
         .ok_or_else(dependency_error)?;
+    let locked = lock["packages"].as_object().ok_or_else(dependency_error)?;
+    if locked.iter().any(|(key, spec)| {
+        !key.is_empty()
+            && spec["optional"] != true
+            && (deploy || spec["dev"] != true && spec["devOptional"] != true)
+            && !vendors.contains_key(key)
+    }) {
+        return Err(dependency_error());
+    }
     for (key, actual) in vendors {
+        d.left()?;
         let spec = &lock["packages"][key];
         if !key.starts_with("node_modules/")
             || key.split('/').any(|s| matches!(s, "" | "." | ".."))
@@ -436,23 +461,36 @@ fn check_packages(site: &Path) -> Outcome {
             || actual["integrity"] != spec["integrity"]
             || actual["version"] != spec["version"]
             || actual["resolved"] != spec["resolved"]
+            || !actual["version"].is_string()
         {
             return Err(dependency_error());
         }
+        let manifest = site.join(key).join("package.json");
+        if !manifest.try_exists()? || parse_json(site, &manifest)?["version"] != actual["version"] {
+            return Err(dependency_error());
+        }
     }
-    for (name, expected) in RUNTIME
-        .iter()
-        .map(|&(n, v, _)| (n, v))
-        .chain([("astro", "7.5.0")])
+    let launcher = site.join("node_modules/astro/bin/astro.mjs");
+    if installed["packages"]["node_modules/astro"]["version"] != "7.5.0"
+        || !launcher.try_exists()?
+        || operation::owned_path(site, &launcher, false)?.mode() & 0o100 == 0
     {
-        let key = format!("node_modules/{name}");
-        if vendors.get(&key).is_none_or(|v| v["version"] != expected)
-            || parse_json(site, &site.join(&key).join("package.json"))?["version"] != expected
-        {
-            return Err(dependency_error());
-        }
+        return Err(dependency_error());
     }
-    Ok(())
+    if deploy
+        && (package["devDependencies"]["cf"] != "1.1.0"
+            || RUNTIME.iter().any(|&(name, expected, _)| {
+                vendors
+                    .get(&format!("node_modules/{name}"))
+                    .is_none_or(|v| v["version"] != expected)
+            }))
+    {
+        return Err(Failed::blocked(
+            "cf_dependencies",
+            "Deployment requires devDependencies.cf pinned to 1.1.0 and its supported locked npm runtime. Use --build-only for offline Astro validation.",
+        ));
+    }
+    Ok(package)
 }
 
 fn version(s: &str) -> Option<[u32; 3]> {
@@ -498,26 +536,36 @@ impl Snapshot {
 fn fingerprint(
     site: &Path,
     node: &Node,
-    target: &Target,
+    target: Option<&Target>,
     policy: &Pages<'_>,
+    stage: Option<&Path>,
     d: Deadline,
-    build_only: bool,
 ) -> Outcome<(String, Snapshot)> {
-    check_packages(site)?;
-    let pkg = parse_json(site, &site.join("package.json"))?;
-    let v = version(&node.version).ok_or_else(dependency_error)?;
+    let pkg = check_packages(site, target.is_some(), d)?;
+    let v = version(&node.version).ok_or_else(node_error)?;
     if !engine(">=22.23.4", v)
-        || pkg["engines"]["node"]
-            .as_str()
-            .is_some_and(|s| !engine(s, v))
-        || (!build_only && !engine("^22.23.0 || ^24.22.0 || ^26.12.0", v))
+        || !pkg["engines"]["node"].is_null()
+            && !pkg["engines"]["node"]
+                .as_str()
+                .is_some_and(|s| engine(s, v))
     {
         return Err(Failed::blocked(
             "website_node_engine",
-            "Select Node matching the site and Astro (>=22.23.4), plus cf 1.1.0 for deployment (^22.23.0 || ^24.22.0 || ^26.12.0).",
+            "Select Node matching the site's declared engine and Astro (>=22.23.4).",
         ));
     }
-    let snapshot = Snapshot::capture(site, None, d)?;
+    if target.is_some() && !engine("^22.23.0 || ^24.22.0 || ^26.12.0", v) {
+        return Err(Failed::blocked(
+            "website_node_engine",
+            "Deployment with cf 1.1.0 requires Node ^22.23.0 || ^24.22.0 || ^26.12.0. Use --build-only for offline Astro validation.",
+        ));
+    }
+    let snapshot = Snapshot::capture(site, stage, d)?;
+    if let Some(dir) = stage
+        && check_packages(dir, false, d)? != pkg
+    {
+        return Err(plan::stale());
+    }
     let id = plan::digest(&(
         "astro-production-v1",
         site,
@@ -628,6 +676,7 @@ fn ignore(kind: Tree, first: bool, name: &str) -> Outcome<bool> {
 fn tree(root: &Path, destination: Option<&Path>, kind: Tree, d: Deadline) -> Outcome<String> {
     let mut pending = vec![PathBuf::new()];
     let mut files = BTreeMap::new();
+    let mut links = BTreeMap::new();
     let mut entries = 0;
     let mut bytes = 0;
     while let Some(relative) = pending.pop() {
@@ -668,19 +717,28 @@ fn tree(root: &Path, destination: Option<&Path>, kind: Tree, d: Deadline) -> Out
                 {
                     return Err(unsafe_site());
                 }
-                files.insert(path.into_os_string(), m.mode());
+                if m.nlink() != 1 {
+                    // npm packages such as workerd hard-link their platform
+                    // binary. Every name must be in the included module tree.
+                    if kind != Tree::Modules {
+                        return Err(unsafe_site());
+                    }
+                    *links.entry((m.dev(), m.ino())).or_insert(0u64) += 1;
+                }
+                files.insert(path.into_os_string(), m);
             } else {
                 return Err(unsafe_site());
             }
         }
     }
     let mut sha = Sha256::new();
-    for (relative, mode) in files {
+    let mut buffer = [0; 64 * 1024];
+    for (relative, meta) in files {
         d.left()?;
         sha.update(relative.as_encoded_bytes());
         sha.update([0]);
         if kind != Tree::Runtime {
-            sha.update((mode & 0o777).to_be_bytes());
+            sha.update((meta.mode() & 0o777).to_be_bytes());
         }
         let file = root.join(&relative);
         if kind == Tree::Runtime {
@@ -717,15 +775,66 @@ fn tree(root: &Path, destination: Option<&Path>, kind: Tree, d: Deadline) -> Out
             {
                 return Err(unsafe_site());
             }
-        } else if let Some(to) = destination {
-            operation::owned_path(root, &file, false)?;
-            let out = to.join(relative);
-            fs::create_dir_all(out.parent().unwrap())?;
-            fs::copy(file, &out)?;
-            sha.update(archive_fs::digest_file(&out, d)?);
+        } else if destination.is_some() || meta.nlink() != 1 {
+            if meta.nlink() != 1 && links.get(&(meta.dev(), meta.ino())) != Some(&meta.nlink()) {
+                return Err(unsafe_site());
+            }
+            let out = destination.map(|to| to.join(relative));
+            sha.update(copy_input(&file, &meta, out.as_deref(), &mut buffer, d)?);
         } else {
             sha.update(archive_fs::digest_file(&file, d)?);
         }
+    }
+    Ok(archive_fs::hex(&sha.finalize()))
+}
+
+// Open the inode inspected by the walk, then hash the same bytes we write.
+// Each staged name gets its own private file, never a link to a project input.
+fn copy_input(
+    path: &Path,
+    expected: &fs::Metadata,
+    out: Option<&Path>,
+    buffer: &mut [u8],
+    d: Deadline,
+) -> Outcome<String> {
+    let mut input = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = input.metadata()?;
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o022 != 0
+        || m.dev() != expected.dev()
+        || m.ino() != expected.ino()
+        || m.mode() != expected.mode()
+        || m.nlink() != expected.nlink()
+        || m.len() != expected.len()
+    {
+        return Err(unsafe_site());
+    }
+    let mut output = if let Some(path) = out {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let file = fs::File::create_new(path)?;
+        file.set_permissions(fs::Permissions::from_mode(m.mode() & 0o777))?;
+        Some(file)
+    } else {
+        None
+    };
+    let mut sha = Sha256::new();
+    let mut left = m.len();
+    while left != 0 {
+        d.left()?;
+        let count = buffer.len().min(left as usize);
+        input.read_exact(&mut buffer[..count])?;
+        sha.update(&buffer[..count]);
+        if let Some(file) = &mut output {
+            file.write_all(&buffer[..count])?;
+        }
+        left -= count as u64;
+    }
+    if input.read(&mut buffer[..1])? != 0 {
+        return Err(plan::stale());
     }
     Ok(archive_fs::hex(&sha.finalize()))
 }
@@ -818,10 +927,10 @@ impl Node {
     fn command(&self, dir: &Path, cli: &Path, upload: bool) -> Outcome<Command> {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         let dir = dir.canonicalize()?;
-        let home = dir.join("home");
+        // Reserved by secret(), so project files cannot seed npm's home.
+        let home = dir.join("biner.home");
         fs::create_dir_all(&home)?;
         let node_bin = self.exe.parent().ok_or_else(node_error)?;
-        let prefix = node_bin.parent().ok_or_else(node_error)?;
         let npm = self
             .npm
             .parent()
@@ -836,7 +945,7 @@ impl Node {
             r#"(version 1)(allow default)
             (deny file-write* (require-all (require-not (subpath (param "WORK"))) (require-not (literal "/dev/null"))))
             (deny file-read-data (require-all (require-not (literal "/"))
-                (require-not (subpath (param "WORK"))) (require-not (subpath (param "NODE")))
+                (require-not (subpath (param "WORK"))) (require-not (literal (param "NODE")))
                 (require-not (subpath (param "NPM"))) (require-not (subpath "/usr")) (require-not (subpath "/bin"))
                 (require-not (subpath "/System")) (require-not (subpath "/dev")) (require-not (subpath "/private/etc"))
                 (require-not (subpath "/Library/Apple")) (require-not (subpath "/private/var/db"))))"#,
@@ -844,7 +953,11 @@ impl Node {
         if !upload {
             policy.push_str("(deny network*)");
         }
-        for (key, p) in [("WORK", dir.as_path()), ("NODE", prefix), ("NPM", npm)] {
+        for (key, p) in [
+            ("WORK", dir.as_path()),
+            ("NODE", self.exe.as_path()),
+            ("NPM", npm),
+        ] {
             if p == Path::new("/") {
                 return Err(node_error());
             }
@@ -870,7 +983,7 @@ impl Node {
             .env("npm_config_offline", "true")
             .env("npm_config_update_notifier", "false")
             .env("npm_config_userconfig", "/dev/null")
-            .env("npm_config_globalconfig", dir.join("home/npmrc"));
+            .env("npm_config_globalconfig", dir.join("biner.home/npmrc"));
         Ok(cmd)
     }
 
@@ -894,17 +1007,7 @@ impl Node {
     }
 }
 
-fn build_site(
-    site: &Path,
-    dir: &Path,
-    node: &Node,
-    policy: &Pages<'_>,
-    snapshot: &Snapshot,
-    d: Deadline,
-) -> Outcome<Output> {
-    if Snapshot::capture(site, Some(dir), d)? != *snapshot {
-        return Err(plan::stale());
-    }
+fn build_site(dir: &Path, node: &Node, policy: &Pages<'_>, d: Deadline) -> Outcome<Output> {
     let modules = dir.join("node_modules");
     fs::create_dir(modules.join(".bin"))?;
     symlink("../astro/bin/astro.mjs", modules.join(".bin/astro"))?;
@@ -920,7 +1023,7 @@ fn build_site(
 
 #[derive(Serialize)]
 struct Pages<'a> {
-    base: String,
+    base: &'a str,
     brand: &'a str,
     contact: &'a str,
     eula: Option<&'a str>,
@@ -1050,7 +1153,19 @@ fn markup(mut text: &str) -> Outcome<Markup<'_>> {
 }
 
 impl<'a> Pages<'a> {
-    fn resolve(p: &'a AutomationProject, target: &Target) -> Outcome<Self> {
+    fn resolve(p: &'a AutomationProject) -> Outcome<Self> {
+        let base = p
+            .app
+            .website_url
+            .as_deref()
+            .map(|url| url.strip_suffix('/').unwrap_or(url))
+            .filter(|url| url.strip_prefix("https://").is_some_and(cloudflare::hostname))
+            .ok_or_else(|| {
+                Failed::blocked(
+                    "website_origin",
+                    "Set app.website_url to the approved HTTPS origin for the site's canonical URLs.",
+                )
+            })?;
         let brand = p
             .app
             .name
@@ -1071,7 +1186,7 @@ impl<'a> Pages<'a> {
             return Err(pages_error());
         }
         Ok(Self {
-            base: format!("https://{}", target.domain()),
+            base,
             brand,
             contact,
             eula,
@@ -1100,10 +1215,11 @@ impl<'a> Pages<'a> {
         mut get: impl FnMut(&str, u16) -> Outcome<Vec<u8>>,
     ) -> Outcome<Vec<Page>> {
         let mut pages = Vec::new();
+        let base = self.base;
         let mut paths = vec!["/", "/privacy/", "/support/"];
         if let Some(path) = self
             .eula
-            .and_then(|s| s.strip_prefix(&self.base))
+            .and_then(|s| s.strip_prefix(base))
             .filter(|p| p.starts_with('/'))
         {
             if !route(path) || !path.ends_with('/') || paths.contains(&path) {
@@ -1122,7 +1238,7 @@ impl<'a> Pages<'a> {
                 || !info
                     .title
                     .is_some_and(|title| title.to_lowercase().contains(&self.brand.to_lowercase()))
-                || !missing && info.canonical != Some(format!("{}{path}", self.base).as_str())
+                || !missing && info.canonical != Some(format!("{base}{path}").as_str())
             {
                 return Err(pages_error());
             }
@@ -1146,7 +1262,7 @@ impl<'a> Pages<'a> {
                     eula = true;
                 }
                 let local = link_base
-                    .strip_prefix(&self.base)
+                    .strip_prefix(base)
                     .filter(|p| p.starts_with('/'))
                     .unwrap_or(link_base);
                 if let Some(relative) = local.strip_prefix('/') {
@@ -1195,7 +1311,7 @@ pub(crate) fn public_status(
     target: &Target,
     d: Deadline,
 ) -> Outcome<Vec<String>> {
-    let pages = Pages::resolve(p, target)?.check(None, |path, status| {
+    let pages = Pages::resolve(p)?.check(None, |path, status| {
         let (response, bytes) = public_get(target.domain(), path, d)?;
         if !html_status(&response, status) {
             return Err(pending());
@@ -1316,7 +1432,7 @@ mod tests {
 
     fn policy() -> Pages<'static> {
         Pages {
-            base: "https://orchard.example.org".into(),
+            base: "https://orchard.example.org",
             brand: "Orchard",
             contact: "mail@example.org",
             eula: Some("https://example.org/terms/"),
@@ -1422,6 +1538,102 @@ mod tests {
     }
 
     #[test]
+    fn npm_links_must_stay_inside_the_snapshot_and_are_staged_as_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let modules = tmp.path().join("node_modules");
+        let stage = tmp.path().join("stage");
+        let first = modules.join("tool/bin/tool");
+        let other = modules.join("platform/bin/tool");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&first, "locked").unwrap();
+        fs::hard_link(&first, &other).unwrap();
+        let inspect = |kind| tree(&modules, None, kind, deadline());
+        let expected = inspect(Tree::Modules).unwrap();
+        assert_eq!(
+            tree(&modules, Some(&stage), Tree::Modules, deadline()).unwrap(),
+            expected
+        );
+        let copy = stage.join("tool/bin/tool");
+        fs::write(&copy, "changed").unwrap();
+        assert_eq!(
+            fs::read(stage.join("platform/bin/tool")).unwrap(),
+            b"locked"
+        );
+        assert_eq!(fs::read(&first).unwrap(), b"locked");
+        for kind in [Tree::Source, Tree::Dist, Tree::Runtime] {
+            assert!(inspect(kind).is_err());
+        }
+        fs::hard_link(&other, tmp.path().join("outside")).unwrap();
+        assert!(inspect(Tree::Modules).is_err());
+    }
+
+    #[test]
+    fn local_build_uses_the_locked_astro_tree_without_cf_or_a_remote_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site");
+        let modules = site.join("node_modules");
+        let astro = modules.join("astro");
+        fs::create_dir_all(astro.join("bin")).unwrap();
+        let launcher = astro.join("bin/astro.mjs");
+        fs::write(&launcher, "#!/usr/bin/env node").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let package = json!({
+            "scripts": {"build": "astro build"},
+            "dependencies": {"astro": "7.5.0"},
+            "engines": {"node": ">=22.23.4"}
+        });
+        let entry = json!({
+            "version": "7.5.0",
+            "resolved": "https://registry.npmjs.org/astro/-/astro-7.5.0.tgz",
+            "integrity": "sha512-fixture"
+        });
+        let lock = json!({
+            "lockfileVersion": 3,
+            "packages": {"": package, "node_modules/astro": entry}
+        });
+        let installed = json!({
+            "lockfileVersion": 3,
+            "packages": {"node_modules/astro": entry}
+        });
+        fs::write(site.join("package.json"), package.to_string()).unwrap();
+        fs::write(site.join("package-lock.json"), lock.to_string()).unwrap();
+        fs::write(modules.join(".package-lock.json"), installed.to_string()).unwrap();
+        fs::write(astro.join("package.json"), entry.to_string()).unwrap();
+        let node = Node {
+            exe: tmp.path().join("tools/bin/node"),
+            npm: tmp.path().join("npm/bin/npm-cli.js"),
+            version: "24.14.0".into(),
+            npm_version: "11.9.0".into(),
+        };
+        let local = || {
+            let stage = tempfile::tempdir_in(tmp.path()).unwrap();
+            fingerprint(
+                &site,
+                &node,
+                None,
+                &policy(),
+                Some(stage.path()),
+                deadline(),
+            )
+            .map(|(id, _)| id)
+        };
+        let digest = local().unwrap();
+        assert_eq!(local().unwrap(), digest);
+        assert_eq!(
+            check_packages(&site, true, deadline()).unwrap_err().code,
+            "cf_dependencies"
+        );
+        let mut incomplete = lock.clone();
+        incomplete["packages"]["node_modules/required"] = entry;
+        fs::write(site.join("package-lock.json"), incomplete.to_string()).unwrap();
+        assert_eq!(local().unwrap_err().code, "website_dependencies");
+        fs::write(site.join("package-lock.json"), lock.to_string()).unwrap();
+        fs::write(astro.join("package.json"), r#"{"version":"7.5.1"}"#).unwrap();
+        assert_eq!(local().unwrap_err().code, "website_dependencies");
+    }
+
+    #[test]
     fn verify_worker_version_and_ambiguous_upload_by_annotation() {
         let mut intent = Intent {
             schema_version: 1,
@@ -1469,7 +1681,7 @@ mod tests {
         );
         fs::write(root.join("yarn.lock"), "").unwrap();
         assert_eq!(
-            check_packages(root).unwrap_err().code,
+            check_packages(root, true, deadline()).unwrap_err().code,
             "website_dependencies"
         );
     }
@@ -1527,9 +1739,11 @@ mod tests {
         let dir = tmp.path().canonicalize().unwrap();
         let bin = dir.join("tools/bin");
         fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.join("npm/bin")).unwrap();
+        fs::write(dir.join("tools/private"), "outside the selected node").unwrap();
         let node = Node {
             exe: bin.join("node"),
-            npm: bin.join("npm-cli.js"),
+            npm: dir.join("npm/bin/npm-cli.js"),
             version: "24.22.0".into(),
             npm_version: "11.9.0".into(),
         };
@@ -1538,6 +1752,8 @@ mod tests {
         fs::create_dir_all(site.join("node_modules/astro/bin")).unwrap();
         fs::write(site.join("node_modules/astro/bin/astro.mjs"), "").unwrap();
         fs::write(site.join(".env"), "DO_NOT_COPY=1").unwrap();
+        fs::create_dir(site.join("biner.home")).unwrap();
+        fs::write(site.join("biner.home/npmrc"), "offline=false").unwrap();
         pages(&site.join("public"));
         fs::write(
             &node.npm,
@@ -1546,7 +1762,9 @@ test "$*" = 'run build --ignore-scripts'
 test "$npm_config_offline" = true
 test "$ASTRO_TELEMETRY_DISABLED" = 1
 test -z "${CLOUDFLARE_API_TOKEN:-}"
-test "$HOME" = "$PWD/home"
+test "$HOME" = "$PWD/biner.home"
+test ! -e "$HOME/npmrc"
+if /bin/cat ../tools/private >/dev/null 2>&1; then exit 11; fi
 test ! -e .env
 test ! -e dist
 /bin/cp -R public dist
@@ -1555,8 +1773,8 @@ test ! -e dist
         .unwrap();
         let run = || {
             let stage = tempfile::tempdir_in(&dir).unwrap();
-            let snapshot = Snapshot::capture(&site, None, deadline()).unwrap();
-            build_site(&site, stage.path(), &node, &policy(), &snapshot, deadline())
+            Snapshot::capture(&site, Some(stage.path()), deadline()).unwrap();
+            build_site(stage.path(), &node, &policy(), deadline())
         };
         assert_eq!(run().unwrap().pages[2].path, "/support/");
         fs::write(&node.npm, "exit 9").unwrap();

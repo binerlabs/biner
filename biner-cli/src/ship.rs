@@ -87,6 +87,10 @@ struct Stage {
     artifacts: Vec<PathBuf>,
     updated_at: u64,
     verified_at: Option<u64>,
+    #[serde(default)]
+    started: bool,
+    #[serde(default)]
+    write_closed: bool,
 }
 impl Stage {
     fn new(stage: Step) -> Self {
@@ -99,11 +103,14 @@ impl Stage {
             artifacts: vec![],
             updated_at: operation::now(),
             verified_at: None,
+            started: false,
+            write_closed: false,
         }
     }
     fn set(&mut self, status: &str, disposition: &str, reason: Option<&str>) {
         if status == "PASS" {
             self.verified_at = Some(operation::now());
+            self.write_closed = true;
         }
         self.status = status.into();
         self.disposition = disposition.into();
@@ -125,6 +132,12 @@ impl Stage {
         } else {
             "FAIL"
         };
+        if matches!(
+            e.code,
+            "mutation_unresolved" | "pending_domain" | "metadata_processing"
+        ) {
+            self.write_closed = true;
+        }
         self.set(status, "executed", Some(e.code));
         self.next_action = Some(e.message.clone());
     }
@@ -133,8 +146,10 @@ fn stages() -> Vec<Stage> {
     STEPS.into_iter().map(Stage::new).collect()
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-struct Inputs {
+struct Selection {
     root: PathBuf,
+    #[serde(default)]
+    bundle: PathBuf,
     identity: Identity,
     team: String,
     app: String,
@@ -142,6 +157,13 @@ struct Inputs {
     target: String,
     mode: String,
     date: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+struct Inputs {
+    #[serde(flatten)]
+    selected: Selection,
+    #[serde(default)]
+    version_id: String,
     setup: String,
     qa: String,
     site: Option<String>,
@@ -180,7 +202,18 @@ struct ResultFields {
     qa: Option<qa::ResultFields>,
     release: Option<release::ResultFields>,
     delivery_state: Option<String>,
+    #[serde(skip)]
+    observe_review: bool,
     next_action: Option<String>,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Receipts {
+    deployment_id: Option<String>,
+    version_id: Option<String>,
+    upload_id: Option<String>,
+    build_id: Option<String>,
+    review_id: Option<String>,
+    release_receipt: Option<PathBuf>,
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
@@ -195,7 +228,7 @@ struct Run {
     archive: Option<PathBuf>,
     archive_sha256: Option<String>,
     ipa_sha256: Option<String>,
-    remote: Value,
+    remote: Receipts,
     delivery: Option<String>,
 }
 impl Run {
@@ -212,7 +245,7 @@ impl Run {
             archive: None,
             archive_sha256: None,
             ipa_sha256: None,
-            remote: json!({}),
+            remote: Receipts::default(),
             delivery: None,
         }
     }
@@ -238,14 +271,50 @@ impl Run {
         Ok(operation::save_receipt(file, self)?)
     }
     fn check(&self, scope: &Scope, digest: &str) -> Outcome {
-        if self.digest != digest || self.scope != *scope {
+        if self.digest != digest || self.scope != *scope || self.run_id != attempt_id(digest) {
             return Err(plan::stale());
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self, current: &Scope) -> Outcome {
+        if current.inputs != self.scope.inputs {
+            return Err(plan::stale());
+        }
+        for (step, fresh, approved) in [
+            (Setup, &current.actions.setup, &self.scope.actions.setup),
+            (Deploy, &current.actions.deploy, &self.scope.actions.deploy),
+            (
+                Metadata,
+                &current.actions.metadata,
+                &self.scope.actions.metadata,
+            ),
+        ] {
+            let stage = &mut self.stages[step as usize];
+            if fresh.is_some() {
+                if fresh != approved || stage.write_closed || stage.verified_at.is_some() {
+                    return Err(plan::stale());
+                }
+            } else {
+                // A vanished diff can only be the postcondition of an attempted
+                // stage. Never offer its old digest to a later child invocation.
+                if approved.is_some() && !stage.started {
+                    return Err(plan::stale());
+                }
+                stage.write_closed = true;
+            }
         }
         Ok(())
     }
 }
 
-fn preflight(host: &BuildHost, p: &AutomationProject) -> Outcome<config::DistributionSelection> {
+// A scoped approval identifies one durable attempt. A second --execute
+// cannot create a fresh checkpoint to bypass a prior write or failed gate.
+fn attempt_id(digest: &str) -> String {
+    format!("run-{}", &plan::hash(digest.as_bytes())[..20])
+}
+
+fn preflight(host: &BuildHost, p: &AutomationProject) -> Outcome<Selection> {
     for (key, state, required, reason) in &p.findings {
         if *required
             && matches!(state, State::Fail | State::Unknown)
@@ -275,8 +344,192 @@ fn preflight(host: &BuildHost, p: &AutomationProject) -> Outcome<config::Distrib
     {
         return Err(plan::stale());
     }
-    Ok(selected)
+    Ok(Selection {
+        root: p.root.clone(),
+        bundle: selected.bundle,
+        identity: p.identity()?,
+        team: selected.team,
+        app: selected.asc_app_id.ok_or_else(plan::stale)?,
+        scheme: selected.scheme,
+        target: selected.app_target,
+        mode: p.spec.release.mode.clone().ok_or_else(plan::stale)?,
+        date: p.spec.release.earliest_release_date.clone(),
+    })
 }
+
+// The adapters are the same operations used by the standalone commands.
+// Keep checkpointing, ordering and authorization outside the adapters.
+trait Operations {
+    fn preflight(&self) -> Outcome<Selection>;
+    fn site_requested(&self) -> bool;
+    fn setup(&mut self, remote: &Remote, report: &mut Report<setup::ResultFields>) -> Outcome;
+    fn qa(
+        &mut self,
+        report: &mut Report<qa::ResultFields>,
+        planning: bool,
+        candidate: Option<&Path>,
+        visual: Option<&Path>,
+    ) -> Outcome;
+    fn deploy(&mut self, remote: &Remote, report: &mut Report<deploy::ResultFields>) -> Outcome;
+    fn metadata(&mut self, remote: &Remote, report: &mut Report<metadata::ResultFields>)
+    -> Outcome;
+    fn archive(
+        &mut self,
+        existing: Option<&Path>,
+        selected: &Selection,
+    ) -> Outcome<(PathBuf, String)>;
+    fn bind(&mut self, candidate: &Path, archive: &Path, fingerprint: &str) -> Outcome;
+    fn release(
+        &mut self,
+        archive: &Path,
+        mode: release::Mode,
+        evidence: &Path,
+        approval: release::ShipApproval<'_>,
+        report: &mut Report<release::ResultFields>,
+    ) -> Outcome;
+}
+
+struct Native<'a> {
+    host: &'a BuildHost,
+    project: &'a AutomationProject,
+    deadline: Deadline,
+    bound: Option<qa::Bound>,
+}
+
+impl Native<'_> {
+    fn path(&self) -> &Path {
+        self.project
+            .explicit_bundle
+            .as_deref()
+            .unwrap_or(&self.project.root)
+    }
+}
+
+impl Operations for Native<'_> {
+    fn preflight(&self) -> Outcome<Selection> {
+        preflight(self.host, self.project)
+    }
+
+    fn site_requested(&self) -> bool {
+        self.project.site_expected
+            || self.project.enabled(Service::Cloudflare)
+            || self.project.app.website_url.is_some()
+    }
+
+    fn setup(&mut self, remote: &Remote, report: &mut Report<setup::ResultFields>) -> Outcome {
+        setup::perform(self.host, self.project, self.deadline, remote, None, report)
+    }
+
+    fn qa(
+        &mut self,
+        report: &mut Report<qa::ResultFields>,
+        planning: bool,
+        candidate: Option<&Path>,
+        visual: Option<&Path>,
+    ) -> Outcome {
+        qa::perform(
+            self.host,
+            self.project,
+            self.deadline,
+            report,
+            planning,
+            candidate,
+            visual,
+        )
+    }
+
+    fn deploy(&mut self, remote: &Remote, report: &mut Report<deploy::ResultFields>) -> Outcome {
+        deploy::perform(
+            self.host,
+            self.project,
+            self.deadline,
+            remote,
+            report,
+            false,
+        )
+    }
+
+    fn metadata(
+        &mut self,
+        remote: &Remote,
+        report: &mut Report<metadata::ResultFields>,
+    ) -> Outcome {
+        metadata::perform(self.host, self.project, self.deadline, remote, report, None)
+    }
+
+    fn archive(
+        &mut self,
+        existing: Option<&Path>,
+        selected: &Selection,
+    ) -> Outcome<(PathBuf, String)> {
+        let mut child = Report::new("archive");
+        let project = Some(self.path());
+        let path = match existing {
+            Some(path) => path.to_owned(),
+            None => archive::execute(self.host, project, false, false, &mut child, self.deadline)?,
+        };
+        let ctx = archive::Context::resolve(self.host, project, false, &mut child, self.deadline)?;
+        let (_, receipt) = archive::reopen(&ctx, &path)?;
+        if receipt.identity != selected.identity
+            || receipt.source_lineage.is_none()
+            || ctx.selected.bundle != selected.bundle
+            || ctx.selected.app_target != selected.target
+            || ctx.selected.scheme != selected.scheme
+            || ctx.selected.team != selected.team
+            || ctx.selected.asc_app_id.as_ref() != Some(&selected.app)
+        {
+            return Err(plan::stale());
+        }
+        Ok((path, receipt.archive_sha256))
+    }
+
+    fn bind(&mut self, candidate: &Path, archive: &Path, fingerprint: &str) -> Outcome {
+        let mut child = Report::new("qa");
+        let bound = qa::bind(
+            self.host,
+            self.project,
+            self.deadline,
+            &mut child,
+            candidate,
+            archive,
+        )?;
+        if child.result.fingerprint != fingerprint {
+            return Err(plan::stale());
+        }
+        self.bound = Some(bound);
+        Ok(())
+    }
+
+    fn release(
+        &mut self,
+        archive: &Path,
+        mode: release::Mode,
+        evidence: &Path,
+        approval: release::ShipApproval<'_>,
+        report: &mut Report<release::ResultFields>,
+    ) -> Outcome {
+        let proof = release::ShipEvidence {
+            bound: self.bound.as_ref().ok_or_else(plan::stale)?,
+            approval,
+        };
+        release::execute(
+            self.host,
+            Some(self.path()),
+            archive,
+            mode,
+            Some((evidence, Some(proof))),
+            report,
+            self.deadline,
+        )
+    }
+}
+
+fn asc_version(setup: &setup::ResultFields) -> Option<&str> {
+    setup.services.iter().find(|s| s.stage == "asc")?.evidence["version"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
 fn planned(row: &mut Stage, errors: &[String]) {
     if !errors.is_empty() {
         row.set("BLOCKED", "planned", Some("requirements_missing"));
@@ -293,10 +546,9 @@ fn issue(result: Outcome, errors: &mut Vec<String>) -> Outcome {
     }
 }
 fn proposal(
-    host: &BuildHost,
-    p: &AutomationProject,
-    d: Deadline,
+    ops: &mut impl Operations,
     auth: bool,
+    resume: Option<&Run>,
     out: &mut ResultFields,
 ) -> Outcome<Option<Scope>> {
     out.stages = stages();
@@ -305,7 +557,7 @@ fn proposal(
         auth,
         ..Default::default()
     };
-    let pre = preflight(host, p);
+    let pre = ops.preflight();
     if let Err(e) = &pre {
         planned(
             &mut out.stages[Preflight as usize],
@@ -314,12 +566,9 @@ fn proposal(
     }
     let mut setup_report = Report::new("setup");
     let mut missing = vec![];
-    issue(
-        setup::perform(host, p, d, &remote, None, &mut setup_report),
-        &mut missing,
-    )?;
+    issue(ops.setup(&remote, &mut setup_report), &mut missing)?;
     for s in &setup_report.result.services {
-        if s.status != "PASS" && s.actions.is_empty() {
+        if s.status != "PASS" && (s.actions.is_empty() || s.reason.is_some()) {
             missing.push(format!(
                 "{}: {}",
                 s.stage,
@@ -327,40 +576,56 @@ fn proposal(
             ))
         }
     }
+    let version_id = asc_version(&setup_report.result);
+    if auth && version_id.is_none() {
+        missing.push("Provision and verify the exact ASC version before shipping.".into());
+    }
     planned(&mut out.stages[Setup as usize], &missing);
     let mut q = Report::new("qa");
-    qa::perform(host, p, d, &mut q, true, None, None)?;
+    ops.qa(&mut q, true, None, None)?;
     planned(&mut out.stages[Qa as usize], &q.result.blockers);
-    let site = p.site_expected || p.enabled(Service::Cloudflare) || p.app.website_url.is_some();
+    let site = ops.site_requested();
     let mut web = Report::<deploy::ResultFields>::new("deploy");
     if site {
-        let result = deploy::perform(host, p, d, &remote, &mut web, false);
+        let result = ops.deploy(&remote, &mut web);
         issue(result, &mut web.result.blockers)?;
         planned(&mut out.stages[Deploy as usize], &web.result.blockers);
     } else {
         out.stages[Deploy as usize].set("SKIPPED", "skipped", Some("No attached website."))
     }
     let mut store = Report::new("metadata");
-    let result = metadata::perform(host, p, d, &remote, &mut store, None);
+    let result = ops.metadata(&remote, &mut store);
     issue(result, &mut store.result.blockers)?;
-    planned(&mut out.stages[Metadata as usize], &store.result.blockers);
+    // ASC stops accepting edits once it receives a submission. Only a
+    // previously attached run that entered Submit may switch to observation.
+    out.observe_review = store.result.blocked_reason == Some("metadata_not_editable")
+        && resume.is_some_and(|run| {
+            run.scope.submit
+                && run.stages[Submit as usize].started
+                && run.stages[Metadata as usize].verified_at.is_some()
+                && run.stages[Release as usize].verified_at.is_some()
+        });
+    if !out.observe_review {
+        if auth
+            && store.result.blockers.is_empty()
+            && store.result.version_id.as_deref() != version_id
+        {
+            return Err(plan::stale());
+        }
+        planned(&mut out.stages[Metadata as usize], &store.result.blockers);
+    }
     out.stages[BindQa as usize].next_action = Some(
         "Review captures, bind the verified archive, then supply independent --qa-evidence.".into(),
     );
     out.stages[Submit as usize].reason =
         Some("Optional: requires --submit and its separate digest.".into());
     let scope = if let Ok(selected) = pre
+        && let Some(version_id) = version_id
         && !out.stages.iter().any(|s| s.status == "BLOCKED")
     {
         let inputs = Inputs {
-            root: p.root.clone(),
-            identity: p.identity()?,
-            team: selected.team,
-            app: p.asc_id().ok_or_else(plan::stale)?,
-            scheme: selected.scheme,
-            target: selected.app_target,
-            mode: p.spec.release.mode.clone().ok_or_else(plan::stale)?,
-            date: p.spec.release.earliest_release_date.clone(),
+            selected,
+            version_id: version_id.into(),
             setup: setup_report.result.fingerprint.clone(),
             qa: q.result.fingerprint.clone(),
             site: site.then(|| web.result.fingerprint.clone()),
@@ -392,7 +657,7 @@ fn options(digest: &Option<String>, stage: &Stage) -> Remote {
         auth: false,
         apply: Apply {
             execute: true,
-            approve: if stage.verified_at.is_none() {
+            approve: if !stage.write_closed && stage.verified_at.is_none() {
                 digest.clone()
             } else {
                 None
@@ -422,10 +687,11 @@ fn drive(
             continue;
         }
         let reuse = match step {
-            Build | Qa => run.candidate.is_some(),
+            Build => run.candidate.is_some(),
             Archive => run.archive.is_some(),
-            _ => run.stages[index].status == "PASS",
+            _ => run.stages[index].verified_at.is_some(),
         };
+        run.stages[index].started = true;
         run.stages[index].set(
             "PENDING",
             "executed",
@@ -444,24 +710,147 @@ fn drive(
             run.save(file)?;
             return Err(e);
         }
-        run.stages[index].set("PASS", if reuse { "reused" } else { "executed" }, None);
+        let status = if step == DeliveryState
+            && matches!(
+                run.delivery.as_deref(),
+                Some("SUBMITTED" | "IN_REVIEW" | "DISTRIBUTING")
+            ) {
+            "PENDING"
+        } else {
+            "PASS"
+        };
+        run.stages[index].set(status, if reuse { "reused" } else { "executed" }, None);
         run.save(file)?;
     }
     Ok(())
 }
+fn retain<T: Clone + PartialEq>(saved: &mut Option<T>, observed: &Option<T>) -> Outcome {
+    if let Some(value) = observed {
+        if let Some(prior) = saved {
+            if prior != value {
+                return Err(plan::stale());
+            }
+        } else {
+            *saved = Some(value.clone());
+        }
+    }
+    Ok(())
+}
+
+fn release_stage(
+    ops: &mut impl Operations,
+    step: Step,
+    args: &Args,
+    run: &mut Run,
+    r: &mut Report<ResultFields>,
+) -> Outcome {
+    let evidence = args.qa_evidence.as_deref().ok_or_else(|| {
+        Failed::blocked(
+            "qa_evidence_missing",
+            "Resume with independent --qa-evidence matching the bound candidate and exact release mode.",
+        )
+    })?;
+    let inputs = &run.scope.inputs;
+    let selected = &inputs.selected;
+    let observed = r.result.observe_review || run.stages[Submit as usize].verified_at.is_some();
+    let mode = match step {
+        Release => release::Mode::Attach,
+        Submit if run.scope.submit && args.submit => {
+            // Attachment reconciliation can already have verified the review
+            // (for example when the submit response was lost).
+            if run.delivery.as_deref() != Some("BUILD_ATTACHED") {
+                return if matches!(
+                    run.delivery.as_deref(),
+                    Some(
+                        "SUBMITTED"
+                            | "IN_REVIEW"
+                            | "APPROVED"
+                            | "DISTRIBUTING"
+                            | "ASC_RELEASED_PUBLIC_UNVERIFIED"
+                    )
+                ) {
+                    Ok(())
+                } else {
+                    Err(plan::unresolved())
+                };
+            }
+            release::Mode::Submit
+        }
+        _ => return Err(plan::stale()),
+    };
+    let approval = release::ShipApproval {
+        app: &selected.app,
+        team: &selected.team,
+        version_id: &inputs.version_id,
+        release_mode: &selected.mode,
+        date: selected.date.as_deref(),
+        archive_sha256: run.archive_sha256.as_deref().ok_or_else(plan::stale)?,
+        ipa_sha256: run.ipa_sha256.as_deref(),
+        upload_id: run.remote.upload_id.as_deref(),
+        build_id: run.remote.build_id.as_deref(),
+        review_id: run.remote.review_id.as_deref(),
+        receipt: run.remote.release_receipt.as_deref(),
+        attached: run.stages[Release as usize].verified_at.is_some(),
+        observe_only: observed,
+    };
+    let mut child = Report::new("release");
+    let result = ops.release(
+        run.archive.as_deref().ok_or_else(plan::stale)?,
+        mode,
+        evidence,
+        approval,
+        &mut child,
+    );
+    retain(&mut run.ipa_sha256, &child.result.ipa_sha256)?;
+    retain(&mut run.remote.upload_id, &child.result.upload_id)?;
+    retain(&mut run.remote.build_id, &child.result.build_id)?;
+    retain(&mut run.remote.review_id, &child.result.submission_id)?;
+    retain(&mut run.remote.release_receipt, &child.result.receipt)?;
+    if let Some(path) = &run.remote.release_receipt {
+        run.stages[step as usize].artifacts = vec![path.clone()];
+        if step == Release {
+            r.artifact("release_receipt", path);
+        }
+    }
+    r.result.release = Some(child.result);
+    match child.stage {
+        "RELEASED" => run.delivery = Some("ASC_RELEASED_PUBLIC_UNVERIFIED".into()),
+        "SUBMITTED"
+        | "IN_REVIEW"
+        | "APPROVED"
+        | "DISTRIBUTING"
+        | "BUILD_ATTACHED"
+        | "PROCESSING"
+        | "UPLOADED"
+        | "upload_requested"
+        | "attachment_requested"
+        | "submission_requested" => run.delivery = Some(child.stage.into()),
+        _ => (), // Local validation and transport errors are not delivery states.
+    }
+    result?;
+    if run.remote.upload_id.is_none()
+        || run.remote.build_id.is_none()
+        || run.ipa_sha256.is_none()
+        || run.remote.release_receipt.is_none()
+        || !(matches!(
+            child.stage,
+            "SUBMITTED" | "IN_REVIEW" | "APPROVED" | "DISTRIBUTING" | "RELEASED"
+        ) || (child.stage == "BUILD_ATTACHED" && step == Release && !observed))
+    {
+        return Err(plan::unresolved());
+    }
+    Ok(())
+}
+
 fn delivery(
-    host: &BuildHost,
-    p: &AutomationProject,
+    ops: &mut impl Operations,
     d: Deadline,
     args: &Args,
     r: &mut Report<ResultFields>,
     file: &Path,
     run: &mut Run,
 ) -> Outcome {
-    let project = p.explicit_bundle.as_deref().unwrap_or(&p.root);
-    let mut bound = None;
     let mut visual = None;
-    let mut submission = None;
     drive(file, run, |step, run| {
         d.left()?;
         let inputs = &run.scope.inputs;
@@ -469,24 +858,24 @@ fn delivery(
         let stage = &mut run.stages[step as usize];
         match step {
             Resolve => {
-                if inputs.root != p.root || inputs.identity != p.identity()? {
+                if run.scope.submit != args.submit
+                    || args.remote.apply.approve.as_ref() != Some(&run.digest)
+                {
                     return Err(plan::stale());
                 }
             }
             Preflight => {
-                preflight(host, p)?;
+                if ops.preflight()? != inputs.selected {
+                    return Err(plan::stale());
+                }
             }
             Setup => {
                 let mut child = Report::new("setup");
-                let result = setup::perform(
-                    host,
-                    p,
-                    d,
-                    &options(&actions.setup, stage),
-                    None,
-                    &mut child,
-                );
-                if result.is_ok() && child.result.fingerprint != inputs.setup {
+                let result = ops.setup(&options(&actions.setup, stage), &mut child);
+                if result.is_ok()
+                    && (child.result.fingerprint != inputs.setup
+                        || asc_version(&child.result) != Some(inputs.version_id.as_str()))
+                {
                     return Err(plan::stale());
                 }
                 stage.artifacts = child
@@ -500,10 +889,7 @@ fn delivery(
             }
             Build => {
                 let mut child = Report::new("qa");
-                let result = qa::perform(
-                    host,
-                    p,
-                    d,
+                let result = ops.qa(
                     &mut child,
                     false,
                     run.candidate.as_deref(),
@@ -511,11 +897,13 @@ fn delivery(
                 );
                 let built = child.result.built || run.candidate.is_some();
                 if let Some(path) = &child.result.candidate {
-                    run.candidate = Some(path.clone());
+                    retain(&mut run.candidate, &child.result.candidate)?;
                     r.artifact("qa_candidate", path);
                     run.stages[Qa as usize].artifacts = vec![path.clone()];
                 }
-                if child.result.fingerprint != inputs.qa && result.is_ok() {
+                if result.is_ok()
+                    && (child.result.fingerprint != inputs.qa || run.candidate.is_none())
+                {
                     return Err(plan::stale());
                 }
                 r.result.qa = Some(child.result);
@@ -527,23 +915,22 @@ fn delivery(
             Qa => visual.take().ok_or_else(plan::stale)??,
             Deploy => {
                 let mut child = Report::new("deploy");
-                let result = deploy::perform(
-                    host,
-                    p,
-                    d,
-                    &options(&actions.deploy, stage),
-                    &mut child,
-                    false,
-                );
+                let result = ops.deploy(&options(&actions.deploy, stage), &mut child);
                 if result.is_ok() && Some(&child.result.fingerprint) != inputs.site.as_ref() {
                     return Err(plan::stale());
                 }
-                run.remote["deployment_id"] = json!(child.result.deployment_id);
-                run.remote["version_id"] = json!(child.result.version_id);
                 let live = child.result.state == "LIVE_VERIFIED";
                 let pending = child.result.state == "PENDING_DOMAIN";
+                if live || pending || child.result.state == "UPLOADED" {
+                    stage.write_closed = true;
+                    retain(&mut run.remote.deployment_id, &child.result.deployment_id)?;
+                    retain(&mut run.remote.version_id, &child.result.version_id)?;
+                    if child.result.deployment_id.is_none() || child.result.version_id.is_none() {
+                        return Err(plan::unresolved());
+                    }
+                }
                 r.result.deploy = Some(child.result);
-                if pending {
+                if pending && result.as_ref().is_err_and(|error| error.blocked) {
                     return Err(Failed::blocked(
                         "pending_domain",
                         "Resume to verify the uploaded version and domain without redeploying.",
@@ -554,102 +941,46 @@ fn delivery(
                     return Err(plan::unresolved());
                 }
             }
+            Metadata if r.result.observe_review => (),
             Metadata => {
                 let mut child = Report::new("metadata");
-                let result = metadata::perform(
-                    host,
-                    p,
-                    d,
-                    &options(&actions.metadata, stage),
-                    &mut child,
-                    None,
-                );
-                if result.is_ok() && child.result.fingerprint != inputs.metadata {
+                let result = ops.metadata(&options(&actions.metadata, stage), &mut child);
+                if result.is_ok()
+                    && (child.result.fingerprint != inputs.metadata
+                        || child.result.version_id.as_ref() != Some(&inputs.version_id))
+                {
                     return Err(plan::stale());
                 }
                 r.result.metadata = Some(child.result);
                 result?;
             }
             Archive => {
-                let mut child = Report::new("archive");
-                let path = match &run.archive {
-                    Some(path) => path.clone(),
-                    None => archive::execute(host, Some(project), false, false, &mut child, d)?,
-                };
-                let ctx = archive::Context::resolve(host, Some(project), false, &mut child, d)?;
-                let (_, receipt) = archive::reopen(&ctx, &path)?;
-                if receipt.identity != inputs.identity
+                let (path, digest) = ops.archive(run.archive.as_deref(), &inputs.selected)?;
+                if run.archive.as_ref().is_some_and(|prior| prior != &path)
                     || run
                         .archive_sha256
                         .as_ref()
-                        .is_some_and(|hash| hash != &receipt.archive_sha256)
-                    || receipt.source_lineage.is_none()
+                        .is_some_and(|prior| prior != &digest)
                 {
                     return Err(plan::stale());
                 }
-                run.archive_sha256 = Some(receipt.archive_sha256);
+                run.archive_sha256 = Some(digest);
                 stage.artifacts = vec![path.clone()];
                 r.artifact("xcarchive", &path);
                 run.archive = Some(path);
             }
             BindQa => {
                 let candidate = run.candidate.as_deref().ok_or_else(plan::stale)?;
-                bound = Some(qa::bind(
-                    host,
-                    p,
-                    d,
-                    &mut Report::new("qa"),
+                ops.bind(
                     candidate,
                     run.archive.as_deref().ok_or_else(plan::stale)?,
-                )?);
+                    &inputs.qa,
+                )?;
                 let path = candidate.with_file_name("bound-candidate.json");
                 stage.artifacts = vec![path.clone()];
                 r.artifact("bound_qa_candidate", &path);
             }
-            Release => {
-                let evidence=args.qa_evidence.as_deref().ok_or_else(||Failed::blocked("qa_evidence_missing","Resume with independent --qa-evidence matching the bound candidate and exact release mode."))?;
-                let mut child = Report::new("release");
-                let mode = release::Mode::from_flags(true, run.scope.submit, false);
-                let result = release::execute(
-                    host,
-                    Some(project),
-                    run.archive.as_deref().ok_or_else(plan::stale)?,
-                    mode,
-                    Some((evidence, Some(bound.as_ref().ok_or_else(plan::stale)?))),
-                    &mut child,
-                    d,
-                );
-                run.ipa_sha256.clone_from(&child.result.ipa_sha256);
-                run.remote["upload_id"] = json!(child.result.upload_id);
-                run.remote["build_id"] = json!(child.result.build_id);
-                run.remote["review_id"] = json!(child.result.submission_id);
-                run.delivery = Some(
-                    if child.stage == "RELEASED" {
-                        "ASC_RELEASED_PUBLIC_UNVERIFIED"
-                    } else {
-                        child.stage
-                    }
-                    .into(),
-                );
-                r.result.release = Some(child.result);
-                if run.scope.submit
-                    && matches!(
-                        child.stage,
-                        "BUILD_ATTACHED"
-                            | "submission_requested"
-                            | "SUBMITTED"
-                            | "IN_REVIEW"
-                            | "APPROVED"
-                            | "DISTRIBUTING"
-                            | "RELEASED"
-                    )
-                {
-                    submission = Some(result)
-                } else {
-                    result?
-                }
-            }
-            Submit => submission.take().ok_or_else(plan::unresolved)??,
+            Release | Submit => release_stage(ops, step, args, run, r)?,
             DeliveryState => {
                 if run.delivery.is_none() {
                     return Err(plan::unresolved());
@@ -661,17 +992,15 @@ fn delivery(
 }
 fn perform(
     host: &BuildHost,
-    p: &AutomationProject,
+    root: &Path,
     d: Deadline,
     args: &Args,
     r: &mut Report<ResultFields>,
+    ops: &mut impl Operations,
 ) -> Outcome {
     let executing = args.remote.apply.execute;
-    let _project = executing.then(|| plan::lock(host, &p.root)).transpose()?;
+    let _project = executing.then(|| plan::lock(host, root)).transpose()?;
     let out = &mut r.result;
-    out.release_mode.clone_from(&p.spec.release.mode);
-    out.earliest_release_date
-        .clone_from(&p.spec.release.earliest_release_date);
     out.apple_may_publish_after_approval = out.release_mode.as_deref().map(|m| m != "manual");
     out.actions = vec![
         "Reconcile scoped setup changes",
@@ -699,14 +1028,15 @@ fn perform(
         let base = host
             .home
             .join("Library/Caches/biner/automation-v1")
-            .join(plan::hash(p.root.as_os_str().as_encoded_bytes()))
+            .join(plan::hash(root.as_os_str().as_encoded_bytes()))
             .join("runs");
         operation::owned_path(&host.home, &base, true).map_err(|_| plan::stale())?;
         let run = Run::load(&base, id)?;
-        if run.scope.inputs.root != p.root {
+        if run.scope.inputs.selected.root != root {
             return Err(plan::stale());
         }
         out.run_id = Some(id.clone());
+        out.delivery_state.clone_from(&run.delivery);
         Some(run)
     } else {
         None
@@ -714,7 +1044,7 @@ fn perform(
     let approved = if executing {
         Some(plan::approved::<Scope>(
             host,
-            &p.root,
+            root,
             Scope::command(args.submit),
             provided.unwrap(),
         )?)
@@ -724,7 +1054,21 @@ fn perform(
     if let (Some(saved), Some(scope)) = (&resume, &approved) {
         saved.check(scope, provided.unwrap())?;
     }
-    let proposal = proposal(host, p, d, executing || args.remote.auth, out)?;
+    if let Some(scope) = &approved {
+        if scope.submit != args.submit || scope.inputs.selected.root != root {
+            return Err(plan::stale());
+        }
+        if resume.is_none() {
+            let id = attempt_id(provided.ok_or_else(plan::stale)?);
+            if plan::dir(host, root, "runs")?.join(&id).try_exists()? {
+                let action = format!("Use the same authorization with --resume {id}.");
+                out.run_id = Some(id);
+                out.next_action = Some(action.clone());
+                return Err(Failed::blocked("ship_resume_required", action));
+            }
+        }
+    }
+    let proposal = proposal(ops, executing || args.remote.auth, resume.as_ref(), out)?;
     if !executing {
         r.status = "PLANNED";
         r.stage = "PLANNED";
@@ -739,7 +1083,7 @@ fn perform(
         {
             out.approval_digest = Some(plan::authorize(
                 host,
-                &p.root,
+                root,
                 Scope::command(false),
                 &scope,
                 None,
@@ -748,7 +1092,7 @@ fn perform(
             scope.submit = true;
             out.submit_approval_digest = Some(plan::authorize(
                 host,
-                &p.root,
+                root,
                 Scope::command(true),
                 &scope,
                 None,
@@ -770,50 +1114,63 @@ fn perform(
         out.approval_digest = Some(digest.into())
     }
     let current = proposal.ok_or_else(|| {
+        if let Some(saved) = &resume {
+            let pending = if out
+                .deploy
+                .as_ref()
+                .is_some_and(|web| web.state == "PENDING_DOMAIN")
+            {
+                Some((Deploy, "pending_domain"))
+            } else if out.metadata.as_ref().and_then(|store| store.blocked_reason)
+                == Some("metadata_processing")
+            {
+                Some((Metadata, "metadata_processing"))
+            } else {
+                None
+            };
+            if let Some((step, code)) = pending
+                && saved.stages[step as usize].started
+                && !out.stages[..step as usize]
+                    .iter()
+                    .any(|s| s.status == "BLOCKED")
+            {
+                let row = &mut out.stages[step as usize];
+                row.status = "PENDING".into();
+                row.reason = Some(code.into());
+                let action = format!(
+                    "Await verification, then repeat the same authorization with --resume {}.",
+                    saved.run_id
+                );
+                out.next_action = Some(action.clone());
+                return Failed::blocked(code, action);
+            }
+        }
         Failed::blocked(
             "ship_preflight",
             "Resolve the listed requirements before delivery.",
         )
     })?;
-    if current.inputs != scope.inputs || scope.submit != args.submit {
-        return Err(plan::stale());
+    let base = plan::dir(host, root, "runs")?;
+    let new = resume.is_none();
+    let mut run = resume.unwrap_or_else(|| Run::new(attempt_id(digest), scope, digest.into()));
+    run.reconcile(&current)?;
+    let dir = base.join(&run.run_id);
+    let file = dir.join("run.json");
+    if new {
+        // Publish the run and its first complete checkpoint together. A crash
+        // before this rename cannot consume an approval without a resume file.
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&base)?;
+        run.save(&tmp.path().join("run.json"))?;
+        fs::rename(tmp.path(), &dir)?;
+        fs::File::open(&base)?.sync_all()?;
+    } else {
+        run.save(&file)?;
     }
-    for (step, fresh, approved) in [
-        (Setup, &current.actions.setup, &scope.actions.setup),
-        (Deploy, &current.actions.deploy, &scope.actions.deploy),
-        (Metadata, &current.actions.metadata, &scope.actions.metadata),
-    ] {
-        if fresh.is_some()
-            && (fresh != approved
-                || resume
-                    .as_ref()
-                    .is_some_and(|run| run.stages[step as usize].verified_at.is_some()))
-        {
-            return Err(plan::stale());
-        }
-    }
-    let base = plan::dir(host, &p.root, "runs")?;
-    let mut run = match resume {
-        Some(existing) => existing,
-        None => {
-            let path = tempfile::Builder::new()
-                .prefix("run-")
-                .rand_bytes(20)
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(&base)?
-                .keep();
-            let id = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(plan::stale)?;
-            Run::new(id.into(), scope, digest.into())
-        }
-    };
-    let file = base.join(&run.run_id).join("run.json");
-    run.save(&file)?;
     out.run_id = Some(run.run_id.clone());
     r.artifact("ship_checkpoint", &file);
-    let outcome = delivery(host, p, d, args, r, &file, &mut run);
+    let outcome = delivery(ops, d, args, r, &file, &mut run);
     r.result.delivery_state = run.delivery;
     r.result.stages = run.stages;
     r.stage = if outcome.is_ok() {
@@ -821,13 +1178,16 @@ fn perform(
     } else {
         "stopped"
     };
-    r.result.next_action = Some(if outcome.is_ok() {
-        "Use status --auth to check the exact version; no public availability was inferred.".into()
-    } else {
-        format!(
-            "Resolve the failed gate, then repeat the same authorization with --resume {}.",
-            run.run_id
-        )
+    r.result.next_action = Some(match &outcome {
+        Ok(()) => {
+            "Use status --auth to check the exact version; no public availability was inferred."
+                .into()
+        }
+        Err(e) if e.code == "stale_plan" => e.message.clone(),
+        Err(e) => format!(
+            "{} Keep the same authorization and --resume {}.",
+            e.message, run.run_id
+        ),
     });
     outcome
 }
@@ -836,7 +1196,17 @@ pub(crate) fn run(args: Args) -> u8 {
         let host = plan::host()?;
         let p = config::automation(args.common.project.as_deref(), &host)?;
         r.project_path = Some(build::path_text(&p.root));
-        let result = perform(&host, &p, d, &args, r);
+        r.result.release_mode.clone_from(&p.spec.release.mode);
+        r.result
+            .earliest_release_date
+            .clone_from(&p.spec.release.earliest_release_date);
+        let mut ops = Native {
+            host: &host,
+            project: &p,
+            deadline: d,
+            bound: None,
+        };
+        let result = perform(&host, &p.root, d, &args, r, &mut ops);
         for step in &r.result.stages {
             r.text.push(format!(
                 "{:?}: {} ({}) {}",
@@ -883,7 +1253,7 @@ pub(crate) fn historical(
         let Ok(run) = Run::load(&runs, id) else {
             continue;
         };
-        let input = &run.scope.inputs;
+        let input = &run.scope.inputs.selected;
         if input.root == p.root
             && input.identity == identity
             && Some(input.team.as_str()) == p.team()
@@ -896,7 +1266,7 @@ pub(crate) fn historical(
             latest = Some(run)
         }
     }
-    Ok(latest.map(|run|json!({"origin":"local","freshness":"historical","observed_at":run.updated_at,"run_id":run.run_id,"state":run.delivery,"mode":run.scope.inputs.mode,"blocked_at":run.stages.iter().find(|s|matches!(s.status.as_str(),"BLOCKED"|"PENDING"|"FAIL")).map(|s|s.stage)})))
+    Ok(latest.map(|run|json!({"origin":"local","freshness":"historical","observed_at":run.updated_at,"run_id":run.run_id,"state":run.delivery,"mode":run.scope.inputs.selected.mode,"blocked_at":run.stages.iter().find(|s|matches!(s.status.as_str(),"BLOCKED"|"PENDING"|"FAIL")).map(|s|s.stage)})))
 }
 
 #[cfg(test)]

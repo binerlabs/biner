@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
+mod cli;
+pub(crate) use cli::session_status;
+
 pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
     inspect_target(p, d, false)
 }
@@ -372,15 +375,7 @@ impl Target {
         if get(&account)?["result"]["id"] != self.account {
             return Err(conflict());
         }
-        let z = get(&zone)?;
-        let z = &z["result"];
-        if z["id"] != self.zone_id
-            || z["account"]["id"] != self.account
-            || z["name"] != self.zone
-            || z["status"] != "active"
-        {
-            return Err(conflict());
-        }
+        self.check_zone(&get(&zone)?["result"])?;
         let mut state = State::default();
         let mut last = String::new();
         let mut total = None;
@@ -476,7 +471,14 @@ impl Target {
                 .split('/')
                 .next()
                 .unwrap_or("");
-            if route["script"] == *name || host.ends_with(pattern.trim_start_matches('*')) {
+            let pattern = pattern.trim_end_matches('.');
+            let overlaps = match pattern.strip_prefix('*') {
+                Some(suffix) => host
+                    .get(host.len().saturating_sub(suffix.len())..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix)),
+                None => pattern.eq_ignore_ascii_case(host),
+            };
+            if pattern.is_empty() || route["script"] == *name || overlaps {
                 return Err(conflict());
             }
         }
@@ -487,39 +489,13 @@ impl Target {
             }
             let deployments = get(&format!("{script}/deployments"))?;
             let active = &deployments["result"]["deployments"][0];
-            let [version] = active["versions"]
-                .as_array()
-                .ok_or_else(malformed)?
-                .as_slice()
-            else {
-                return Err(conflict());
-            };
-            if active["strategy"] != "percentage" || version["percentage"].as_f64() != Some(100.) {
-                return Err(conflict());
-            }
-            let deployment = active["id"]
-                .as_str()
-                .filter(|s| uuid(s))
-                .ok_or_else(malformed)?;
-            let version = version["version_id"]
-                .as_str()
-                .filter(|s| uuid(s))
-                .ok_or_else(malformed)?;
+            let (deployment, version) = deployment_version(active)?;
             let detail = get(&format!("{workers}/workers/{worker_id}/versions/{version}"))?;
             let detail = &detail["result"];
-            let assets = &detail["assets"]["config"];
-            if detail["id"] != version
-                || !detail["main_module"].is_null()
-                || !detail["bindings"]
-                    .as_array()
-                    .is_some_and(|v| v.iter().all(|b| b["type"] == "assets"))
-                || assets["html_handling"] != self.worker.assets.html_handling
-                || assets["not_found_handling"] != self.worker.assets.not_found_handling
-                || !matches!(assets["run_worker_first"], Value::Null | Value::Bool(false))
-                || !matches!(assets["base_path"].as_str(), None | Some("/"))
-            {
+            if !asset_bindings(&detail["bindings"]) {
                 return Err(conflict());
             }
+            self.check_assets(detail, version)?;
             state.deployment_id = Some(deployment.into());
             state.version_id = Some(version.into());
             state.message_sha256 = detail["annotations"]["workers/message"]
@@ -528,6 +504,59 @@ impl Target {
         }
         Ok(state)
     }
+
+    fn check_zone(&self, zone: &Value) -> Outcome<()> {
+        if zone["id"] != self.zone_id
+            || zone["account"]["id"] != self.account
+            || zone["name"] != self.zone
+            || zone["status"] != "active"
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    fn check_assets(&self, detail: &Value, version: &str) -> Outcome<()> {
+        let assets = &detail["assets"]["config"];
+        if detail["id"] != version
+            || !detail["main_module"].is_null()
+            || assets["html_handling"] != self.worker.assets.html_handling
+            || assets["not_found_handling"] != self.worker.assets.not_found_handling
+            || !matches!(assets["run_worker_first"], Value::Null | Value::Bool(false))
+            || !matches!(assets["base_path"].as_str(), None | Some("/"))
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+fn asset_bindings(bindings: &Value) -> bool {
+    bindings
+        .as_array()
+        .is_some_and(|v| v.iter().all(|b| b["type"] == "assets"))
+}
+
+fn deployment_version(active: &Value) -> Outcome<(&str, &str)> {
+    let [version] = active["versions"]
+        .as_array()
+        .ok_or_else(malformed)?
+        .as_slice()
+    else {
+        return Err(conflict());
+    };
+    if active["strategy"] != "percentage" || version["percentage"].as_f64() != Some(100.) {
+        return Err(conflict());
+    }
+    let deployment = active["id"]
+        .as_str()
+        .filter(|s| uuid(s))
+        .ok_or_else(malformed)?;
+    let version = version["version_id"]
+        .as_str()
+        .filter(|s| uuid(s))
+        .ok_or_else(malformed)?;
+    Ok((deployment, version))
 }
 
 fn complete_list(v: &Value) -> Outcome<&[Value]> {
@@ -594,7 +623,7 @@ mod tests {
 
     // Sanitized shapes from Cloudflare v4 Accounts/Get, Zones/Get, Workers/List,
     // Domains/List, Deployments/List and Versions/Get (cf 1.1.0 `schema workers`).
-    fn fixture() -> (Target, BTreeMap<String, Value>) {
+    pub(super) fn fixture() -> (Target, BTreeMap<String, Value>) {
         let target = Target {
             account: "a".repeat(32),
             zone_id: "b".repeat(32),
@@ -660,6 +689,24 @@ mod tests {
     }
 
     #[test]
+    fn route_hostnames_are_case_insensitive_and_label_scoped() {
+        let (target, mut responses) = fixture();
+        let path = format!("/zones/{}/workers/routes", target.zone_id);
+        for route in ["https://ORCHARD.example.org/*", "*.EXAMPLE.ORG/*", "*/*"] {
+            responses.insert(path.clone(), json!([{"pattern":route,"script":"other"}]));
+            assert_eq!(
+                observe(&target, &responses).unwrap_err().code,
+                "cloudflare_conflict"
+            );
+        }
+        responses.insert(
+            path,
+            json!([{"pattern":"chard.example.org/*","script":"other"}]),
+        );
+        assert!(observe(&target, &responses).unwrap().domain_id.is_some());
+    }
+
+    #[test]
     fn never_adopt_conflicting_resources_or_infer_absence_from_errors() {
         let (target, m) = fixture();
         for (selector, pointer, value) in [
@@ -672,6 +719,7 @@ mod tests {
             ),
             ("/versions/", "/id", json!("other")),
             ("/versions/", "/bindings", json!([{"type":"secret_text"}])),
+            ("/versions/", "/bindings", Value::Null),
             ("/subdomain", "/enabled", json!(true)),
         ] {
             let mut changed = m.clone();

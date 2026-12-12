@@ -6,7 +6,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -135,12 +134,12 @@ pub(crate) fn dir(host: &BuildHost, root: &Path, kind: &str) -> Outcome<PathBuf>
     build::directory(&out, 0o077)?;
     Ok(out)
 }
-pub(crate) fn lock(host: &BuildHost, root: &Path) -> Outcome<File> {
+pub(crate) fn lock(host: &BuildHost, root: &Path) -> Outcome<build::Lock> {
     Ok(build::exclusive_lock(
         &dir(host, root, "locks")?.join("project"),
     )?)
 }
-pub(crate) fn target_lock(host: &BuildHost, root: &Path, key: &str) -> Outcome<File> {
+pub(crate) fn target_lock(host: &BuildHost, root: &Path, key: &str) -> Outcome<build::Lock> {
     let locks = base(host, root)?.join("locks");
     build::directory(&locks, 0o077)?;
     Ok(build::exclusive_lock(&locks.join(hash(key.as_bytes())))?)

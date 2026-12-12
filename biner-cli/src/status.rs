@@ -20,6 +20,9 @@ pub(crate) struct Args {
     /// Include scoped fresh provider reads, without reconciliation or writes.
     #[arg(long)]
     auth: bool,
+    /// Use existing CLI sessions for scoped RevenueCat, Sentry, PostHog and Cloudflare reads only.
+    #[arg(long, requires = "auth")]
+    cli_session: bool,
     /// Inspect only this integration.
     #[arg(long, value_enum)]
     service: Option<Service>,
@@ -100,10 +103,7 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
     let app = asc.bind_app(&identity, p.asc_id().as_deref(), team, d)?;
     let (version, raw) = asc.version_observation(&app, &identity, d)?;
     let build = asc.builds(&app, &identity, d)?;
-    let upload = asc
-        .uploads(&app, &identity, d)?
-        .map(|id| asc.upload_state(&id, &identity, d))
-        .transpose()?;
+    let (upload, attempts) = asc.observed_upload(&app, &identity, build.as_ref(), d)?;
     let attached = version.attached.as_deref().is_some_and(|id| {
         build
             .as_ref()
@@ -190,11 +190,25 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
         .filter(|v| v.len() <= 64);
     Ok(Discovery {
         blockers,
-        evidence: json!({"app_id":app,"identity":identity,"version_id":version.id,"version_state":raw,"release_mode":version.release,"earliest_release_date":version.earliest_release_date,"attached_build":version.attached,"requested_build_attached":attached,"build":build.map(|b|json!({"id":b.id,"state":build_status(b.state)})),"upload":upload.map(|u|json!({"id":u.id,"state":build_status(u.state)})),"delivery_state":delivery,"storefront":public}),
+        evidence: json!({
+            "app_id":app, "identity":identity, "version_id":version.id, "version_state":raw,
+            "release_mode":version.release, "earliest_release_date":version.earliest_release_date,
+            "attached_build":version.attached, "requested_build_attached":attached,
+            "build":build.map(|b|json!({"id":b.id,"state":build_status(b.state)})),
+            "upload_attempt_count":attempts,
+            "upload":upload.map(|u|json!({"id":u.id,"state":build_status(u.state)})),
+            "delivery_state":delivery, "storefront":public
+        }),
         ..Default::default()
     })
 }
-fn observe(host: &BuildHost, p: &AutomationProject, s: Service, d: Deadline) -> Outcome<Discovery> {
+fn observe(
+    host: &BuildHost,
+    p: &AutomationProject,
+    s: Service,
+    d: Deadline,
+    cli_session: bool,
+) -> Outcome<Discovery> {
     if p.disabled(s) {
         return Err(Failed::blocked(
             "disabled",
@@ -203,6 +217,10 @@ fn observe(host: &BuildHost, p: &AutomationProject, s: Service, d: Deadline) -> 
     }
     match s {
         Service::Asc => apple(&mut Asc(Cli::verify_root(&p.root, d)?), p, d),
+        Service::RevenueCat if cli_session => providers::revenuecat::session_status(p, d),
+        Service::Sentry if cli_session => providers::sentry::session_status(p, d),
+        Service::PostHog if cli_session => providers::posthog::session_status(p, d),
+        Service::Cloudflare if cli_session => providers::cloudflare::session_status(p, d),
         Service::Cloudflare => providers::cloudflare::status(p, d),
         Service::OpenAso => {
             aso::readiness(host, d)?;
@@ -257,14 +275,24 @@ pub(crate) fn run(args: Args) -> u8 {
                 r.result.observations.push(old)
             }
             if args.auth {
-                row.origin = if s == Service::OpenAso {
+                let session = args.cli_session
+                    && matches!(
+                        s,
+                        Service::RevenueCat
+                            | Service::Sentry
+                            | Service::PostHog
+                            | Service::Cloudflare
+                    );
+                row.origin = if session {
+                    "cli_session"
+                } else if s == Service::OpenAso {
                     "local_mcp"
                 } else {
                     "authenticated"
                 };
                 row.freshness = "fresh";
                 row.evidence = Value::Null;
-                match observe(&host, &p, s, d) {
+                match observe(&host, &p, s, d, session) {
                     Ok(observed) => {
                         row.evidence = observed.evidence;
                         row.status = if observed.blockers.is_empty() && observed.changes.is_empty()

@@ -16,7 +16,7 @@ mod charts;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
-    posthog_events: Vec<String>,
+    pub(crate) posthog_events: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -29,6 +29,9 @@ pub(crate) struct Args {
     /// Read just this enabled service. Uses scoped credentials, never captures events.
     #[arg(long, value_enum)]
     service: Option<Provider>,
+    /// Use existing CLI sessions for RevenueCat, Sentry and PostHog reads. Apple auth is unchanged.
+    #[arg(long)]
+    cli_session: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
@@ -114,6 +117,7 @@ struct Fields {
 #[derive(Serialize)]
 struct Source {
     service: Provider,
+    origin: &'static str,
     observed_at_unix: u64,
     status: &'static str,
     metrics: Option<Vec<Metric>>,
@@ -319,6 +323,7 @@ fn collect(
     bundle: &str,
     w: &Window,
     d: Deadline,
+    cli_session: bool,
 ) -> Outcome<Vec<Metric>> {
     d.left()?;
     if !p.enabled(provider.service()) {
@@ -329,36 +334,50 @@ fn collect(
     }
     match provider {
         Provider::Asc => apple::collect(p, bundle, w, d),
-        Provider::Revenuecat => charts::collect(p, w, d),
+        Provider::Revenuecat => charts::collect(p, w, d, cli_session),
         Provider::Sentry => {
             let org = p.studio.sentry_org.as_deref().ok_or_else(scope)?;
             let slug = p.app.sentry_project_slug.as_deref().ok_or_else(scope)?;
-            let inspection = sentry::inspect(p, d)?;
-            verified(
-                &inspection.evidence,
-                Some(org),
-                config::scalar_text(p.app.sentry_project_id.as_ref()),
-            )?;
             errors(w, &format!("{org}/{slug}"), bundle, |args| {
-                sentry::read(p, args, d)
+                sentry::read(p, args, d, cli_session)
             })
         }
         Provider::Posthog => {
-            let inspection = posthog::inspect(p, d)?;
+            let inspection = if cli_session {
+                posthog::session_status(p, d)?
+            } else {
+                posthog::inspect(p, d)?
+            };
             verified(
                 &inspection.evidence,
                 p.app.posthog_org_id.as_deref(),
                 config::scalar_text(p.app.posthog_project_id.as_ref()),
             )?;
-            events(w, bundle, &p.spec.metrics.posthog_events, |body| {
-                posthog::query(p, body, d)
-            })
+            let mut metrics = events(w, bundle, &p.spec.metrics.posthog_events, |body| {
+                if cli_session {
+                    posthog::session_query(p, body, d)
+                } else {
+                    posthog::query(p, body, d)
+                }
+            })?;
+            if cli_session {
+                for metric in &mut metrics {
+                    metric.freshness =
+                        "CLI aggregate; cache freshness and ingestion delay unknown.";
+                }
+            }
+            Ok(metrics)
         }
     }
 }
 
 impl Source {
-    fn from_read(service: Provider, read: Outcome<Vec<Metric>>, window: &Window) -> Self {
+    fn from_read(
+        service: Provider,
+        read: Outcome<Vec<Metric>>,
+        window: &Window,
+        cli_session: bool,
+    ) -> Self {
         let (metrics, failure, status) = match read {
             Err(e) => {
                 let status = if e.blocked { "BLOCKED" } else { "FAIL" };
@@ -386,6 +405,11 @@ impl Source {
         };
         Self {
             service,
+            origin: if cli_session {
+                "cli_session"
+            } else {
+                "scoped_credential"
+            },
             observed_at_unix: operation::now(),
             status,
             metrics,
@@ -478,11 +502,12 @@ pub(crate) fn run(args: Args) -> u8 {
                 .service
                 .map_or_else(|| p.enabled(service.service()), |v| v == service)
             {
-                let result = collect(&p, service, bundle, &w, d);
+                let session = args.cli_session && service != Provider::Asc;
+                let result = collect(&p, service, bundle, &w, d, session);
                 report
                     .result
                     .sources
-                    .push(Source::from_read(service, result, &w));
+                    .push(Source::from_read(service, result, &w, session));
             }
         }
         report.result.requested_window = Some(w);
@@ -574,7 +599,7 @@ mod tests {
         report
             .result
             .sources
-            .push(Source::from_read(Provider::Posthog, Ok(rows), &w));
+            .push(Source::from_read(Provider::Posthog, Ok(rows), &w, false));
         summarize(&mut report).unwrap();
         assert!(report.result.partial);
     }

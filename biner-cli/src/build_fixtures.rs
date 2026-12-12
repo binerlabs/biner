@@ -10,6 +10,17 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[test]
+fn duplicate_descriptor_cannot_delay_reacquisition_after_owner_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project");
+    let owner = exclusive_lock(&path).unwrap_or_else(|_| panic!("first writer"));
+    let _inherited = owner.0.try_clone().unwrap();
+    assert!(matches!(exclusive_lock(&path), Err(CacheError::Busy)));
+    drop(owner);
+    assert!(exclusive_lock(&path).is_ok());
+}
+
 fn isolated_runtime_fixture(name: &str) -> bool {
     const MARKER: &str = "BINER_ISOLATED_RUNTIME_FIXTURE";
     if env::var(MARKER).as_deref() == Ok(name) {
@@ -450,6 +461,17 @@ esac"#,
     crate::operation::save_receipt(&visual,&json!({"schema_version":1,"source_lineage":format!("sha256:{}",proof["lineage"]["sha256"].as_str().unwrap()),"screens":comparisons})).unwrap();
     invoke(false, Some(&candidate), Some(&visual)).0.unwrap();
     invoke(false, Some(&candidate), None).0.unwrap();
+    let folder = candidate.parent().unwrap();
+    let moved = folder.with_file_name("run-another");
+    fs::rename(folder, &moved).unwrap();
+    assert_eq!(
+        invoke(false, Some(&moved.join("candidate.json")), None)
+            .0
+            .unwrap_err()
+            .code,
+        "qa_evidence_mismatch"
+    );
+    fs::rename(&moved, folder).unwrap();
     write(
         &f.root.join("App Sources/Edited.swift"),
         "let changed = true",

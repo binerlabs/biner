@@ -6,6 +6,20 @@ use std::{
     process::Command,
 };
 #[test]
+fn stored_sessions_are_never_implicit_or_available_to_write_commands() {
+    for cmd in [
+        "status", "setup", "ship", "deploy", "release", "metadata", "submit", "doctor",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_biner"))
+            .args([cmd, "--cli-session", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{cmd}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn setup_local_plan_is_read_only_and_auth_is_explicit() {
     let t = studio();
     let root = t.path().join("app");
@@ -29,6 +43,26 @@ fn qa_metadata_deploy_plans_never_boot_or_create_inputs() {
     }
     assert!(!root.join("website").exists());
     assert!(!root.join("biner.automation.toml").exists());
+}
+#[test]
+fn incomplete_qa_plan_still_exposes_paid_and_cloudkit_gates() {
+    let t = studio();
+    let root = t.path().join("app");
+    init(&root, "--execute", 0);
+    let file = root.join("biner.toml");
+    let mut config = fs::read_to_string(&file).unwrap();
+    config.push_str("revenuecat = true\ncloudkit = true\n");
+    fs::write(file, config).unwrap();
+    let plan = run(&root, "qa", &["--plan"], 0);
+    let fields = &plan["result"];
+    assert_eq!(fields["purchase_required"], true);
+    assert_eq!(fields["cloudkit_required"], true);
+    let blockers = fields["blockers"].as_array().unwrap();
+    for gate in ["journey", "purchase_mode", "CloudKit"] {
+        assert!(blockers.iter().any(|b| b.as_str().unwrap().contains(gate)));
+    }
+    assert_eq!(fields["built"], false);
+    assert!(fields["candidate"].is_null());
 }
 #[test]
 fn ship_local_plan_lists_dependencies_without_approval_or_artifacts() {

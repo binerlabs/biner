@@ -388,6 +388,10 @@ struct Data<T> {
     data: T,
     #[serde(default)]
     links: Value,
+    #[serde(default)]
+    errors: Value,
+    #[serde(default)]
+    meta: Value,
 }
 
 #[derive(Deserialize)]
@@ -441,7 +445,13 @@ impl<T: Transport> Asc<T> {
 
     fn list(&mut self, args: &[&str], deadline: Deadline) -> Outcome<Vec<Resource>> {
         let page: Data<Vec<Resource>> = self.parse(false, args, deadline)?;
-        if page.data.len() > 2000 || page.links["next"].as_str().is_some_and(|s| !s.is_empty()) {
+        if page.data.len() > 2000
+            || !page.errors.is_null()
+            || !page.links["next"].is_null() && page.links["next"] != ""
+            || page.meta["paging"]["total"]
+                .as_u64()
+                .is_some_and(|n| n != page.data.len() as u64)
+        {
             return Err(contract());
         }
         Ok(page.data)
@@ -487,8 +497,6 @@ impl<T: Transport> Asc<T> {
                 "list",
                 "--identifier",
                 bundle_id,
-                "--include",
-                "app",
                 "--paginate",
             ],
             d,
@@ -497,13 +505,19 @@ impl<T: Transport> Asc<T> {
             return Err(fail());
         };
         binding.id("bundleIds")?;
+        // Apple rejects include=app on bundleIds. Without a direct link, require
+        // a pinned numeric app and two unique, exact matches in the same account.
+        let linked = match binding.relationships.get("app") {
+            Some(_) => binding.relation("app", "apps")? == Some(app_id),
+            None => declared == Some(app_id),
+        };
         if binding.attributes["identifier"] != bundle_id
             || binding.attributes["seedId"] != team
             || !matches!(
                 binding.attributes["platform"].as_str(),
                 Some("IOS" | "UNIVERSAL")
             )
-            || binding.relation("app", "apps")? != Some(app_id)
+            || !linked
         {
             return Err(fail());
         }
@@ -637,13 +651,13 @@ impl<T: Transport> Asc<T> {
         }
     }
 
-    pub fn uploads(
+    fn upload_rows(
         &mut self,
         app: &str,
         identity: &Identity,
         d: Deadline,
-    ) -> Outcome<Option<String>> {
-        let rows = self.list(
+    ) -> Outcome<Vec<Resource>> {
+        self.list(
             &[
                 "builds",
                 "uploads",
@@ -659,12 +673,62 @@ impl<T: Transport> Asc<T> {
                 "--paginate",
             ],
             d,
-        )?;
-        match rows.as_slice() {
+        )
+    }
+
+    pub fn uploads(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        d: Deadline,
+    ) -> Outcome<Option<String>> {
+        match self.upload_rows(app, identity, d)?.as_slice() {
             [] => Ok(None),
             [item] => Ok(Some(upload_identity(item, identity)?.into())),
             _ => Err(contract()),
         }
+    }
+
+    // Status may observe a completed build alongside an abandoned upload slot.
+    // A release must still reject non-unique attempts, even with this evidence.
+    pub fn observed_upload(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        build: Option<&Build>,
+        d: Deadline,
+    ) -> Outcome<(Option<Upload>, usize)> {
+        let rows = self.upload_rows(app, identity, d)?;
+        let id = match rows.as_slice() {
+            [] => return Ok((None, 0)),
+            [item] => upload_identity(item, identity)?,
+            _ => {
+                let mut ids = std::collections::BTreeSet::new();
+                let mut complete = None;
+                for row in &rows {
+                    let id = upload_identity(row, identity)?;
+                    if !ids.insert(id) {
+                        return Err(contract());
+                    }
+                    match row.attributes["state"]["state"].as_str() {
+                        Some("COMPLETE") if complete.is_none() => complete = Some(id),
+                        Some("AWAITING_UPLOAD") if row.relation("build", "builds")?.is_none() => (),
+                        _ => return Err(contract()),
+                    }
+                }
+                complete.ok_or_else(contract)?
+            }
+        };
+        let upload = self.upload_state(id, identity, d)?;
+        if rows.len() > 1
+            && (upload.state != BuildState::Ready
+                || !build.is_some_and(|b| {
+                    b.state == BuildState::Ready && upload.build_id.as_ref() == Some(&b.id)
+                }))
+        {
+            return Err(contract());
+        }
+        Ok((Some(upload), rows.len()))
     }
 
     pub fn upload_state(&mut self, id: &str, identity: &Identity, d: Deadline) -> Outcome<Upload> {

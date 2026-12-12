@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs::File};
+use std::collections::BTreeSet;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -94,14 +94,14 @@ pub(crate) fn inspect(p: &AutomationProject, s: Service, d: Deadline) -> Outcome
         )),
     }
 }
-fn write(p: &AutomationProject, s: Service, c: &Change, d: Deadline) -> Outcome {
+fn write(p: &AutomationProject, s: Service, c: &Change, d: Deadline) -> Outcome<Option<String>> {
     d.left()?;
     match s {
-        Service::Asc => providers::apple::apply(p, c, d),
-        Service::CloudKit => providers::apple::apply_cloudkit(p, c, d),
+        Service::Asc => providers::apple::apply(p, c, d).map(Some),
+        Service::CloudKit => providers::apple::apply_cloudkit(p, c, d).map(Some),
         Service::RevenueCat => providers::revenuecat::apply(p, c, d),
-        Service::Sentry => providers::sentry::apply(p, c, d),
-        Service::PostHog => providers::posthog::apply(p, c, d),
+        Service::Sentry => providers::sentry::apply(p, c, d).map(Some),
+        Service::PostHog => providers::posthog::apply(p, c, d).map(Some),
         _ => Err(plan::stale()),
     }
 }
@@ -117,9 +117,6 @@ pub(crate) fn target(p: &AutomationProject, s: Service) -> String {
     };
     format!("{kind}:{}", id.unwrap_or_default())
 }
-fn required<'a>(value: Option<&'a str>, action: &'static str) -> Outcome<&'a str> {
-    value.ok_or_else(|| Failed::blocked("binding_missing", action))
-}
 fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
     if p.disabled(s) {
         return Err(Failed::blocked(
@@ -130,26 +127,8 @@ fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
     match s {
         Service::Asc | Service::CloudKit => providers::apple::local(p, s, d)?,
         Service::RevenueCat => providers::revenuecat::local(p)?,
-        Service::Sentry => {
-            required(p.studio.sentry_org.as_deref(), "Declare studio.sentry_org.")?;
-            required(
-                p.app.sentry_project_slug.as_deref(),
-                "Declare app.sentry_project_slug.",
-            )?;
-        }
-        Service::PostHog => {
-            required(
-                p.app.posthog_org_id.as_deref(),
-                "Declare app.posthog_org_id.",
-            )?;
-            required(
-                p.app
-                    .posthog_host_override
-                    .as_deref()
-                    .or(p.studio.posthog_host.as_deref()),
-                "Declare the approved PostHog host.",
-            )?;
-        }
+        Service::Sentry => providers::sentry::local(p)?,
+        Service::PostHog => providers::posthog::local(p)?,
         Service::Cloudflare => {
             providers::cloudflare::Target::resolve(p)?;
         }
@@ -173,6 +152,7 @@ pub(crate) fn fingerprint(p: &AutomationProject, d: Deadline, service: Service) 
     plan::digest(&(
         &p.spec.setup,
         &p.spec.release,
+        &p.explicit_bundle,
         files,
         p.team(),
         &p.studio.sentry_org,
@@ -187,31 +167,47 @@ fn remember(slot: &mut Option<Failed>, error: Failed) {
 }
 fn reconcile(
     action: &Change,
-    write_result: Outcome,
+    write_result: Outcome<Option<String>>,
     readback: Outcome<Discovery>,
 ) -> Outcome<Discovery> {
-    match readback {
-        Ok(observed)
-            if providers::apple::observed(action, &observed)
-                && (!action.kind.starts_with("revenuecat.")
-                    || providers::revenuecat::observed(action, &observed))
-                && !observed
-                    .changes
-                    .iter()
-                    .any(|c| c.target == action.target && c.kind == action.kind) =>
+    // A transport failure can hide a committed write. A denial, conflicting
+    // receipt or stale preflight cannot be turned into success by another writer.
+    let receipt = match write_result {
+        Ok(id) => id,
+        Err(e)
+            if matches!(
+                e.code,
+                "timeout"
+                    | "provider_transport"
+                    | "provider_http"
+                    | "asc_operation_unverified"
+                    | "revenuecat_operation_failed"
+                    | "sentry_command_failed"
+            ) =>
         {
-            Ok(observed)
+            None
         }
-        _ => Err(write_result
-            .err()
-            .filter(|e| {
-                matches!(
-                    e.code,
-                    "stale_plan" | "provider_access_denied" | "asc_access_denied"
-                )
-            })
-            .unwrap_or_else(plan::unresolved)),
+        Err(e) => return Err(e),
+    };
+    let fresh = readback.map_err(|_| plan::unresolved())?;
+    let id = receipt.as_deref();
+    let verified = match action.kind.as_str() {
+        "sentry.project.create" => providers::sentry::observed(action, &fresh, id),
+        "posthog.project.create" => providers::posthog::observed(action, &fresh, id),
+        kind if kind.starts_with("revenuecat.") => {
+            providers::revenuecat::observed(action, &fresh, id)
+        }
+        _ => providers::apple::observed(action, &fresh, id),
+    };
+    if !verified
+        || fresh
+            .changes
+            .iter()
+            .any(|c| c.target == action.target && c.kind == action.kind)
+    {
+        return Err(plan::unresolved());
     }
+    Ok(fresh)
 }
 fn execute(
     host: &BuildHost,
@@ -222,8 +218,9 @@ fn execute(
     fp: &str,
 ) -> Outcome {
     let approved = std::mem::take(&mut observation.actions);
+    let selected = p.explicit_bundle.as_deref().unwrap_or(&p.root);
     for change in approved {
-        let latest = config::automation(Some(&p.root), host)?;
+        let latest = config::automation(Some(selected), host)?;
         if fingerprint(&latest, d, s)? != fp || !inspect(&latest, s, d)?.changes.contains(&change) {
             return Err(plan::stale());
         }
@@ -231,6 +228,9 @@ fn execute(
         let pending = plan::intent(host, &p.root, &key, &change)?;
         let result = write(&latest, s, &change, d);
         let fresh = reconcile(&change, result, inspect(&latest, s, d))?;
+        if fingerprint(&config::automation(Some(selected), host)?, d, s)? != fp {
+            return Err(plan::stale());
+        }
         pending.finish(&fresh.evidence)?;
         observation.discover(fresh);
     }
@@ -271,7 +271,7 @@ pub(crate) fn perform(
     } else {
         "PLANNED"
     };
-    let mut locks = Vec::<File>::new();
+    let mut locks = Vec::new();
     if execute_now {
         let keys = services
             .iter()
@@ -394,12 +394,17 @@ mod tests {
     #[test]
     fn timeout_requires_exact_readback_without_retry() {
         let change = Change {
-            kind: "create".into(),
-            target: "app".into(),
+            kind: "register_bundle".into(),
+            target: "com.example.app".into(),
             before: Value::Null,
-            after: json!("name"),
+            after: json!({"team":"TEAM","name":"Example"}),
         };
         let timeout = || Failed::new("timeout", "timeout");
+        let found = || Discovery {
+            evidence: json!({"team":"TEAM","bundle":"com.example.app","registration_id":"REG1",
+                "registration_name_sha256":plan::hash(b"Example")}),
+            ..Default::default()
+        };
         let mut after = change.clone();
         after.before = json!("wrong");
         assert!(
@@ -408,21 +413,30 @@ mod tests {
                 Err(timeout()),
                 Ok(Discovery {
                     changes: vec![after],
-                    ..Default::default()
+                    ..found()
                 })
             )
             .is_err()
         );
         assert!(reconcile(&change, Err(timeout()), Err(timeout())).is_err());
-        let verified = reconcile(
-            &change,
-            Err(timeout()),
-            Ok(Discovery {
-                evidence: json!({"id":"verified"}),
-                ..Default::default()
-            }),
-        )
-        .unwrap();
-        assert_eq!(verified.evidence["id"], "verified");
+        assert!(reconcile(&change, Err(timeout()), Ok(Discovery::default())).is_err());
+        assert!(reconcile(&change, Ok(Some("REG2".into())), Ok(found())).is_err());
+        for code in ["provider_access_denied", "stale_plan", "asc_conflict"] {
+            let rejected = Failed::blocked(code, "Rejected");
+            assert_eq!(
+                reconcile(&change, Err(rejected), Ok(found()))
+                    .err()
+                    .unwrap()
+                    .code,
+                code
+            );
+        }
+        let verified = reconcile(&change, Err(timeout()), Ok(found())).unwrap();
+        assert_eq!(verified.evidence["registration_id"], "REG1");
+        let unknown = Change {
+            kind: "unknown".into(),
+            ..change
+        };
+        assert!(reconcile(&unknown, Err(timeout()), Ok(found())).is_err());
     }
 }
