@@ -385,11 +385,81 @@ fn dependency_error() -> Failed {
 }
 
 fn parse_json(root: &Path, file: &Path) -> Outcome<Value> {
-    serde_json::from_slice(&read(root, file, 4 * 1024 * 1024)?)
+    parse_package_json(&read(root, file, 4 * 1024 * 1024)?)
+}
+
+pub(crate) fn parse_package_json(bytes: &[u8]) -> Outcome<Value> {
+    serde_json::from_slice::<PackageJson>(bytes)
+        .map(|value| value.0)
         .map_err(|_| Failed::new("website_json", "Fix invalid website package metadata."))
 }
 
-fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
+// A duplicate key must not hide an alternate registry, pin, or build script.
+struct PackageJson(Value);
+
+impl<'de> Deserialize<'de> for PackageJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = PackageJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PackageJson, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((key, PackageJson(value))) =
+                    map.next_entry::<String, PackageJson>()?
+                {
+                    if out.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate object key"));
+                    }
+                }
+                Ok(PackageJson(Value::Object(out)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PackageJson, A::Error> {
+                let mut array = Vec::new();
+                while let Some(PackageJson(value)) = seq.next_element()? {
+                    array.push(value);
+                }
+                Ok(PackageJson(Value::Array(array)))
+            }
+            fn visit_bool<E: Error>(self, v: bool) -> Result<PackageJson, E> {
+                Ok(PackageJson(v.into()))
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> Result<PackageJson, E> {
+                Ok(PackageJson(v.into()))
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> Result<PackageJson, E> {
+                Ok(PackageJson(v.into()))
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> Result<PackageJson, E> {
+                Ok(PackageJson(v.into()))
+            }
+            fn visit_str<E: Error>(self, v: &str) -> Result<PackageJson, E> {
+                Ok(PackageJson(v.into()))
+            }
+            fn visit_unit<E: Error>(self) -> Result<PackageJson, E> {
+                Ok(PackageJson(Value::Null))
+            }
+        }
+        d.deserialize_any(Unique)
+    }
+}
+
+/// Check the attached site's declarations and npm lock without inspecting its
+/// installed modules or executing Node. Deploy adds those checks below.
+pub(crate) fn check_package_lock(
+    site: &Path,
+    d: Deadline,
+    mut load: impl FnMut(&Path) -> Outcome<Value>,
+) -> Outcome<(Value, Value)> {
+    let invalid = || {
+        Failed::new(
+            "website_lock_invalid",
+            "Reconcile package.json and its single npm v3 lock with the pinned Astro version and registry integrity.",
+        )
+    };
     for other in [
         "yarn.lock",
         "pnpm-lock.yaml",
@@ -398,18 +468,27 @@ fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
         "npm-shrinkwrap.json",
         "deno.lock",
     ] {
-        if site.join(other).try_exists()? {
-            return Err(dependency_error());
+        match site.join(other).symlink_metadata() {
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
     }
-    if !site.join("package-lock.json").try_exists()?
-        || !site.join("node_modules/.package-lock.json").try_exists()?
-    {
-        return Err(dependency_error());
+    d.left()?;
+    for name in ["package.json", "package-lock.json"] {
+        match site.join(name).symlink_metadata() {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Failed::blocked(
+                    "website_lock_missing",
+                    "Declare package.json and its npm v3 package-lock.json for the attached Astro site.",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    let package = parse_json(site, &site.join("package.json"))?;
-    let lock = parse_json(site, &site.join("package-lock.json"))?;
-    let installed = parse_json(site, &site.join("node_modules/.package-lock.json"))?;
+    let package = load(&site.join("package.json"))?;
+    let lock = load(&site.join("package-lock.json"))?;
     let root = &lock["packages"][""];
     if package["scripts"]["build"] != "astro build"
         || !package["workspaces"].is_null()
@@ -421,7 +500,13 @@ fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
                 .is_some_and(|v| v.starts_with("npm@"))
         || package["dependencies"]["astro"] != "7.5.0"
         || lock["lockfileVersion"] != 3
-        || installed["lockfileVersion"] != 3
+        || !root.is_object()
+        || lock["packages"]["node_modules/astro"]["version"] != "7.5.0"
+        || lock["packages"]["node_modules/astro"]["resolved"]
+            != "https://registry.npmjs.org/astro/-/astro-7.5.0.tgz"
+        || lock["packages"]["node_modules/astro"]
+            .get("name")
+            .is_some_and(|name| name != "astro")
         || [
             "dependencies",
             "devDependencies",
@@ -433,6 +518,79 @@ fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
         .iter()
         .any(|&k| package[k] != root[k])
     {
+        return Err(invalid());
+    }
+    let locked = lock["packages"].as_object().ok_or_else(invalid)?;
+    for (key, spec) in locked {
+        d.left()?;
+        if !key.is_empty() && !npm_pin(key, spec) {
+            return Err(invalid());
+        }
+    }
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let Some(declared) = package.get(field) else {
+            continue;
+        };
+        for (name, requirement) in declared.as_object().ok_or_else(invalid)? {
+            let requirement = requirement
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?;
+            d.left()?;
+            let actual = &lock["packages"][format!("node_modules/{name}")]["version"];
+            if !actual.is_string() || npm_version(requirement) && actual != requirement {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok((package, lock))
+}
+
+fn npm_pin(key: &str, spec: &Value) -> bool {
+    key.starts_with("node_modules/")
+        && !key.split('/').any(|s| matches!(s, "" | "." | ".."))
+        && spec["version"].as_str().is_some_and(npm_version)
+        && spec["resolved"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("https://registry.npmjs.org/"))
+            .is_some_and(|s| !s.is_empty())
+        && spec["integrity"].as_str().is_some_and(|s| {
+            s.strip_prefix("sha512-")
+                .and_then(|s| s.strip_suffix("=="))
+                .is_some_and(|s| {
+                    s.len() == 86
+                        && s.ends_with(['A', 'Q', 'g', 'w'])
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
+                })
+        })
+}
+
+fn npm_version(value: &str) -> bool {
+    let mut parts = value.splitn(2, ['-', '+']);
+    parts.next().and_then(version).is_some()
+        && parts.next().is_none_or(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        })
+}
+
+fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
+    if !site.join("node_modules/.package-lock.json").try_exists()? {
+        return Err(dependency_error());
+    }
+    let (package, lock) =
+        check_package_lock(site, d, |path| parse_json(site, path)).map_err(|e| {
+            if matches!(e.code, "website_lock_missing" | "website_lock_invalid") {
+                dependency_error()
+            } else {
+                e
+            }
+        })?;
+    let installed = parse_json(site, &site.join("node_modules/.package-lock.json"))?;
+    if installed["lockfileVersion"] != 3 {
         return Err(dependency_error());
     }
     let vendors = installed["packages"]
@@ -450,14 +608,7 @@ fn check_packages(site: &Path, deploy: bool, d: Deadline) -> Outcome<Value> {
     for (key, actual) in vendors {
         d.left()?;
         let spec = &lock["packages"][key];
-        if !key.starts_with("node_modules/")
-            || key.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || !spec["resolved"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("https://registry.npmjs.org/"))
-            || !spec["integrity"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("sha512-"))
+        if !npm_pin(key, spec)
             || actual["integrity"] != spec["integrity"]
             || actual["version"] != spec["version"]
             || actual["resolved"] != spec["resolved"]
@@ -1586,7 +1737,7 @@ mod tests {
         let entry = json!({
             "version": "7.5.0",
             "resolved": "https://registry.npmjs.org/astro/-/astro-7.5.0.tgz",
-            "integrity": "sha512-fixture"
+            "integrity": format!("sha512-{}==", "A".repeat(86))
         });
         let lock = json!({
             "lockfileVersion": 3,
@@ -1631,6 +1782,49 @@ mod tests {
         fs::write(site.join("package-lock.json"), lock.to_string()).unwrap();
         fs::write(astro.join("package.json"), r#"{"version":"7.5.1"}"#).unwrap();
         assert_eq!(local().unwrap_err().code, "website_dependencies");
+    }
+
+    #[test]
+    fn static_astro_lock_does_not_use_installed_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path();
+        let package = json!({
+            "scripts": {"build": "astro build"},
+            "dependencies": {"astro": "7.5.0"},
+        });
+        let mut lock = json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": package,
+                "node_modules/astro": {
+                    "version": "7.5.0",
+                    "resolved": "https://registry.npmjs.org/astro/-/astro-7.5.0.tgz",
+                    "integrity": format!("sha512-{}==", "A".repeat(86)),
+                }
+            }
+        });
+        let file = site.join("package-lock.json");
+        let inspect = || check_package_lock(site, deadline(), |path| parse_json(site, path));
+        fs::write(site.join("package.json"), package.to_string()).unwrap();
+        assert_eq!(inspect().unwrap_err().code, "website_lock_missing");
+        fs::write(&file, lock.to_string()).unwrap();
+        assert!(inspect().is_ok());
+        assert!(check_packages(site, false, deadline()).is_err());
+        assert!(!site.join("node_modules").exists());
+        let mut wrong_tarball = lock.clone();
+        wrong_tarball["packages"]["node_modules/astro"]["resolved"] =
+            json!("https://registry.npmjs.org/other/-/other-7.5.0.tgz");
+        fs::write(&file, wrong_tarball.to_string()).unwrap();
+        assert_eq!(inspect().unwrap_err().code, "website_lock_invalid");
+        lock["packages"]["node_modules/astro"]["integrity"] = json!("sha512-short");
+        fs::write(&file, lock.to_string()).unwrap();
+        assert_eq!(inspect().unwrap_err().code, "website_lock_invalid");
+        assert_eq!(
+            parse_package_json(br#"{"packages":{"astro":{"integrity":"one","integrity":"two"}}}"#)
+                .unwrap_err()
+                .code,
+            "website_json",
+        );
     }
 
     #[test]

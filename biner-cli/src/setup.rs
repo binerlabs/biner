@@ -18,6 +18,9 @@ pub(crate) struct Args {
     #[command(flatten)]
     remote: plan::Remote,
     /// Reconcile just one integration; dependencies are read-only.
+    /// With app.posthog_project_id, --plan --auth uses project:read and checks the Release SDK.
+    /// CloudKit reports ASC capability separately from container access and sync QA.
+    /// RevenueCat can check a declared current offering and Test Store mappings without writing them.
     #[arg(long,value_parser=["asc","revenuecat","sentry","posthog","cloudkit","cloudflare"])]
     service: Option<String>,
 }
@@ -50,7 +53,11 @@ impl Observation {
             observed_at: operation::now(),
         }
     }
-    fn fail(&mut self, e: &Failed) {
+    fn fail(&mut self, e: &mut Failed) {
+        if let Some(evidence) = e.partial_evidence.take() {
+            self.evidence = *evidence;
+            self.observed_at = operation::now();
+        }
         self.status = if e.blocked { "BLOCKED" } else { "FAIL" };
         self.reason = Some(e.code.into());
         self.next_action = Some(e.message.clone());
@@ -308,8 +315,8 @@ pub(crate) fn perform(
                 Ok(())
             }
         });
-        if let Err(e) = result {
-            row.fail(&e);
+        if let Err(mut e) = result {
+            row.fail(&mut e);
             remember(&mut failure, e)
         }
         fingerprints.push((name(s), fp));
@@ -343,9 +350,9 @@ pub(crate) fn perform(
     {
         if execute_now
             && (row.status == "PASS" || !row.actions.is_empty())
-            && let Err(e) = execute(host, p, s, d, row, fp.as_deref().ok_or_else(plan::stale)?)
+            && let Err(mut e) = execute(host, p, s, d, row, fp.as_deref().ok_or_else(plan::stale)?)
         {
-            row.fail(&e);
+            row.fail(&mut e);
             remember(&mut failure, e)
         }
         if execute_now && row.status == "BLOCKED" {

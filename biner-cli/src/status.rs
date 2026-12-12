@@ -13,22 +13,53 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Check {
+    /// Verify the declared RevenueCat catalog, not ASC, SDK credentials or purchases.
+    RevenuecatCatalog,
+    /// Check one App ID's container link with project ASC auth and ASC_WEB_APPLE_ID.
+    CloudkitAssociation,
+}
+
+impl Check {
+    fn label(self) -> &'static str {
+        match self {
+            Self::RevenuecatCatalog => "revenuecat-catalog",
+            Self::CloudkitAssociation => "cloudkit-association",
+        }
+    }
+
+    fn service(self) -> Service {
+        match self {
+            Self::RevenuecatCatalog => Service::RevenueCat,
+            Self::CloudkitAssociation => Service::CloudKit,
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
     common: Common,
     /// Include scoped fresh provider reads, without reconciliation or writes.
+    /// A pinned PostHog project needs project:read, not organization inventory access.
+    /// Check CloudKit evidence even when management access is blocked.
     #[arg(long)]
     auth: bool,
-    /// Use existing CLI sessions for scoped RevenueCat, Sentry, PostHog and Cloudflare reads only.
+    /// Use existing RevenueCat, Sentry, PostHog and Cloudflare sessions, or a specific --check.
     #[arg(long, requires = "auth")]
     cli_session: bool,
     /// Inspect only this integration.
     #[arg(long, value_enum)]
     service: Option<Service>,
+    /// Run only this scoped read via --auth --cli-session. A pass is not full setup readiness.
+    #[arg(long, value_enum, requires = "cli_session", conflicts_with = "service")]
+    check: Option<Check>,
 }
 #[derive(Default, Serialize)]
 struct Fields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<&'static str>,
     observations: Vec<Observation>,
     last_delivery: Option<Value>,
 }
@@ -100,17 +131,43 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
     let team = p
         .team()
         .ok_or_else(|| Failed::blocked("team_missing", "Declare the Apple team."))?;
-    let app = asc.bind_app(&identity, p.asc_id().as_deref(), team, d)?;
-    let (version, raw) = asc.version_observation(&app, &identity, d)?;
-    let build = asc.builds(&app, &identity, d)?;
-    let (upload, attempts) = asc.observed_upload(&app, &identity, build.as_ref(), d)?;
+    let country = p
+        .studio
+        .primary_research_storefront
+        .as_deref()
+        .unwrap_or("us");
+    apple_release(asc, &identity, p.asc_id().as_deref(), team, country, d)
+}
+
+fn apple_release<T: Transport>(
+    asc: &mut Asc<T>,
+    identity: &Identity,
+    app_id: Option<&str>,
+    team: &str,
+    country: &str,
+    d: Deadline,
+) -> Outcome<Discovery> {
+    let app = asc.bind_app(identity, app_id, team, d)?;
+    let (version, raw) = asc.version_observation(&app, identity, d)?;
+    let build = asc.builds(&app, identity, d)?;
+    let (upload, attempts) = asc.observed_upload(&app, identity, build.as_ref(), d)?;
     let attached = version.attached.as_deref().is_some_and(|id| {
         build
             .as_ref()
             .is_some_and(|b| b.id == id && b.state == BuildState::Ready)
     });
     let mut blockers = Vec::new();
-    if version.attached.is_some() && !attached {
+    if !attached
+        && (version.attached.is_some()
+            || matches!(
+                version.state,
+                VersionState::Submitted
+                    | VersionState::InReview
+                    | VersionState::Approved
+                    | VersionState::Distributing
+                    | VersionState::Released
+            ))
+    {
         blockers.push("The version attachment is not the verified requested build.".into())
     }
     if let Some(id) = upload.as_ref().and_then(|u| u.build_id.as_ref())
@@ -118,14 +175,9 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
     {
         blockers.push("Reconcile the upload and exact build relationship.".into())
     }
-    let country = p
-        .studio
-        .primary_research_storefront
-        .as_deref()
-        .unwrap_or("us");
     let mut public = None;
     let delivery = match version.state {
-        VersionState::Released if !attached || !blockers.is_empty() => {
+        VersionState::Released if !blockers.is_empty() => {
             blockers.push("Confirm the exact released version's build relationship before checking public availability.".into());
             "UNKNOWN"
         }
@@ -144,15 +196,16 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
                 d,
             );
             public = Some(
-                json!({"origin":"public","country":country,"observed_at":operation::now(),"matches":viewed.as_ref().ok().map(|row|public_match(row,&app,&identity,country))}),
+                json!({"origin":"public","country":country,"observed_at":operation::now(),"matches":viewed.as_ref().ok().map(|row|public_match(row,&app,identity,country))}),
             );
-            if viewed.is_ok_and(|row| public_match(&row, &app, &identity, country)) {
+            if viewed.is_ok_and(|row| public_match(&row, &app, identity, country)) {
                 "PUBLICLY_AVAILABLE"
             } else {
                 blockers.push("The selected public storefront did not confirm this exact app, bundle and version.".into());
                 "UNKNOWN"
             }
         }
+        _ if !blockers.is_empty() => "UNKNOWN",
         VersionState::InReview => "IN_REVIEW",
         VersionState::Approved => "APPROVED",
         VersionState::Submitted => "SUBMITTED",
@@ -202,19 +255,14 @@ fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> 
         ..Default::default()
     })
 }
-fn observe(
+pub(crate) fn observe(
     host: &BuildHost,
     p: &AutomationProject,
     s: Service,
     d: Deadline,
     cli_session: bool,
 ) -> Outcome<Discovery> {
-    if p.disabled(s) {
-        return Err(Failed::blocked(
-            "disabled",
-            "The integration is disabled. Reconcile app policy before requesting scoped reads.",
-        ));
-    }
+    require_enabled(p, s)?;
     match s {
         Service::Asc => apple(&mut Asc(Cli::verify_root(&p.root, d)?), p, d),
         Service::RevenueCat if cli_session => providers::revenuecat::session_status(p, d),
@@ -232,6 +280,16 @@ fn observe(
         _ => setup::inspect(p, s, d),
     }
 }
+fn require_enabled(p: &AutomationProject, s: Service) -> Outcome {
+    if p.disabled(s) {
+        return Err(Failed::blocked(
+            "disabled",
+            "The integration is disabled. Reconcile app policy before requesting scoped reads.",
+        ));
+    }
+    Ok(())
+}
+
 fn cache(host: &BuildHost, p: &AutomationProject) -> Option<PathBuf> {
     let base = build::existing_cache(&host.home, &p.root).ok()??;
     let project = base
@@ -245,17 +303,23 @@ pub(crate) fn run(args: Args) -> u8 {
         let host = plan::host()?;
         let p = config::automation(args.common.project.as_deref(), &host)?;
         r.project_path = Some(build::path_text(&p.root));
-        let base = cache(&host, &p);
+        r.result.check = args.check.map(Check::label);
+        let selected = args.check.map(Check::service).or(args.service);
+        let base = if args.check.is_none() {
+            cache(&host, &p)
+        } else {
+            None
+        };
         let mut failure: Option<Failed> = None;
-        if args.service.is_none_or(|s| s == Service::Asc)
+        if selected.is_none_or(|s| s == Service::Asc)
             && let Some(base) = &base
         {
             r.result.last_delivery = crate::ship::historical(&p, base, d)?;
         }
-        for s in Service::ALL.into_iter().filter(|s| {
-            args.service
-                .map_or_else(|| p.enabled(*s), |selected| selected == *s)
-        }) {
+        for s in Service::ALL
+            .into_iter()
+            .filter(|s| selected.map_or_else(|| p.enabled(*s), |selected| selected == *s))
+        {
             d.left()?;
             let mut row = Observation {
                 service: setup::name(s),
@@ -283,7 +347,7 @@ pub(crate) fn run(args: Args) -> u8 {
                             | Service::PostHog
                             | Service::Cloudflare
                     );
-                row.origin = if session {
+                row.origin = if session || args.check.is_some() {
                     "cli_session"
                 } else if s == Service::OpenAso {
                     "local_mcp"
@@ -292,7 +356,14 @@ pub(crate) fn run(args: Args) -> u8 {
                 };
                 row.freshness = "fresh";
                 row.evidence = Value::Null;
-                match observe(&host, &p, s, d, session) {
+                let observation = match args.check {
+                    Some(check) => require_enabled(&p, s).and_then(|()| match check {
+                        Check::RevenuecatCatalog => providers::revenuecat::session_catalog(&p, d),
+                        Check::CloudkitAssociation => providers::apple::cloudkit_association(&p, d),
+                    }),
+                    None => observe(&host, &p, s, d, session),
+                };
+                match observation {
                     Ok(observed) => {
                         row.evidence = observed.evidence;
                         row.status = if observed.blockers.is_empty() && observed.changes.is_empty()
@@ -310,9 +381,13 @@ pub(crate) fn run(args: Args) -> u8 {
                             row.reason.clone()
                         };
                     }
-                    Err(e) => {
+                    Err(mut e) => {
                         row.status = if e.blocked { "BLOCKED" } else { "FAIL" };
-                        row.freshness = "unavailable";
+                        if let Some(evidence) = e.partial_evidence.take() {
+                            row.evidence = *evidence;
+                        } else {
+                            row.freshness = "unavailable";
+                        }
                         row.reason = Some(e.code.into());
                         row.next_action = Some(e.message.clone());
                         if failure.as_ref().is_none_or(|old| old.blocked && !e.blocked) {
@@ -324,7 +399,7 @@ pub(crate) fn run(args: Args) -> u8 {
             }
             r.text.push(format!(
                 "{}: {} ({}) {}",
-                row.service,
+                r.result.check.unwrap_or(row.service),
                 row.status,
                 row.origin,
                 row.next_action.as_deref().unwrap_or_default()
@@ -338,6 +413,96 @@ pub(crate) fn run(args: Args) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::release_asc::Response;
+    use std::{
+        collections::VecDeque,
+        ffi::OsStr,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn review_and_public_delivery_require_the_requested_build_attachment() {
+        struct Fixture(VecDeque<(&'static str, Value)>);
+
+        impl Transport for Fixture {
+            fn call(&mut self, mutate: bool, args: &[&OsStr], _: Deadline) -> Outcome<Response> {
+                assert!(!mutate);
+                let (command, reply) = self.0.pop_front().expect("unexpected ASC read");
+                assert_eq!(args[0], command);
+                Ok(Response {
+                    code: 0,
+                    stdout: serde_json::to_vec(&reply).unwrap(),
+                    stderr: vec![],
+                })
+            }
+        }
+
+        let identity = Identity {
+            bundle_id: "org.example.app".into(),
+            version: "1.2".into(),
+            build_number: "2".into(),
+            platform: crate::archive::Platform::Ios,
+        };
+        for (raw, attached, public_country, expected) in [
+            ("IN_REVIEW", Some("other"), None, "UNKNOWN"),
+            ("PENDING_DEVELOPER_RELEASE", None, None, "UNKNOWN"),
+            ("IN_REVIEW", Some("requested"), None, "IN_REVIEW"),
+            ("READY_FOR_DISTRIBUTION", Some("other"), None, "UNKNOWN"),
+            (
+                "READY_FOR_DISTRIBUTION",
+                Some("requested"),
+                Some("US"),
+                "UNKNOWN",
+            ),
+            (
+                "READY_FOR_DISTRIBUTION",
+                Some("requested"),
+                Some("GB"),
+                "PUBLICLY_AVAILABLE",
+            ),
+        ] {
+            let mut asc = Asc(Fixture(VecDeque::from([
+                (
+                    "apps",
+                    json!({"data":[{"type":"apps","id":"123","attributes":{"bundleId":identity.bundle_id}}]}),
+                ),
+                (
+                    "bundle-ids",
+                    json!({"data":[{"type":"bundleIds","id":"bundle","attributes":{"identifier":identity.bundle_id,"seedId":"TEAM","platform":"IOS"}}]}),
+                ),
+                (
+                    "versions",
+                    json!({"data":[{"type":"appStoreVersions","id":"version","attributes":{"versionString":"1.2","platform":"IOS","appVersionState":raw,"releaseType":"MANUAL"},"relationships":{"app":{"data":{"type":"apps","id":"123"}}}}]}),
+                ),
+                (
+                    "api",
+                    json!({"data": attached.map(|id| json!({"type":"builds","id":id}))}),
+                ),
+                (
+                    "builds",
+                    json!({"data":[{"type":"builds","id":"requested","attributes":{"version":"2","processingState":"VALID","expired":false}}]}),
+                ),
+                ("builds", json!({"data":[]})),
+            ])));
+            if let Some(country) = public_country {
+                asc.0.0.push_back(("apps", json!({"appId":123,"version":"1.2","country":country,"bundleId":identity.bundle_id})));
+            }
+            let observation = apple_release(
+                &mut asc,
+                &identity,
+                Some("123"),
+                "TEAM",
+                "gb",
+                Deadline(Instant::now() + Duration::from_secs(5)),
+            )
+            .unwrap();
+            assert_eq!(observation.evidence["version_state"], raw);
+            assert_eq!(observation.evidence["delivery_state"], expected);
+            assert_eq!(observation.blockers.is_empty(), expected != "UNKNOWN");
+            assert!(asc.0.0.is_empty());
+        }
+    }
+
     #[test]
     fn public_availability_requires_exact_storefront_bundle_app_and_version() {
         let identity = Identity {

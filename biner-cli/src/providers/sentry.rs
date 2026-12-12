@@ -24,7 +24,7 @@ const HOME_GUARD: &str = r#"(version 1) (allow default)
 fn unsupported() -> Failed {
     Failed::blocked(
         "unsupported_capability",
-        "Use the trusted standalone Sentry CLI 4.7.0 outside the project on PATH.",
+        "The version check failed. Use standalone sentry 4.7.0, not sentry-cli.",
     )
 }
 
@@ -129,11 +129,12 @@ struct Cli {
 
 impl Cli {
     fn new(root: &Path, d: Deadline) -> Outcome<Self> {
-        let executable = process::Tools::new(Some(root))
-            .resolve("sentry")
-            .filter(|p| release_asc::trusted(p))
-            .map(Path::to_owned)
-            .ok_or_else(unsupported)?;
+        let executable = release_asc::trusted_tool(
+            &mut process::Tools::new(Some(root)),
+            "sentry",
+            "unsupported_capability",
+        )?
+        .to_owned();
         let private = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")?;
@@ -866,12 +867,13 @@ fi
             executable,
             token: "secret-sentinel".into(),
         };
-        let d = Deadline(std::time::Instant::now() + Duration::from_secs(5));
+        // These independent process fixtures test scoping and redaction, not latency.
+        let deadline = || Deadline(std::time::Instant::now() + Duration::from_secs(30));
         let org = cli
             .call(
                 &target(),
                 &["org", "view", "studio", "--fresh", "--json"],
-                d,
+                deadline(),
             )
             .unwrap();
         assert_eq!(org["slug"], "studio");
@@ -879,7 +881,7 @@ fi
             .call(
                 &target(),
                 &["project", "view", "studio/reader", "--fresh", "--json"],
-                d,
+                deadline(),
             )
             .unwrap_err();
         assert_eq!(denied.code, "provider_access_denied");

@@ -26,9 +26,60 @@ command -v biner
 biner --version
 ```
 
+### Compatibility and later owner-approved updates
+
+Observed locally: macOS 26.6.1 (arm64), rustc/Cargo 1.100.1, Xcode 27.2, XcodeGen 2.46.0, Node 24.14.0, npm 11.9.0. Project generation was exercised, not simulator launch or Astro execution. The supported local target remains a pinned iPhone 17 on an installed runtime, one booted simulator at a time. Provider versions in the setup, observation and research sections are adapter contracts, not live validation. In particular, session `cf` 1.0.0-beta.26 and deployment `cf` 1.1.0 are distinct.
+
+For a **separately approved replacement** only, stop competing writers and use a trusted, canonical, owner-controlled directory. Set `DEST` to the absolute existing binary, `CANDIDATE` to the approved absolute executable, `EXPECTED` to its independently verified SHA-256 and `VERSION` to its approved package version. Run this in a fresh Bash shell on macOS. A successful update keeps a distinct `.previous` backup. Never overwrite an existing backup. For later manual recovery verify the saved old digest and use that backup as the candidate with a fresh backup location.
+
+```bash
+# Local replacement rehearsal
+set -eu
+umask 077
+dir=${DEST%/*}
+backup=$DEST.previous
+test "$dir" = "$(cd -P "$dir" && pwd -P)"
+test -O "$dir" && test -d "$dir" || exit 1
+(( (8#$(stat -f %Lp "$dir") & 0022) == 0 )) || exit 1
+owned() {
+  [[ -f $1 && ! -L $1 && -O $1 && -x $1 ]] &&
+    [[ $(stat -f %l "$1") = 1 ]] &&
+    (( (8#$(stat -f %Lp "$1") & 0022) == 0 ))
+}
+sha() { shasum -a 256 < "$1" | awk '{print $1}'; }
+verify() { owned "$1" && [[ $(sha "$1") = "$EXPECTED" && $("$1" --version) = "biner $VERSION" ]]; }
+owned "$DEST" || exit 1
+owned "$CANDIDATE" || exit 1
+[[ ! -e $backup && ! -L $backup ]] || exit 1
+old=$(sha "$DEST")
+printf 'Keep old SHA-256: %s\n' "$old"
+stage=$(mktemp -d "$dir/.biner-update.XXXXXXXX")
+install -m 0700 "$CANDIDATE" "$stage/new"
+verify "$stage/new" || exit 1
+cp -p "$DEST" "$stage/old"
+[[ $(sha "$stage/old") = "$old" ]] || exit 1
+ln "$stage/old" "$backup"
+unlink "$stage/old"
+owned "$backup" && [[ $(sha "$backup") = "$old" ]] || exit 1
+owned "$DEST" && [[ $(sha "$DEST") = "$old" ]] || exit 1
+mv -f "$stage/new" "$DEST"
+if ! verify "$DEST"; then
+  owned "$DEST" && [[ $(sha "$DEST") = "$EXPECTED" ]] || exit 1
+  cp -p "$backup" "$stage/restore"
+  [[ $(sha "$stage/restore") = "$old" ]] || exit 1
+  mv -f "$stage/restore" "$DEST"
+  [[ $(sha "$DEST") = "$old" ]] || exit 1
+  echo 'Verification failed; restored the previous binary.' >&2
+  exit 1
+fi
+rmdir "$stage"
+```
+
+If the destination changed independently, stop and inspect the private backup and staging files instead of overwriting it. Never use this process to infer release authority. A merge is not a release: only after separate approval read `Cargo.toml` at the exact approved commit and run `gh release create v<version> --target <commit-sha> --notes-file <approved-notes>` with that package version. No app tags or delivery are involved.
+
 ## Plans and approvals
 
-The ten automation commands share `--project PATH`, `--timeout SECONDS` (1–3600, default 900) and `--json`. Select an app explicitly or run inside its checkout. A runtime JSON response is one v1 object followed by LF. Inspect `status`, `stage`, `result`, `artifacts` and `failure`. Exit 0 means the requested operation completed, including a `PLANNED` report with blockers. It does not mean every item passed. Exit 1 indicates invalid input data, execution or verification failure; 2 is command syntax (stderr only); 3 means a required prerequisite, approval or observation is missing. Stop dependent work on pending, failed, blocked or untested required checks. See the separate doctor and build formats below.
+Automation commands share `--project PATH`, `--timeout SECONDS` (1–3600, default 900) and `--json`. Select an app explicitly or run inside its checkout unless the command requires an explicit root or a studio. A runtime JSON response is one v1 object followed by LF. Inspect `status`, `stage`, `result`, `artifacts` and `failure`. Exit 0 means the requested operation completed, including a `PLANNED` report with blockers. It does not mean every item passed. Exit 1 indicates invalid input data, execution or verification failure; 2 is command syntax (stderr only); 3 means a required prerequisite, approval or observation is missing. Stop dependent work on pending, failed, blocked or untested required checks. See the separate doctor and build formats below.
 
 - `init`, `setup`, `metadata`, `deploy`, `ship`, `clean` and `aso --track` default to planning. `qa` runs local tests unless `--plan` is specified. `status` defaults to local observations. `metrics` and ordinary `aso` research explicitly request reads.
 - Local plans do not bootstrap manifests, sign, run app or site code, or contact accounts. For a remote diff, use `--plan --auth`. Scoped reads may persist private approval plans and acquire local locks. Never derive consent from a plan, a project file or context. Inspect targets, changes and release mode before selecting a digest. Keep the same flags, project and inputs when switching to `--execute --approve SHA256`. An unchanged resource needs no change authorization. `init --execute` authorizes missing local paths only. `ship` always needs its own approved digest.
@@ -60,7 +111,21 @@ Setup covers enabled integrations, or one `--service` from the table below excep
 | `cloudflare` v4, cf 1.1.0 | Routing verification, static assets Worker via deploy, HTTPS checks | No shared Worker, arbitrary bindings, domain takeover or DNS repair. |
 | `openaso` MCP 0.7.0 | Research and separately approved additions to existing tracking | No automatic tracking, app creation, linking or forced refresh. |
 
+### `scaffold` — new local infrastructure only
+
+```sh
+biner scaffold --project "$APP" --name Orchard --slug orchard --bundle-id org.example.orchard \
+  --template-version 1 --deployment-target 17.0 --marketing-version 1.1.0 --build 41 \
+  --no-integrations --workflow-source "$RULES" --astro --plan --json
+```
+
+Review paths, hashes and identity, then replace `--plan` (default) with `--execute`. Instead of `--no-integrations`, repeat `--integration SERVICE` for the approved set. Use a new destination or a matching `init` root under a v1 studio. Approved rules and workflow files come from the studio or optional `--workflow-source` at the policy-relative paths. Keep them outside generated source, test, configuration, website and Xcode bundle directories. The first file, `biner.scaffold.json`, binds the exact template for interrupted runs. Rerun **before** adding or editing files or generating Xcode output. Existing content is never replaced.
+
+Run `xcodegen generate` separately in the app. The empty SwiftUI app and identity/launch tests do not prove product behavior. RevenueCat, PostHog, Sentry and CloudKit protocols are unconnected; other integrations are intent only. Optional `--astro` supplies a static title, Astro 7.5.0 and Node >=22.23.4, not a production site. Prepare approved dependencies and the lock separately. No code generation tools, installers, Git or accounts are invoked by scaffold.
+
 ## Build usage
+
+For an approved Debug build **and** launch use `biner run --project "$APP" --json` once, not `build` then `run --no-build`. `result.build` records the scheme, configuration, `passed`, Xcode exit code and diagnostic counts independently of installation and launch. It is null when no compile was attempted. Check the overall status, `stage`, `installed` and `launched` separately. If incremental output omits the product path, the settings lookup uses the same DerivedData without updating packages or resolving different versions. Compilation itself retains Xcode's normal resolution. Use `build` alone for compile-only work.
 
 ```sh
 biner build --help
@@ -149,6 +214,18 @@ The six commands above emit one compact JSON object and LF on stdout with `--jso
 `run` returns build disposition, role, product path, bundle, install/launch observations and PID. `test` returns kind, plan, native exit, counts (`passed`, `failed`, `skipped`, `expected_failures`), cases, failure snippets, source locations and attachment identifiers when available. `logs` returns timestamps, severity, category, messages, source coverage and attributed crash summaries. `screenshot` returns path, width, height, Unix capture time and `foreground_verified: false`. `archive` returns iOS identity, signing class and archive/IPA digests. `release` returns intended/observed actions, verified artifact identity/digests, QA and remote evidence flags, existing release mode, and bounded ASC readiness check IDs.
 
 Private artifacts are under the effective account's `~/Library/Caches/biner/`: `build-v1/` for Debug DerivedData, product receipts, raw build/test logs and XCResults; `screen-*` for default screenshots; `release-v1/attempt-*` for distribution logs, archives, export options, IPAs and the archive receipt; `release-v1/reconcile/` for release locks and receipts. Do not copy raw receipts or artifacts into shared reports. Biner does not purge them automatically.
+
+### `version` — local app versions, not the CLI version
+
+```sh
+biner version --project "$APP" --show --json
+biner version --project "$APP" --set 1.2.0 --build 42 --plan --json
+biner version --project "$APP" --set 1.2.0 --build 42 --execute --approve "$DIGEST" --json
+```
+
+`--show` inspects the selected generated project, generator, XCConfig and `[release]` without checking out, generating or building anything. `write_eligible` is a static source check only. For changes, use one shared literal `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` pair included by both Debug and Release, with matching literal strings in `biner.automation.toml`. Both numbers are explicit (one to three numeric components). Direct PBX or YAML settings, dynamic inputs and conflicts are not editable. Generation alone does not verify effective archive settings.
+
+Plan by default. Keep a clean committed app checkout with both files tracked. Review the exact file changes and approve only that digest. A matching configured local app tag, unsafe delivery evidence or known build reuse blocks preparation. Absence of local evidence does not prove a build unused remotely. An unchanged request needs no digest. On `version_recovery_required`, stop writers and keep the private `automation-v1/<root-hash>/version` originals and `pending.json`; compare hashes before manual recovery and verify both declarations before clearing a resolved marker. Never force recovery over an intervening edit. There is no upload, tagging or CLI upgrade; `biner --version` still prints the package version.
 
 ### Release authorization and evidence
 
@@ -261,6 +338,14 @@ Doctor and build enforce config ownership, typed v1 policy, Xcode target and ava
 
 ### Migration and initialization
 
+```sh
+biner config validate --project "$APP" --json
+biner config show --project "$APP" --json
+biner config migrate --project "$APP" --plan --json
+```
+
+These commands never initialize files or contact providers. Select an app or the studio directory, never a private machine file. `show` reports identity, selected settings and binding or prerequisite presence, not credential values or account identifiers. Missing app identity blocks validation; provider readiness warnings are separate from schema errors. For a legacy integration-only file, `migrate --plan` proposes just the v1 header after testing it against the studio policy and existing pins. A v1 plan has no changes. There is no migration execution flag.
+
 Doctor and build can atomically create only a missing **app** `biner.toml` without overwriting an existing entry: versioned under a marked studio, integration-only otherwise. Environment doctor creates nothing. The CLI never generates studio or machine config.
 
 An unversioned `[integrations]`-only app keeps the bounded legacy fenced-YAML reader. A versioned app never falls back to YAML. For a staged migration, it accepts only temporarily identical populated legacy fields; unknown populated fields or conflicting declarations fail. Record `studio_directory` as derived and `historical_asc_cli_version` as historical; neither is a runtime setting. Keep a private rollback copy, validate both commands against the new config with legacy declarations still in place, then remove the entire block and revalidate. To roll back, restore the backed-up app manifest and rules/workflow as a set. Remove the legacy reader and integration-only initialization once remaining projects have migrated.
@@ -270,6 +355,8 @@ An unversioned `[integrations]`-only app keeps the bounded legacy fenced-YAML re
 With `openaso = true`, doctor verifies that the [Byteform OpenASO](https://openaso.byteform.co/mcp) desktop app answers an MCP initialization request on `127.0.0.1`. Keep the app open with its MCP server enabled. Doctor uses the port saved in OpenASO's settings, or `2776` by default, and requires `curl` on `PATH`. This check does not need `--auth` or an OMP registration and does not call MCP tools.
 
 ### Authentication
+
+For `project.local_config: UNKNOWN`, distinguish a missing or unsafe base path, a base file unavailable from Git `HEAD`, and unsupported include syntax. Doctor inspects the committed base, not an uncommitted working copy. Check Git access and the reviewed non-secret base before changing syntax. Never commit a private override to make this check pass.
 
 Without `--auth`, doctor does not perform service API reads or open credential files. Project credential checks inspect only presence, ownership and permissions; no files are sourced and no ignored XCConfig values are read. `--auth` adds the following guarded reads only for the exact supported CLI versions:
 
@@ -336,6 +423,12 @@ cloudkit_schema = "CloudKit/approved.ckdb"
 - **CloudKit:** declare `app.cloudkit_container_id`, use a literal Release target entitlement file with CloudKit and that container, and provide `CLOUDKIT_MANAGEMENT_TOKEN` only for management reads. The only write is adding `ICLOUD` to the verified registration when explicitly enabled. The selected team must own the container. An active iOS development or App Store profile for the chosen environment must explicitly allow this app and container; setup inspects its entitlement allowlist, not the signed app. The approved `.ckdb` is validated against **development** and compared byte-for-byte to an export from `development` or `production`. A mismatch requires reconciling that environment separately. No schema import, reset, deployment, container creation or sync test; use `qa` for actual synchronization.
 
 
+If `CLOUDKIT_MANAGEMENT_TOKEN` is missing, `setup --service cloudkit --plan --auth` and `status --service cloudkit --auth` still report `entitlements`, `registration` and `icloud_enabled` after successful scoped ASC checks. The service remains `BLOCKED` with `cloudkit_credentials_missing`. `icloud_enabled` only describes the App ID capability. Container access, profile linkage, schema and sync remain `NOT_TESTED`; verify container association separately in Apple Developer. This partial result never authorizes a change.
+
+For the association alone, `biner status --project "$APP" --auth --cli-session --check cloudkit-association --json` checks Release entitlements, scoped `.asc/config.json` registration and the [ASC 7.16.0 Developer Portal reads](https://github.com/rorkai/App-Store-Connect-CLI/blob/4ec961f/internal/cli/web/web_bundle_ids.go). Set `ASC_WEB_APPLE_ID` privately to the authorized account for the sole existing owner-private file session under `~/.asc/web` (0700 directory, 0600 session). ASC can refresh this local cache on reads. No password, login, Keychain fallback, provider switch, management token or schema input. With multiple sessions, use an authorized scoped Portal read instead; do not delete sessions.
+
+This check matches the configured identifier to a unique visible container on the same team, then requires exactly its resource ID in the selected App ID's enabled CloudKit relationship. A zero relationship total alone is inconclusive. Extra links, incomplete inventory or an unverified target block the check. `container_association: "PASS"` does not verify profile linkage, management access, schema or sync. If association is required and missing, review profile impact, obtain approval for that exact change in Apple Developer and read back. Do not retry generic capability enablement as a linking operation.
+
 #### RevenueCat setup (partial, fixture coverage)
 
 Use the native [RevenueCat CLI 1.0.1](https://github.com/RevenueCat/cli/tree/v1.0.1), a scoped v2 `RC_API_KEY`, and `RC_PROJECT_ID` equal to `[app].revenuecat_project_id`. Give the key read access to the selected project, apps, public SDK keys and catalog, plus write access only for approved changes. `rc` cannot prove the account owner of an environment key for `projects create`; select or create the intended project first. No global login, profile switch or key upload is performed.
@@ -362,16 +455,69 @@ Run `biner setup --service revenuecat --plan --auth --json`. An absent Apple app
 
 Apple key configuration flags and a linked RevenueCat Release SDK with a matching literal `REVENUECAT_API_KEY` in `setup.sdk_config` are separate readiness gates. Missing SDK or Apple credentials can leave setup blocked after a successful catalog write. Configure those bindings separately; key values are never reported. These checks do not prove a purchase, receipt validation or restore.
 
+For a read-only comparison with an existing `rc` session and pinned project and Apple app, run `biner status --project "$APP" --auth --cli-session --check revenuecat-catalog --json`. This checks the declared graph and labels without requiring `RC_API_KEY` or enumerating accounts. It does not verify ASC, SDK configuration, prices, eligibility for a trial or transactions. Plain session status still checks identity only.
+
+Optional catalog fields for both setup and the targeted check: `current_offering` is the approved offering lookup key. `test_store_app_id` pins a distinct Test Store app in the same project and requires a unique `test_store_id` on every product. For example:
+
+```json
+{
+  "current_offering": "default",
+  "test_store_app_id": "appTest",
+  "products": [{"store_id":"com.example.pro","test_store_id":"test_lifetime","type":"non_consumable","display_name":"Lifetime"}],
+  "entitlements": [{"lookup_key":"pro","display_name":"Pro","store_ids":["com.example.pro"]}],
+  "offerings": [{"lookup_key":"default","display_name":"Standard","packages":[{"lookup_key":"$rc_lifetime","display_name":"Lifetime","store_ids":["com.example.pro"]}]}]
+}
+```
+
+Biner checks active Test Store products, types and corresponding entitlement and package links, not Test Store prices or display names. Package links require `eligibility_criteria: "all"`. Inspect `current_offering_verified` and `test_store_mappings_verified`: null means not checked; false blocks readiness. These checks never plan Test Store writes or change the current offering. Omit Test Store fields for local StoreKit-only QA. Use the original catalog format on binaries without `--check`.
+
 
 #### Sentry and PostHog setup
 
 Use `setup --service sentry --plan --auth` or `setup --service posthog --plan --auth` for scoped discovery. Review the exact target and create action before repeating with `--execute --approve <SHA256>`. A matching slug or name without a pinned ID is not a verified binding: review the observed project in that organization, add its quoted numeric ID to `[app]` in `biner.toml`, then repeat discovery. An ambiguous write requires read-back, not another create. No SDK test events, team creation, plan upgrades, account switching or application edits are requested.
 
 - [Sentry CLI](https://cli.sentry.dev/commands/project/) **4.7.0** (standalone `sentry`, not `sentry-cli`): set studio `sentry_org`, app `sentry_project_slug`, and `sentry_project_id` for an existing project. Provide `SENTRY_AUTH_TOKEN` with read access to the org, project and client keys, and to the team if specified. Inherited `SENTRY_ORG` and `SENTRY_PROJECT` must agree. Biner uses a private CLI home, forces the environment credential, and disables telemetry and update checks. Creation requires owner/manager inventory access, permission to create, and explicit `[setup] sentry_team` and `sentry_platform = "apple-ios"` in `biner.automation.toml`. No default alert rules are requested. The [pinned CLI](https://github.com/getsentry/toolkit/tree/cli%404.7.0/packages/cli) handles transient backoff internally, including rate-limit responses before a write is accepted.
-- [PostHog Cloud Projects API](https://posthog.com/docs/api/projects) (not `posthog-cli`): use `https://us.posthog.com` or `https://eu.posthog.com` in studio `posthog_host` or app `posthog_host_override` (the corresponding `.i.posthog.com` SDK origin is also recognized). Set app `posthog_org_id` to the organization UUID and `posthog_project_id` to the existing project ID. `POSTHOG_PERSONAL_API_KEY` requires `organization:read` and `project:read`, plus `project:write` for creation or `query:read` for metrics. New projects require `[setup] posthog_project_name`, an administrator/owner inventory, and existing [plan capacity](https://github.com/PostHog/posthog/blob/master/posthog/project_creation_limits.py). Only the name is sent. Plan changes and demo projects are unsupported.
+- [PostHog Cloud Projects API](https://posthog.com/docs/api/projects): use `https://us.posthog.com` or `https://eu.posthog.com` in studio `posthog_host` or app `posthog_host_override` (the corresponding `.i.posthog.com` SDK origin is also recognized). Set `app.posthog_org_id` to the organization UUID. For an existing project, pin the verified numeric `app.posthog_project_id`. If supplied, `[setup] posthog_project_name` must match exactly, including case.
+
+For a pinned project, use `POSTHOG_PERSONAL_API_KEY` with `project:read` for that project, plus `query:read` for metrics. Choose one check:
+
+```sh
+# Project identity and Release SDK configuration
+biner setup --project "$APP" --service posthog --plan --auth --json
+# Identity only, using an existing trusted CLI session instead of an API key
+biner status --project "$APP" --service posthog --auth --cli-session --json
+```
+
+`setup --plan --auth` and `status --auth` without `--cli-session` use the [explicit project ID](https://posthog.com/docs/api/state-dependent-requests) for the [project detail read](https://github.com/PostHog/posthog/blob/master/posthog/api/project.py#L2410). `read_scope: "project"` checks the returned organization, project IDs, region and project flags, not organization health, membership or capacity. `bound: true` with `sdk_verified: false` means the project matched but Release SDK configuration remains blocked. Neither check verifies event delivery. A denial never triggers an inventory read or a replacement project.
+
+Without a project ID, discovery still needs `organization:read` and `project:read` with organization visibility. Creation also requires `project:write`, `[setup] posthog_project_name`, an administrator/owner inventory, approval and existing [plan capacity](https://github.com/PostHog/posthog/blob/master/posthog/project_creation_limits.py). Only the name is sent. Plan changes and demo projects are unsupported.
 
 **SDK evidence:** `[setup] sdk_config = "Config/Private.xcconfig"` selects a private app-relative 0600 regular file. The iOS app's Release target selected by its shared archive scheme must link the official Swift package product (`Sentry`, `PostHog` or `RevenueCat`) and use this file as its base XCConfig or include it directly from that base with one relative quoted `#include` or `#include?`. Use literal `SENTRY_DSN`, `POSTHOG_API_KEY` (project token), `POSTHOG_HOST` (regional ingestion URL), and `REVENUECAT_API_KEY` (public Apple SDK key) as applicable. In XCConfig use `https:/$()/us.i.posthog.com` or `https:/$()/eu.i.posthog.com`, and the same `https:/$()/` prefix for a DSN; raw `//` starts a comment. Do not put management credentials here. Conditional overrides, arbitrary macros, nested includes, symlinks or unverified links cannot prove readiness. Comparison is in memory; `bound` and `sdk_verified` distinguish project identity from matching static configuration. This does not prove runtime initialization or ingestion. Missing required evidence blocks readiness (exit 3); operational failures exit 1. Integration coverage uses sanitized CLI/API fixtures, not live accounts.
 
+
+## Independent local audits
+
+```sh
+biner localization audit --project "$APP" --json
+biner qa --audit --project "$APP" --json
+```
+
+Opt into each check independently in `biner.automation.toml`:
+
+```toml
+[localization]
+catalogs = ["Sources/Localizable.xcstrings"]
+locales = ["en", "fr", "fr-CA"]
+fallbacks = { "fr-CA" = "fr" }
+
+[qa.audit]
+files = []
+privacy_manifests = ["Sources/PrivacyInfo.xcprivacy"]
+```
+
+Catalogs use explicit owned relative paths, reviewed translations and declared fallback chains only. The audit checks plural, substitution and format arguments. It reports hashed keys rather than text and never translates. Storefront coverage is separate: use `metadata.locales` or supply local storefront metadata for one unambiguous release version. Check paired app info and version files, primary locale and license. Neither policy implies the other.
+
+An empty `[qa.audit]` opts into baseline production checks. Declare extra text files and required bundled privacy manifests only when applicable. Inspect the selected Release inputs for secret patterns, debug settings, version and bundle inconsistencies, privacy plist structure, entitlements and dependency locks. Static evidence cannot prove effective signing, privacy completeness, legal compliance or dependency security. No vulnerability network lookups, package installation, simulator session, QA candidate or release approval. Neither audit is a `ship` or `release` gate. Treat unavailable or truncated checks as incomplete.
 
 ## QA: collect, compare and bind
 
@@ -523,15 +669,21 @@ biner status --project "$APP" --json
 biner status --project "$APP" --service asc --auth --json
 biner status --project "$APP" --service cloudflare --auth --json
 biner status --project "$APP" --service sentry --auth --cli-session --json
+biner status --project "$APP" --auth --cli-session --check revenuecat-catalog --json
+biner status --project "$APP" --auth --cli-session --check cloudkit-association --json
 ```
 
 Select an enabled service from the matrix or omit the filter. The local view reports configuration and matching historical evidence, not current credentials or a live release. `--auth` refreshes scoped observations, including local MCP discovery for OpenASO. Inspect `result.observations` by `origin`, `observed_at`, `freshness`, `status` and `reason`, even on a nonzero exit. There is no mutation, background polling or review submission. App Store status uses the declared release identity, version state, build and upload relationships. A released ASC state alone is insufficient: the public view must also match app ID, bundle, version and selected storefront. Missing or contradictory observations are not a public release. Cloudflare reports routing and HTTPS separately.
 
 `upload_attempt_count` includes unused ASC upload slots. When multiple attempts exist, status can identify one completed upload linked to the exact valid build if every other slot is still awaiting upload. Release execution still rejects ambiguous attempts.
 
+**Targeted checks:** Only where `status --help` lists the requested `--check`, use it instead of `--service` with both `--auth` and `--cli-session`. It returns one fresh observation or an error and identifies the narrow scope in `result.check`. A pass applies only to that check, not the entire service. Only `cloudkit-association` opts into Apple web session access. Setup, delivery and ordinary status never use this path.
+
 **Existing CLI sessions (opt-in):** `status --auth --cli-session` and `metrics --cli-session` use the current local CLI sessions for `rc` 1.0.1, standalone `sentry` 4.7.0, `posthog-cli` 0.20.2 and, for status only, `cf` 1.0.0-beta.26. They check the declared IDs against live resources. A session status pass verifies that binding, not SDK configuration, purchase readiness or permission to deploy. Apple and OpenASO behavior is unchanged. Session mode never falls back to API tokens, requests login, switches profiles, or authorizes writes. Without this flag the credential requirements below still apply.
 
 Use verified executables outside the project on `PATH`, including Node for PostHog and Cloudflare. Each executable and every parent directory must belong to the user or root and deny group and other writes. For group-writable package stores, point `PATH` to verified standalone binaries in an owner-only directory instead. Sessions run with a cleared environment and a private working directory. The sandbox permits local writes there and to the current provider's existing state directory: `~/.config/sentry` for the session database, `~/.posthog/api-cli` for the bundled client, or `~/Library/Preferences/cloudflare/config` so `cf` can persist automatic OAuth renewals. Raw replies are not printed. Look for `origin: "cli_session"` in JSON.
+
+When a provider tool is blocked, read `next_action` before changing credentials. A missing eligible executable, an untrusted resolved path (including a writable parent), and a version mismatch require different fixes. Session checks name the rejected executable, including `node` when required. Do not relax shared directory permissions or switch accounts to fix a tool selection error.
 
 ### `metrics` — scoped aggregate reads
 
@@ -559,6 +711,17 @@ Apple may name its standard report `App Downloads Standard`. `downloads_not_repo
 | Sentry 4.7.0 | Requires scoped [Explore](https://docs.sentry.io/api/explore/query-explore-events-in-table-format/) access to the exact org/project. Error count includes only [Apple SDK releases](https://docs.sentry.io/platforms/apple/guides/ios/configuration/releases/) named `<bundle>@…`, across environments. Custom release names outside that convention are excluded. |
 | PostHog US/EU | Requires the configured organization/project and [Query Read](https://posthog.com/docs/api/queries). Counts exact event names with the iOS SDK `$app_namespace` matching the bundle. Events without that property are excluded. Use 1–20 distinct names, up to 100 ASCII letters, digits, spaces or `_$.:-` each. No raw events, user queries or free-form SQL. |
 
+
+### `portfolio` — studio observations
+
+```sh
+biner portfolio --project "$STUDIO" --days 7 --json
+biner portfolio --days 30 --service revenuecat --cli-session
+```
+
+Use the studio directory or run from its root. Reads cover direct v1 app directories only (10,000 entries, 100 candidates). Days: 1–90 complete UTC days, default 7. Filter to `asc`, `revenuecat`, `sentry` or `posthog`; omit to read enabled sources serially with provider pacing. Existing CLI sessions are opt-in for the three non-Apple services. No profile switching, report creation or write approval. Conflicting identities are excluded together.
+
+Check `partial`, errors and coverage before comparing. Only matching definitions, events, units, currencies, dates and freshness contribute to a total. Values with unknown freshness stay separate. Portfolio skips account-wide Sales and Trends and unrelated RevenueCat charts. Active trials and paid subscriptions are snapshots. Errors are not crash counts. Missing data and unknown delivery states are not zero or evidence of public availability. Some usable data can return 0 despite missing observations.
 
 ### `aso` — research and optional keyword tracking
 
@@ -589,7 +752,18 @@ A matching complete snapshot is reused only while both observation and provider 
 `--track` changes the operation. Local planning is the default and never contacts OpenASO. `--auth` allows `list_apps` and `get_app_keywords` for one exact tracked ASC app or explicitly configured unreleased placeholder and its default storefront. Inspect `result.additions` and `result.approval_digest`; a plan with blockers can return 0 without authorizing anything. Repeat with the same inputs and the digest for an approved addition. Execution rechecks the complete set, calls `add_keywords` at most once and verifies the exact set afterward. An unchanged set needs no approval. Replan a stale diff. If interrupted, repeat the same execution for read-back; `mutation_unresolved` blocks another write until the expected state is verified. Sets above 1,000 cannot be verified with this MCP version. No placeholder creation, linking, forced refresh or removal is supported. Research flags `--export` and `--rankings` cannot accompany tracking.
 
 
+### `aso --history` — local rank changes
+
+```sh
+biner aso --rankings --project "$APP" --keywords 'meal plan,grocery list' --storefront us --json
+biner aso --history --project "$APP" --keywords 'meal plan,grocery list' --storefront us --json
+```
+
+Fresh ranking reads for a declared bundle and numeric ASC app ID retain private immutable references. Reuse does not create another observation or backfill old unbound snapshots. History uses the same keyword/storefront defaults and never contacts MCP, creates a cache, exports data or changes tracking. Compare the last two distinct provider observations per term. Positive delta means improvement; entering or leaving the measured window has no numeric delta. Stale, failed or incomplete evidence is unavailable, not rank zero. Check `partial`; no usable pair exits 3.
+
 ### `clean` — review and remove old local build logs
+
+Use `biner clean --project "$APP" --inventory --json` or `biner clean --studio-cache --inventory --json` from the studio to inspect known logical cache bytes by artifact class. This mode creates no cache, takes no locks, and removes nothing. Incomplete classes report only known bytes, not reclaimable space. Global screenshots have no project attribution. Do not combine inventory with retention or approval flags. Pending local version recovery and unverifiable evidence protect affected logs. Ranking history is never a cleanup target.
 
 ```sh
 biner clean --project /path/to/App --plan --older-than-days 30 --json
@@ -600,6 +774,8 @@ biner clean --studio-cache --plan --json
 ```
 
 The default plan is read-only. It uses the effective account's private local cache, not `$HOME`, and never creates missing cache directories. `--older-than-days` accepts 1–3650 (default 30). Only a private `build-v1/<slot>/attempt-*/xcodebuild.log` older than that window and alone in its attempt directory can qualify. Studio scope includes only projects whose nearest studio is this one. Unknown identities, unsafe files, links, retained evidence references, unresolved intents and unreadable indexes are excluded. DerivedData, test results, screenshots, release and automation artifacts, product receipts, identities and lock files are never cleanup targets.
+
+A standalone log does not record a verified build outcome. A failed build's log can qualify under the same rules as a successful build's log. Keep the plan unapproved if any candidate is still needed for diagnosis.
 
 A plan is not a deletion. `approval_digest` is null when there is nothing to remove. For a nonempty selection, repeat the same scope and retention with `--execute --approve` using the reviewed digest. Biner locks the existing slots and checks the full batch again before unlinking; it removes an attempt directory only if empty. `candidate_bytes` and `removed_bytes` are logical log bytes, not estimated disk savings. `skipped_bytes` counts known retained standalone log bytes plus unremoved candidates during execution; protected trees and unknown sizes are not summed. If blocked (3), replan and review. For a busy slot or local I/O failure (1), check per-candidate `removed`, wait for any active build, resolve the reported problem and replan. Invalid flags exit 2. There is no remote or automatic cleanup.
 

@@ -1078,6 +1078,26 @@ fn workspace_static_target_and_optional_include_metadata() {
         "BASE":{"isa":"PBXFileReference","path":"Config/Base.xcconfig","sourceTree":"SOURCE_ROOT"}
     }}).to_string());
     f.file("Config/Base.xcconfig", REDACT);
+    for (body, hint) in [
+        ("exit 128", "Git HEAD"),
+        ("printf '#include <Private.xcconfig>\\n'", "quoted"),
+        ("printf '#include \"../Private.xcconfig\"\\n'", "relative"),
+    ] {
+        f.tool(
+            "git",
+            &format!(
+                "if [ \"$1\" = --version ]; then printf 'git version 2.54.0\\n'; else {body}; fi"
+            ),
+        );
+        let doc = report(&f.project(false, &[]));
+        check(&doc, "project.local_config", "UNKNOWN", true);
+        assert!(
+            row(&doc, "project.local_config")["message"]
+                .as_str()
+                .unwrap()
+                .contains(hint)
+        );
+    }
     f.tool("git","if [ \"$1\" = --version ]; then printf 'git version 2.54.0\\n'; elif [ \"$8\" = 'HEAD:./Config/Base.xcconfig' ]; then printf '#include \"Secret.xcconfig\"\\n'; else exit 91; fi");
     // Check that the committed base drives verification even though the worktree content differs.
     let out = f.project(false, &[]);

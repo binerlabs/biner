@@ -6,6 +6,12 @@ use quick_xml::events::{BytesStart, Event};
 mod test_selection;
 pub(crate) use test_selection::{TestKind, TestSelection, resolve_tests};
 
+#[path = "release_selection.rs"]
+mod release_selection;
+pub(crate) use release_selection::{
+    PackageRequirement, ReleaseInputs, ReleasePackage, release_inputs,
+};
+
 const INVALID_SCOPE: &str = "Run biner build from an iOS project or pass --project <PATH>.";
 const GENERATED_MISSING: &str = "The generated Xcode project is missing. Run the project's XcodeGen generation workflow and retry.";
 const INVALID_BUNDLE: &str =
@@ -13,6 +19,8 @@ const INVALID_BUNDLE: &str =
 const INVALID_SCHEME: &str = "Select exactly one valid shared scheme for the intended Debug app.";
 const INVALID_TARGET: &str =
     "Verify that the shared scheme builds exactly one declared app for running.";
+const ARCHIVE_CONFIGURATION_MISMATCH: &str =
+    "Select Release as the Archive action's build configuration.";
 const INVALID_DEBUG: &str = "Verify the app's Debug iOS Simulator platform and minimum deployment target in its canonical build declarations.";
 
 #[derive(Clone, Copy)]
@@ -273,6 +281,7 @@ pub(crate) fn resolve_simulator(
 enum NativeAction {
     Run,
     Archive,
+    StaticArchive,
 }
 
 struct NativeSelection {
@@ -296,7 +305,11 @@ fn native_selection(
     action: NativeAction,
     plist: &mut impl FnMut(&Path) -> Option<Value>,
 ) -> Result<NativeSelection, &'static str> {
+    let strict = matches!(action, NativeAction::StaticArchive);
     let gen_name = spec.name.clone().and_then(nonempty);
+    if strict {
+        release_selection::check_bundle_inputs(root, explicit, app, gen_name.as_deref())?;
+    }
     let generated = gen_name
         .map(|name| {
             let path =
@@ -318,7 +331,12 @@ fn native_selection(
         Some("xcodeproj") => (BundleKind::Project, vec![selected.clone()]),
         Some("xcworkspace") => (
             BundleKind::Workspace,
-            workspace(root, &selected, Policy::Build).ok_or(INVALID_BUNDLE)?,
+            if strict {
+                release_selection::check_workspace(root, &selected)
+            } else {
+                workspace(root, &selected, Policy::Build)
+            }
+            .ok_or(INVALID_BUNDLE)?,
         ),
         _ => return Err(INVALID_BUNDLE),
     };
@@ -341,6 +359,9 @@ fn native_selection(
             .map(PathBuf::as_path)
             .filter(|p| *p != selected),
     );
+    if strict {
+        release_selection::check_schemes(root, bases.clone(), required).ok_or(INVALID_SCHEME)?;
+    }
     let mut schemes =
         scheme_files(root, bases, required, Policy::Build).map_err(|_| INVALID_SCHEME)?;
     if schemes.len() != 1 {
@@ -350,13 +371,17 @@ fn native_selection(
     let mut projects = members
         .iter()
         .map(|p| {
+            if strict {
+                crate::operation::owned_path(root, &p.join("project.pbxproj"), false)
+                    .map_err(|_| INVALID_BUNDLE)?;
+            }
             let project = BuildProject::load(root, p, plist).ok_or(INVALID_BUNDLE)?;
             Ok((p.as_path(), project))
         })
         .collect::<Result<BTreeMap<_, _>, &str>>()?;
     let (flag, error) = match action {
         NativeAction::Run => (b"buildForRunning".as_slice(), INVALID_TARGET),
-        NativeAction::Archive => {
+        NativeAction::Archive | NativeAction::StaticArchive => {
             #[derive(Deserialize)]
             struct Scheme {
                 #[serde(rename = "ArchiveAction")]
@@ -372,12 +397,17 @@ fn native_selection(
             let scheme: Scheme =
                 quick_xml::de::from_str(&xml(&scheme.path).ok_or(ARCHIVE)?).map_err(|_| ARCHIVE)?;
             if scheme.archive.config != "Release" {
-                return Err(ARCHIVE);
+                return Err(if strict {
+                    ARCHIVE_CONFIGURATION_MISMATCH
+                } else {
+                    ARCHIVE
+                });
             }
             (b"buildForArchiving".as_slice(), ARCHIVE)
         }
     };
-    let (app_project, target_id) = action_app(root, &scheme, &projects, flag).ok_or(error)?;
+    let (app_project, target_id) =
+        action_app(root, &scheme, &projects, flag, strict).ok_or(error)?;
     if generated.as_deref().is_some_and(|p| p != app_project) {
         return Err(INVALID_BUNDLE);
     }
@@ -597,7 +627,7 @@ impl BuildProject {
             .then_some(list["buildConfigurations"].as_array()?.as_slice())
     }
 
-    fn configuration(&self, item: &Value, name: &str) -> Option<Option<Settings>> {
+    fn raw_configuration<'a>(&'a self, item: &Value, name: &str) -> Option<Option<&'a Value>> {
         let mut selected = None;
         for id in self.configs(item)? {
             let config = self.object(id)?;
@@ -608,10 +638,17 @@ impl BuildProject {
                 {
                     return None;
                 }
-                selected = Some(Settings::deserialize(&config["buildSettings"]).ok()?);
+                selected = Some(config);
             }
         }
         Some(selected)
+    }
+
+    fn configuration(&self, item: &Value, name: &str) -> Option<Option<Settings>> {
+        match self.raw_configuration(item, name)? {
+            Some(config) => Some(Some(Settings::deserialize(&config["buildSettings"]).ok()?)),
+            None => Some(None),
+        }
     }
 
     fn settings(&self, target: &Value, name: &str) -> Option<Settings> {
@@ -638,6 +675,7 @@ fn action_app<'a>(
     scheme: &SchemeFile<'_>,
     projects: &BTreeMap<&'a Path, BuildProject>,
     flag: &[u8],
+    strict: bool,
 ) -> Option<(&'a Path, String)> {
     let mut ancestors = Vec::new();
     let mut seen_reference = false;
@@ -661,7 +699,13 @@ fn action_app<'a>(
                     [true, true, true, true] if name == b"BuildableReference" => {
                         seen_reference = true;
                         let container = attr(e, b"ReferencedContainer")?;
-                        let project = referenced_project(root, scheme.owner, &container, projects)?;
+                        let project = referenced_project_for(
+                            root,
+                            scheme.owner,
+                            &container,
+                            projects,
+                            strict,
+                        )?;
                         let id = attr(e, b"BlueprintIdentifier")?;
                         let target = projects[project].target(&id)?;
                         if target["name"].as_str()? != attr(e, b"BlueprintName")? {
@@ -705,6 +749,16 @@ fn referenced_project<'a>(
     container: &str,
     projects: &BTreeMap<&'a Path, BuildProject>,
 ) -> Option<&'a Path> {
+    referenced_project_for(root, owner, container, projects, false)
+}
+
+fn referenced_project_for<'a>(
+    root: &Path,
+    owner: &Path,
+    container: &str,
+    projects: &BTreeMap<&'a Path, BuildProject>,
+    strict: bool,
+) -> Option<&'a Path> {
     let tail = container.strip_prefix("container:")?;
     if tail.contains(['$', '~', '\\']) || tail.chars().any(char::is_control) {
         return None;
@@ -715,7 +769,11 @@ fn referenced_project<'a>(
     }
     let parent = owner.parent()?;
     let member = |base: &Path| {
-        let path = within(root, &base.join(tail)).ok()?;
+        let path = if strict {
+            release_selection::owned_reference(root, base, tail, true)?
+        } else {
+            within(root, &base.join(tail)).ok()?
+        };
         projects.get_key_value(path.as_path()).map(|(key, _)| *key)
     };
     let direct = member(parent);

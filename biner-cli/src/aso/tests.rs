@@ -1,3 +1,6 @@
+#[path = "history_tests.rs"]
+mod history_tests;
+
 use super::*;
 use clap::Parser;
 use serde_json::Value;
@@ -33,6 +36,12 @@ fn tracking_is_a_separate_action_and_inputs_are_bounded() {
         &["--track", "--auth", "--execute"],
         &["--track", "--export", "new.json"],
         &["--track", "--rankings"],
+        &["--history", "--rankings"],
+        &["--history", "--export", "new.json"],
+        &["--history", "--track"],
+        &["--history", "--track", "--plan"],
+        &["--history", "--track", "--auth"],
+        &["--history", "--track", "--execute", "--approve", "x"],
     ] {
         assert!(
             Command::try_parse_from(std::iter::once("aso").chain(flags.iter().copied())).is_err()
@@ -454,6 +463,7 @@ fn expanded_rankings_match_app_id_storefront_and_timestamp() {
         assert_eq!(data["keywords"][0]["snapshot_position"], 2);
         assert_eq!(data["keywords"][0]["rankings"][0]["id"], "123456788");
         assert_eq!(data["keywords"][0]["fresh_at_observation"], false);
+        assert!(!f.dir.join("history").exists());
     });
 }
 

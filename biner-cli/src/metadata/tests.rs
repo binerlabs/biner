@@ -129,6 +129,21 @@ fn inventory_decodes_artwork_checks_version_and_rejects_links_and_invalid_privac
 }
 
 #[test]
+fn metadata_reader_refuses_linked_parents_with_the_existing_artifact_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let local = root.join("linked");
+    fs::write(outside.path().join("approved.json"), b"{}").unwrap();
+    symlink(outside.path(), &local).unwrap();
+
+    let error = input::read(&root, Path::new("linked/approved.json"), 10).unwrap_err();
+    assert_eq!(error.code, "artifact_io");
+    let error = input::read(&root, Path::new("../approved.json"), 10).unwrap_err();
+    assert_eq!(error.code, "metadata_invalid");
+}
+
+#[test]
 fn keywords_use_bytes_and_eula_must_match_exactly() {
     let (info, copy) = localized();
     let info = serde_json::from_value(info).unwrap();

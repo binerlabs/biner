@@ -93,8 +93,9 @@ printf '%s\n' "$2" >> {ledger}"#,
     printf '%s' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.fixture.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>' > "$dir/Info.plist"
     printf 'binary' > "$dir/Fixture"
     /bin/chmod 700 "$dir/Fixture"
-    printf 'incremental build without validation output\n' ;;
+    printf 'warning: incremental build without validation output\n' ;;
   -showBuildSettings)
+    [ "${{13}}" = -skipPackageUpdates ] && [ "${{14}}" = -disableAutomaticPackageResolution ] || exit 92
     printf '[{{"target":"{TARGET}","buildSettings":{{"CONFIGURATION":"Debug","PLATFORM_NAME":"iphonesimulator","PRODUCT_BUNDLE_IDENTIFIER":"com.fixture.app","PRODUCT_TYPE":"com.apple.product-type.application","PROJECT_FILE_PATH":"%s","TARGET_BUILD_DIR":"%s/Build/Products/Debug-iphonesimulator","FULL_PRODUCT_NAME":"Fixture.app","EXECUTABLE_PATH":"Fixture.app/Fixture"}}}}]\n' {project} "${{10}}" ;;
   *) exit 91 ;;
 esac"#,
@@ -121,11 +122,16 @@ esac"#,
     let (result, report) = invoke(false, &[]);
     result.unwrap();
     assert_eq!(report["result"]["pid"], 4321);
+    let build = &report["result"]["build"];
+    assert_eq!(build["passed"], true);
+    assert_eq!(build["warning_count"], 1);
+    assert_eq!(build["xcodebuild_exit_code"], 0);
     assert_eq!(f.spawns(), 2);
     assert!(!report.to_string().contains(PRIMARY));
     let args = ["-fixture".to_owned(), "literal ; with spaces".to_owned()];
     let (reused, report_with_args) = invoke(true, &args);
     assert!(reused.is_ok());
+    assert!(report_with_args["result"]["build"].is_null());
     assert!(
         fs::read_to_string(&launch_argv)
             .unwrap()
@@ -144,6 +150,13 @@ esac"#,
     fs::remove_file(app.join("Fixture")).unwrap();
     symlink("/bin/sh", app.join("Fixture")).unwrap();
     assert!(invoke(true, &[]).0.is_err());
+    f.native("printf 'error: compilation stopped\\n'; exit 65");
+    let (failed, report) = invoke(false, &[]);
+    assert_eq!(failed.unwrap_err().code, "xcodebuild_failed");
+    assert_eq!(report["result"]["build"]["passed"], false);
+    assert_eq!(report["result"]["build"]["error_count"], 1);
+    assert_eq!(report["result"]["build"]["xcodebuild_exit_code"], 65);
+    assert_eq!(report["result"]["launched"], false);
     assert_eq!(
         fs::read_to_string(ledger)
             .unwrap()
@@ -214,7 +227,9 @@ printf '%s %s\n' "$2" "$3" >> {ledger}"#,
         Role::Primary,
         false,
         &mut report,
-        Deadline(Instant::now() + Duration::from_secs(15)),
+        // This single fixture runs three boots, two shutdowns and four
+        // negative inventories through separate processes under one deadline.
+        Deadline(Instant::now() + Duration::from_secs(120)),
     )
     .unwrap();
     let _slot = rt.cache().unwrap();
@@ -232,8 +247,14 @@ printf '%s %s\n' "$2" "$3" >> {ledger}"#,
         make("Booting", "Booted"),
     ] {
         write(&state, state_value.to_string());
-        assert!(rt.ready().is_err());
-        assert!(rt.switch_cloudkit(Role::Peer).is_err());
+        assert!(matches!(
+            rt.ready().unwrap_err().code,
+            "other_pin_active" | "simulator_policy" | "destination_unavailable"
+        ));
+        assert!(matches!(
+            rt.switch_cloudkit(Role::Peer).unwrap_err().code,
+            "simulator_not_active" | "simulator_policy" | "destination_unavailable"
+        ));
     }
     assert_eq!(fs::read_to_string(&ledger).unwrap(), expected);
 }

@@ -10,6 +10,7 @@ mod deploy;
 mod doctor;
 mod init;
 mod lineage;
+mod localization;
 mod logs;
 mod metadata;
 mod metrics;
@@ -23,12 +24,14 @@ mod release_asc;
 mod report;
 mod run;
 mod runtime;
+mod scaffold;
 mod screenshot;
 mod setup;
 mod ship;
 mod simulator;
 mod status;
 mod testing;
+mod version;
 
 use clap::{Parser, Subcommand};
 use std::{io, path::PathBuf, process::ExitCode};
@@ -49,6 +52,14 @@ struct Cli {
 enum Action {
     /// Plan or create missing local app declarations and workflow directories.
     Init(init::Args),
+    /// Plan or create a local SwiftUI/XcodeGen foundation with approved workflow inputs.
+    Scaffold(scaffold::Args),
+    /// Validate or show local declarations, or plan a schema migration.
+    Config(config::command::Args),
+    /// Reconcile app versions or apply an approved local XCConfig and automation edit.
+    Version(version::Args),
+    /// Audit local String Catalogs and storefront language coverage.
+    Localization(localization::Args),
     /// Plan or reconcile exact service bindings and approved provider resources.
     Setup(setup::Args),
     /// Run declared simulator checks, review a candidate or bind it to a verified archive.
@@ -63,6 +74,8 @@ enum Action {
     Status(status::Args),
     /// Read bounded app-specific aggregates for complete UTC days.
     Metrics(metrics::Args),
+    /// Read comparable provider observations for direct apps in a validated studio.
+    Portfolio(metrics::portfolio::Args),
     /// Research storefront keywords or separately plan approved tracking additions.
     Aso(aso::Args),
     /// Inventory or remove only approved old, unreferenced Biner build logs.
@@ -159,10 +172,11 @@ enum Action {
         simulator: operation::Role,
     },
     /// Build, install and launch the intended iOS app on a pinned simulator.
+    /// No separate build needed. JSON result.build records compilation even if launch fails.
     Run {
         #[command(flatten)]
         common: operation::Common,
-        /// Reuse a verified product from a prior run; does not check source freshness.
+        /// Reuse a verified prior run, not a separate build. Does not check source freshness.
         #[arg(long)]
         no_build: bool,
         /// Pass a literal argument to the Debug app; repeat as --launch-arg=ARG (max 32).
@@ -185,6 +199,10 @@ fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) 
 fn main() -> ExitCode {
     let code = match Cli::parse().command {
         Action::Init(args) => init::run(args),
+        Action::Scaffold(args) => scaffold::run(args),
+        Action::Config(args) => config::command::run(args),
+        Action::Version(args) => version::run(args),
+        Action::Localization(args) => localization::run(args),
         Action::Setup(args) => setup::run(args),
         Action::Qa(args) => qa::run(args),
         Action::Metadata(args) => metadata::run(args),
@@ -192,6 +210,7 @@ fn main() -> ExitCode {
         Action::Ship(args) => ship::run(args),
         Action::Status(args) => status::run(args),
         Action::Metrics(args) => metrics::run(args),
+        Action::Portfolio(args) => metrics::portfolio::run(args),
         Action::Aso(args) => aso::run(args),
         Action::Clean(args) => clean::run(args),
         Action::Release {

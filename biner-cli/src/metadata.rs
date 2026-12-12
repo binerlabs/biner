@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 mod input;
+mod local;
 mod media;
+mod store;
+use local::read_local;
+pub(crate) use local::{LocalError, read_identified, unique_json};
+pub(crate) use store::audit_localizations;
 mod remote;
 #[cfg(test)]
 mod tests;

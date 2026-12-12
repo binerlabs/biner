@@ -1698,23 +1698,27 @@ fn icloud_capability(
     Ok(found)
 }
 
-fn cloud_scope(p: &AutomationProject) -> Outcome<(&str, &str)> {
-    let container = p
-        .app
+fn cloud_container(p: &AutomationProject) -> Outcome<&str> {
+    p.app
         .cloudkit_container_id
         .as_deref()
         .filter(|s| s.starts_with("iCloud.") && identifier(s))
-        .ok_or_else(entitlements_error)?;
+        .ok_or_else(entitlements_error)
+}
+
+fn cloud_scope(p: &AutomationProject) -> Outcome<(&str, &str)> {
+    let container = cloud_container(p)?;
     let environment=p.spec.setup.cloudkit_environment.as_deref().filter(|s|matches!(*s,"development"|"production"))
         .ok_or_else(||Failed::blocked("cloudkit_environment","Set setup.cloudkit_environment to development or production for schema comparison."))?;
     Ok((container, environment))
 }
 
-pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
-    let (team, bundle) = scope(p)?;
-    let (container, environment) = cloud_scope(p)?;
-    let setup = &p.spec.setup;
-    let entitlements = local_cloud(p, team, bundle, container, d)?;
+fn cloud_registration(
+    p: &AutomationProject,
+    team: &str,
+    bundle: &str,
+    d: Deadline,
+) -> Outcome<(Cli, Registration)> {
     let mut asc = Asc(Cli::verify_root(&p.root, d)?);
     let reg = registration(&mut asc.0, team, bundle, d)?.ok_or_else(scope_error)?;
     if reg.app.is_some() || p.asc_id().is_some() {
@@ -1724,44 +1728,128 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
         }
         verify_app(&mut asc.0, p, bundle, &app, d)?;
     }
-    let files = Files::new()?;
-    let teams = files.call(
-        &asc.0,
-        false,
-        &[
-            "cloudkit".as_ref(),
-            "teams".as_ref(),
-            "list".as_ref(),
-            "--output".as_ref(),
-            "json".as_ref(),
-        ],
-        d,
-    )?;
-    if array(&teams, "teams")?
-        .iter()
-        .filter(|r| r["teamId"] == team)
-        .count()
-        != 1
+    Ok((asc.0, reg))
+}
+
+fn association_error() -> Failed {
+    Failed::blocked(
+        "cloudkit_association_unverified",
+        "Verify the exact team, App ID, CloudKit setting and sole approved iCloud container in Apple Developer. Reconcile any extra links; do not detach or retry a write automatically.",
+    )
+}
+
+fn portal_association(
+    team: &str,
+    bundle: &str,
+    registration: &str,
+    container: &str,
+    inventory: &Value,
+    view: &Value,
+) -> Outcome {
+    let rows = array(inventory, "data")?;
+    if !inventory["errors"].is_null()
+        || !inventory["links"]["next"].is_null()
+        || inventory["meta"]["paging"]["total"].as_u64() != Some(rows.len() as u64)
+        || !view["errors"].is_null()
+        || !view["links"]["next"].is_null()
     {
-        return Err(cloud_error());
+        return Err(incomplete());
     }
-    let containers = files.call(
-        &asc.0,
-        false,
-        &[
-            "cloudkit".as_ref(),
-            "containers".as_ref(),
-            "list".as_ref(),
-            "--team-id".as_ref(),
-            team.as_ref(),
-            "--paginate".as_ref(),
-            "--output".as_ref(),
-            "json".as_ref(),
-        ],
-        d,
-    )?;
-    management_scope(&teams, &containers, team, container)?;
-    let cap = icloud_capability(&mut asc.0, &reg.id, d)?;
+    let mut seen = BTreeSet::new();
+    let mut resource = None;
+    for row in rows {
+        let rid = id(row, "cloudContainers")?;
+        let attrs = &row["attributes"];
+        if !seen.insert(rid) || attrs["prefix"] != team || attrs["hidden"] != false {
+            return Err(association_error());
+        }
+        let name = text(attrs, "identifier")?;
+        if name.eq_ignore_ascii_case(container)
+            && (name != container || resource.replace(rid).is_some())
+        {
+            return Err(association_error());
+        }
+    }
+    let resource = resource.ok_or_else(association_error)?;
+    let app = &view["data"];
+    if id(app, "bundleIds")? != registration
+        || app["attributes"]["seedId"] != team
+        || app["attributes"]["identifier"] != bundle
+    {
+        return Err(scope_error());
+    }
+    let expected = format!("{registration}_ICLOUD");
+    let mut capabilities = array(view, "included")?.iter().filter(|row| {
+        row["type"] == "bundleIdCapabilities"
+            && (row["id"] == expected
+                || row["relationships"]["capability"]["data"]["id"] == "ICLOUD")
+    });
+    let cap = capabilities.next().ok_or_else(association_error)?;
+    let attrs = &cap["attributes"];
+    let relations = &cap["relationships"];
+    if capabilities.next().is_some() || cap["id"] != expected || attrs["enabled"] != true
+        || relations.get("capability").is_some_and(|r| r["data"]["id"] != "ICLOUD")
+        || relations.get("bundleId").is_some_and(|r| r["data"]["id"] != registration)
+        || !array(attrs,"settings")?.iter().any(|s| s["key"] == "ICLOUD_VERSION"
+            && s["options"].as_array().is_some_and(|options| matches!(options.as_slice(),[o] if o["key"] == "XCODE_6" && o.get("enabled").is_none_or(|v| v == true))))
+    {
+        return Err(association_error());
+    }
+    // Portal relationship totals can be zero even for a populated link.
+    // Match the actual linkage, never the total or an unrelated included row.
+    let links = &relations["cloudContainers"];
+    if !links["links"]["next"].is_null()
+        || !matches!(array(links,"data")?, [link] if id(link,"cloudContainers")? == resource)
+    {
+        return Err(association_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn cloudkit_association(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let (team, bundle) = scope(p)?;
+    let container = cloud_container(p)?;
+    let entitlements = local_cloud(p, team, bundle, container, d)?;
+    let (_, reg) = cloud_registration(p, team, bundle, d)?;
+    let session = super::session::Session::apple(&p.root, d)?;
+    let inventory = session.json(&[
+        "web",
+        "icloud-containers",
+        "list",
+        "--developer-team",
+        team,
+        "--output",
+        "json",
+    ])?;
+    let view = session.json(&[
+        "web",
+        "bundle-ids",
+        "view",
+        "--bundle-id",
+        &reg.id,
+        "--developer-team",
+        team,
+        "--output",
+        "json",
+    ])?;
+    portal_association(team, bundle, &reg.id, container, &inventory, &view)?;
+    Ok(Discovery {
+        evidence: json!({"team":team,"bundle":bundle,"registration_id":reg.id,"container":container,
+            "entitlements_sha256":entitlements,"entitlements":"PASS","registration":"PASS",
+            "icloud_enabled":true,"container_association":"PASS","container_access":"NOT_TESTED",
+            "profile_link":"NOT_TESTED","schema":"NOT_TESTED","sync_qa":"NOT_TESTED"}),
+        ..Discovery::default()
+    })
+}
+
+pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let (team, bundle) = scope(p)?;
+    let (container, environment) = cloud_scope(p)?;
+    let setup = &p.spec.setup;
+    let entitlements = local_cloud(p, team, bundle, container, d)?;
+    let (mut cli, reg) = cloud_registration(p, team, bundle, d)?;
+    let files = Files::new()?;
+    let cap = cloud_access(&mut cli, &files, &reg.id, team, container, d)?;
     let mut result = Discovery {
         evidence: json!({"team":team,"bundle":bundle,"registration_id":reg.id,"container":container,
         "app_id":reg.app,"entitlements_sha256":entitlements,
@@ -1777,7 +1865,7 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
         }
         return Ok(result);
     }
-    if profile_link(&mut asc.0, &reg, team, bundle, container, environment, d)? {
+    if profile_link(&mut cli, &reg, team, bundle, container, environment, d)? {
         result.evidence["profile_link"] = "PASS".into();
     } else {
         result.evidence["profile_link"] = "BLOCKED".into();
@@ -1785,7 +1873,7 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
     }
     if let Some(path) = setup.cloudkit_schema.as_deref() {
         let raw = input(&p.root, &local_path(&p.root, path, "ckdb")?)?;
-        let proof = schema_evidence(&files, &asc.0, team, container, environment, &raw, d)?;
+        let proof = schema_evidence(&files, &cli, team, container, environment, &raw, d)?;
         if proof["matches"] != true {
             result.blockers.push("The exported CloudKit schema differs from the approved .ckdb. Reconcile the named environment; setup never imports or deploys a schema.".into());
         }
@@ -1794,6 +1882,72 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
         result.blockers.push("Set setup.cloudkit_schema to an approved, app-relative .ckdb to compare the stored schema.".into());
     }
     Ok(result)
+}
+
+// Called only after local entitlements and the exact ASC registration have matched.
+fn cloud_access(
+    cli: &mut (impl Transport + FileTransport),
+    files: &Files,
+    registration: &str,
+    team: &str,
+    container: &str,
+    d: Deadline,
+) -> Outcome<Option<String>> {
+    let teams = files.call(
+        cli,
+        false,
+        &[
+            "cloudkit".as_ref(),
+            "teams".as_ref(),
+            "list".as_ref(),
+            "--output".as_ref(),
+            "json".as_ref(),
+        ],
+        d,
+    );
+    let teams = match teams {
+        Err(mut error) if error.code == "cloudkit_credentials_missing" => {
+            // The ASC registration is readable without CloudKit management access.
+            // Keep this an error so it cannot authorize a change or settle a pending write.
+            let enabled = icloud_capability(cli, registration, d)?.is_some();
+            error.partial_evidence = Some(Box::new(json!({
+                "entitlements":"PASS", "registration":"PASS", "icloud_enabled":enabled,
+                "container_access":"NOT_TESTED", "profile_link":"NOT_TESTED",
+                "schema":"NOT_TESTED", "sync_qa":"NOT_TESTED"
+            })));
+            error.message = format!(
+                "Release entitlements and ASC registration match; ICLOUD is {}. For the link only, use status --auth --cli-session --check cloudkit-association with an authorized ASC web session. CLOUDKIT_MANAGEMENT_TOKEN is for management checks. Biner cannot write the association.",
+                if enabled { "enabled" } else { "absent" }
+            );
+            return Err(error);
+        }
+        other => other?,
+    };
+    if array(&teams, "teams")?
+        .iter()
+        .filter(|r| r["teamId"] == team)
+        .count()
+        != 1
+    {
+        return Err(cloud_error());
+    }
+    let containers = files.call(
+        cli,
+        false,
+        &[
+            "cloudkit".as_ref(),
+            "containers".as_ref(),
+            "list".as_ref(),
+            "--team-id".as_ref(),
+            team.as_ref(),
+            "--paginate".as_ref(),
+            "--output".as_ref(),
+            "json".as_ref(),
+        ],
+        d,
+    )?;
+    management_scope(&teams, &containers, team, container)?;
+    icloud_capability(cli, registration, d)
 }
 
 pub(crate) fn apply_cloudkit(
@@ -2175,6 +2329,110 @@ mod tests {
         assert!(!observed(&change, &read, Some("302")));
         change.after["plan_sha256"] = plan::hash(b"wrong").into();
         assert!(files.apply(&Catalog, &change, deadline()).is_err());
+    }
+
+    impl FileTransport for Wire {
+        fn invoke(&self, write: bool, args: &[&OsStr], _: &Path, _: Deadline) -> Outcome<Response> {
+            assert!(!write);
+            assert_eq!(args[0], OsStr::new("cloudkit"));
+            assert_eq!(args[1], OsStr::new("teams"));
+            Err(Failed::blocked("cloudkit_credentials_missing", "No token"))
+        }
+    }
+
+    #[test]
+    fn portal_link_needs_the_exact_container_not_just_an_enabled_capability() {
+        let inventory = json!({"meta":{"paging":{"total":1}},"data":[{
+            "id":"C1","type":"cloudContainers","attributes":{"prefix":TEAM,"identifier":CONTAINER,"hidden":false}
+        }]});
+        let view = json!({"data":{"id":"REG1","type":"bundleIds","attributes":{"seedId":TEAM,"identifier":BUNDLE}},
+            "included":[{"type":"bundleIdCapabilities","id":"REG1_ICLOUD","attributes":{"enabled":true,
+                "settings":[{"key":"ICLOUD_VERSION","options":[{"key":"XCODE_6"}]}]},
+                "relationships":{"bundleId":{"data":{"id":"REG1"}},"capability":{"data":{"id":"ICLOUD"}},
+                    "cloudContainers":{"meta":{"paging":{"total":0}},"data":[{"id":"C1","type":"cloudContainers"}]}}}]});
+        let verify = |list: &Value, app: &Value| {
+            portal_association(TEAM, BUNDLE, "REG1", CONTAINER, list, app)
+        };
+        verify(&inventory, &view).unwrap();
+        for (pointer, value) in [
+            ("/data/0/attributes/prefix", json!("OTHER")),
+            (
+                "/data/0/attributes/identifier",
+                json!("iCloud.com.example.other"),
+            ),
+            ("/data/0/attributes/hidden", json!(true)),
+            ("/meta/paging/total", json!(2)),
+        ] {
+            let mut bad = inventory.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(verify(&bad, &view).is_err());
+        }
+        let mut more = inventory.clone();
+        more["links"]["next"] = json!("/more");
+        assert!(verify(&more, &view).is_err());
+        more = inventory.clone();
+        more["data"] = json!([inventory["data"][0], inventory["data"][0]]);
+        more["meta"]["paging"]["total"] = json!(2);
+        assert!(verify(&more, &view).is_err());
+        for (pointer, value) in [
+            ("/data/id", json!("REG2")),
+            ("/data/attributes/identifier", json!("com.other")),
+            ("/included/0/attributes/enabled", json!(false)),
+            (
+                "/included/0/attributes/settings/0/options/0/key",
+                json!("XCODE_5"),
+            ),
+            ("/included/0/relationships/bundleId/data/id", json!("REG2")),
+            ("/included/0/relationships/cloudContainers/data", json!([])),
+            (
+                "/included/0/relationships/cloudContainers/data/0/id",
+                json!("C2"),
+            ),
+            (
+                "/included/0/relationships/cloudContainers/data",
+                json!([{"type":"cloudContainers","id":"C1"},{"type":"cloudContainers","id":"C2"}]),
+            ),
+        ] {
+            let mut bad = view.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(verify(&inventory, &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_management_token_reports_only_scoped_asc_evidence_and_never_authorizes() {
+        let files = Files::new().unwrap();
+        let cap = json!({"type":"bundleIdCapabilities","id":"C1","attributes":{"capabilityType":"ICLOUD"}});
+        for (rows, enabled) in [(json!([]), false), (json!([cap]), true)] {
+            let mut wire = Wire::pages(vec![rows]);
+            let err =
+                cloud_access(&mut wire, &files, "REG1", TEAM, CONTAINER, deadline()).unwrap_err();
+            assert_eq!(wire.calls.len(), 1);
+            assert!(!wire.calls[0].0);
+            assert_eq!(
+                wire.calls[0].1,
+                [
+                    "bundle-ids",
+                    "capabilities",
+                    "list",
+                    "--bundle",
+                    "REG1",
+                    "--paginate"
+                ]
+            );
+            assert!(err.blocked);
+            assert_eq!(err.code, "cloudkit_credentials_missing");
+            let evidence = err.partial_evidence.unwrap();
+            assert_eq!(evidence["icloud_enabled"], enabled);
+            assert_eq!(evidence["entitlements"], "PASS");
+            for field in ["container_access", "profile_link", "schema", "sync_qa"] {
+                assert_eq!(evidence[field], "NOT_TESTED");
+            }
+        }
+        let mut wire = Wire::pages(vec![json!([cap, cap])]);
+        let err = cloud_access(&mut wire, &files, "REG1", TEAM, CONTAINER, deadline()).unwrap_err();
+        assert_eq!(err.code, "asc_evidence_unverified");
+        assert!(err.partial_evidence.is_none());
     }
 
     #[test]

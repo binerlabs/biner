@@ -87,29 +87,36 @@ fn invalid(msg: &'static str) -> Failed {
 pub(crate) fn studio_for(root: &Path, home: &Path) -> Option<PathBuf> {
     manifest::studio_root(root, Some(home)).map(Path::to_owned)
 }
+pub(crate) fn check_project_input(explicit: Option<&Path>, host: &BuildHost) -> Outcome {
+    if let Some(path) = explicit {
+        let path: PathBuf = host.cwd.join(path).components().collect();
+        if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            return Err(invalid(
+                "Select the project directory or Xcode bundle directly, not a symbolic link.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn automation_studio(root: &Path, home: &Path) -> Outcome<PathBuf> {
     let base = root.canonicalize()?;
-    if manifest::file_role(&base) != manifest::FileRole::Studio {
-        return Err(invalid(
-            "Select the canonical studio root containing its versioned studio manifest.",
-        ));
+    for name in [BINER_TOML, "biner.local.toml"] {
+        crate::operation::owned_path(&base, &base.join(name), false).map_err(|_| {
+            invalid("Select a studio with owned, unlinked studio and machine manifests.")
+        })?;
     }
-    studio_policy(&base.join(".biner-policy-check"), home)?;
+    manifest::studio_config(&base, home).map_err(invalid)?;
     Ok(base)
 }
-fn studio_policy(root: &Path, home: &Path) -> Outcome<Studio> {
-    if studio_for(root, home).is_none() {
-        return Err(Failed::blocked(
+pub(crate) fn studio_policy(root: &Path, home: &Path) -> Outcome<Studio> {
+    let base = studio_for(root, home).ok_or_else(|| {
+        Failed::blocked(
             "studio_missing",
             "Select a directory under a versioned Biner studio.",
-        ));
-    }
-    let table = toml::toml! {schema_version=1
-    scope="app"};
-    Ok(manifest::validate_table(root, Some(home), table)
-        .map_err(invalid)?
-        .0
-        .studio)
+        )
+    })?;
+    manifest::studio_config(&base, home).map_err(invalid)
 }
 fn spec(root: &Path) -> Outcome<Spec> {
     let path = root.join("biner.automation.toml");
@@ -157,6 +164,83 @@ pub(crate) fn automation(explicit: Option<&Path>, host: &BuildHost) -> Outcome<A
     })
 }
 
+// A studio has no app. An invalid declaration has no role. Keep the typed
+// identity even if separate automation files later fail validation.
+pub(crate) fn app_manifest_role(root: &Path) -> Option<Option<App>> {
+    let text = read(&root.join(BINER_TOML)).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    match (
+        table.get("schema_version")?.as_integer()?,
+        table.get("scope")?.as_str()?,
+    ) {
+        (1, "app") => manifest::typed_app(table).map(Some),
+        (1, "studio") => Some(None),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_scaffold(
+    root: &Path,
+    home: &Path,
+    app_text: &str,
+    context: &str,
+    rules: &[&str],
+    generator: &str,
+    enabled: &[Service],
+) -> Outcome {
+    let conflict =
+        || invalid("Reconcile the v1 app, workflow, generator and selected integrations.");
+    let table = toml::from_str(app_text).map_err(|_| conflict())?;
+    let (pins, toggles) =
+        manifest::validate_proposal(root, Some(home), table, rules).map_err(invalid)?;
+    let context: Context = yaml(context).ok_or_else(conflict)?;
+    manifest::evidence(&pins, &toggles, &context).map_err(invalid)?;
+    let spec: Gen = yaml(generator).ok_or_else(conflict)?;
+    let app = &pins.app;
+    let min = spec
+        .options
+        .deployment_target
+        .get("iOS")
+        .and_then(|v| scalar_text(Some(v)));
+    if !pins.studio.migrated
+        || app.name != spec.name
+        || app.xcode_project_or_workspace.is_some()
+        || [&app.scheme, &app.app_target]
+            .into_iter()
+            .flatten()
+            .any(|s| Some(s) != spec.name.as_ref())
+        || [&context.minimum_ios, &app.deployment_target]
+            .into_iter()
+            .flatten()
+            .any(|v| {
+                scalar_text(Some(v)).as_deref().and_then(version)
+                    != min.as_deref().and_then(version)
+            })
+        || Service::ALL
+            .into_iter()
+            .any(|s| (toggles.values()[s as usize] == Some(true)) != enabled.contains(&s))
+    {
+        return Err(conflict());
+    }
+    // Resolve the proposed declarations together, including integration evidence,
+    // before committing provenance or creating a directory. No provider or Xcode I/O.
+    let checked = inspect_documents(
+        root,
+        None,
+        (Ok((pins, toggles)), context, spec, false),
+        |_| None,
+        None::<fn(&Path) -> Option<String>>,
+    );
+    if !checked.auth_config_valid
+        || Service::ALL.into_iter().any(|service| {
+            (checked.service(service).selection == Selection::Enabled) != enabled.contains(&service)
+        })
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize)]
 pub(crate) struct InitialApp {
     pub name: String,
@@ -166,7 +250,7 @@ pub(crate) struct InitialApp {
 pub(crate) fn initial_app(
     root: &Path,
     host: &BuildHost,
-    args: &crate::init::Args,
+    args: &crate::init::IdentityArgs,
 ) -> Outcome<(InitialApp, Option<String>)> {
     let conflict = || {
         invalid(

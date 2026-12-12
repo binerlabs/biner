@@ -8,10 +8,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 mod apple;
 mod charts;
+pub(crate) mod portfolio;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,7 +34,7 @@ pub(crate) struct Args {
     cli_session: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Provider {
     Asc,
@@ -44,6 +44,18 @@ enum Provider {
 }
 
 impl Provider {
+    const ALL: [Self; 4] = [Self::Asc, Self::Revenuecat, Self::Sentry, Self::Posthog];
+
+    fn select(p: &AutomationProject, requested: Option<Self>) -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(move |&provider| {
+            requested.map_or_else(|| p.enabled(provider.service()), |v| v == provider)
+        })
+    }
+
+    fn session(self, requested: bool) -> bool {
+        requested && self != Self::Asc
+    }
+
     fn service(self) -> Service {
         match self {
             Self::Asc => Service::Asc,
@@ -146,7 +158,12 @@ struct Metric {
     currency: Option<String>,
     timezone: &'static str,
     available_dates: Vec<String>,
+    // Apple correction batches can have different vintages for each event date.
+    #[serde(skip)]
+    processing_dates: Vec<String>,
     computed_at_unix: Option<u64>,
+    #[serde(skip)]
+    computed_at_unix_ms: Option<u64>,
     freshness: &'static str,
     value: Option<Amount>,
     failure: Option<Failed>,
@@ -168,7 +185,9 @@ impl Metric {
             currency: None,
             timezone: "UTC",
             available_dates: vec![],
+            processing_dates: vec![],
             computed_at_unix: None,
+            computed_at_unix_ms: None,
             value: None,
             failure: None,
         }
@@ -195,6 +214,17 @@ fn scope() -> Failed {
         "metrics_binding_unverified",
         "Verify the app bundle and exact provider organization, project and app bindings with setup --plan --auth.",
     )
+}
+
+fn bundle(app: &config::App) -> Outcome<&str> {
+    app.bundle_id
+        .as_deref()
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        })
+        .ok_or_else(scope)
 }
 
 fn empty() -> Failed {
@@ -251,21 +281,13 @@ fn errors(
     Ok(vec![m.finish(value)])
 }
 
-// PostHog iOS sets $app_namespace from Bundle.main. Both interpolated strings are
-// allowlisted literals, never query fragments; epoch comparisons ignore project TZ.
-fn events(
-    w: &Window,
-    bundle: &str,
-    names: &[String],
-    mut query: impl FnMut(&Value) -> Outcome<Value>,
-) -> Outcome<Vec<Metric>> {
-    let mut unique = BTreeSet::new();
+fn event_names(names: &[String]) -> Outcome {
     if names.is_empty()
         || names.len() > 20
-        || names.iter().any(|n| {
+        || names.iter().enumerate().any(|(index, n)| {
             n.trim().is_empty()
                 || n.len() > 100
-                || !unique.insert(n)
+                || names[..index].contains(n)
                 || !n
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_$ .:-".contains(&b))
@@ -276,6 +298,18 @@ fn events(
             "Set metrics.posthog_events to 1–20 distinct nonempty event names (up to 100 ASCII letters, digits, spaces or _$.:-).",
         ));
     }
+    Ok(())
+}
+
+// PostHog iOS sets $app_namespace from Bundle.main. Both interpolated strings are
+// allowlisted literals, never query fragments; epoch comparisons ignore project TZ.
+fn events(
+    w: &Window,
+    bundle: &str,
+    names: &[String],
+    mut query: impl FnMut(&Value) -> Outcome<Value>,
+) -> Outcome<Vec<Metric>> {
+    event_names(names)?;
     let mut metrics = Vec::with_capacity(names.len());
     for name in names {
         let sql = format!(
@@ -317,14 +351,34 @@ fn events(
     Ok(metrics)
 }
 
-fn collect(
-    p: &AutomationProject,
+struct Read<'a> {
+    project: &'a AutomationProject,
     provider: Provider,
-    bundle: &str,
-    w: &Window,
-    d: Deadline,
+    bundle: &'a str,
+    window: &'a Window,
+    deadline: Deadline,
     cli_session: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    App,
+    Portfolio,
+}
+
+fn collect(
+    request: Read<'_>,
+    collection: Collection,
+    mut pace_event: impl FnMut() -> Outcome,
 ) -> Outcome<Vec<Metric>> {
+    let Read {
+        project: p,
+        provider,
+        bundle,
+        window: w,
+        deadline: d,
+        cli_session,
+    } = request;
     d.left()?;
     if !p.enabled(provider.service()) {
         return Err(Failed::blocked(
@@ -333,8 +387,8 @@ fn collect(
         ));
     }
     match provider {
-        Provider::Asc => apple::collect(p, bundle, w, d),
-        Provider::Revenuecat => charts::collect(p, w, d, cli_session),
+        Provider::Asc => apple::collect(p, bundle, w, d, collection),
+        Provider::Revenuecat => charts::collect(p, w, d, cli_session, collection),
         Provider::Sentry => {
             let org = p.studio.sentry_org.as_deref().ok_or_else(scope)?;
             let slug = p.app.sentry_project_slug.as_deref().ok_or_else(scope)?;
@@ -343,6 +397,7 @@ fn collect(
             })
         }
         Provider::Posthog => {
+            event_names(&p.spec.metrics.posthog_events)?;
             let inspection = if cli_session {
                 posthog::session_status(p, d)?
             } else {
@@ -354,6 +409,7 @@ fn collect(
                 config::scalar_text(p.app.posthog_project_id.as_ref()),
             )?;
             let mut metrics = events(w, bundle, &p.spec.metrics.posthog_events, |body| {
+                pace_event()?;
                 if cli_session {
                     posthog::session_query(p, body, d)
                 } else {
@@ -475,16 +531,7 @@ pub(crate) fn run(args: Args) -> u8 {
         let host = plan::host()?;
         let p = config::automation(args.common.project.as_deref(), &host)?;
         report.project_path = Some(build::path_text(&p.root));
-        let bundle = p
-            .app
-            .bundle_id
-            .as_deref()
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-            })
-            .ok_or_else(scope)?;
+        let bundle = bundle(&p.app)?;
         report.result.bundle_id = Some(bundle.to_owned());
         let w = Window::new(operation::now(), args.days)?;
         report.text.push(format!(
@@ -492,23 +539,24 @@ pub(crate) fn run(args: Args) -> u8 {
             w.start, w.end_exclusive
         ));
         report.stage = "metrics";
-        for service in [
-            Provider::Asc,
-            Provider::Revenuecat,
-            Provider::Sentry,
-            Provider::Posthog,
-        ] {
-            if args
-                .service
-                .map_or_else(|| p.enabled(service.service()), |v| v == service)
-            {
-                let session = args.cli_session && service != Provider::Asc;
-                let result = collect(&p, service, bundle, &w, d, session);
-                report
-                    .result
-                    .sources
-                    .push(Source::from_read(service, result, &w, session));
-            }
+        for service in Provider::select(&p, args.service) {
+            let session = service.session(args.cli_session);
+            let result = collect(
+                Read {
+                    project: &p,
+                    provider: service,
+                    bundle,
+                    window: &w,
+                    deadline: d,
+                    cli_session: session,
+                },
+                Collection::App,
+                || Ok(()),
+            );
+            report
+                .result
+                .sources
+                .push(Source::from_read(service, result, &w, session));
         }
         report.result.requested_window = Some(w);
         summarize(report)

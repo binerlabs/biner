@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-const ASC_VERSION: &str = "7.16.0";
+pub(crate) const ASC_VERSION: &str = "7.16.0";
 const READ_WRITE_GUARD: &str =
     r#"(version 1) (allow default) (deny file-write* (require-not (literal "/dev/null")))"#;
 
@@ -50,16 +50,12 @@ impl Cli {
                 "Configure the project's owner-only .asc/config.json. Global accounts and Keychain are not used.",
             ));
         }
-        let executable = process::Tools::new(Some(root))
-            .resolve("asc")
-            .filter(|p| trusted(p))
-            .map(Path::to_owned)
-            .ok_or_else(|| {
-                Failed::blocked(
-                    "asc_unavailable",
-                    "Use trusted ASC CLI 7.16.0 outside the project on PATH.",
-                )
-            })?;
+        let executable = trusted_tool(
+            &mut process::Tools::new(Some(root)),
+            "asc",
+            "asc_unavailable",
+        )?
+        .to_owned();
         let mut cli = Self {
             executable,
             scoped_config,
@@ -203,6 +199,25 @@ impl Transport for Cli {
             stderr: out.stderr,
         })
     }
+}
+
+pub(crate) fn trusted_tool<'a>(
+    tools: &'a mut process::Tools,
+    name: &'static str,
+    code: &'static str,
+) -> Outcome<&'a Path> {
+    let path = tools.resolve(name).ok_or_else(|| {
+        Failed::blocked(code, format!("No eligible {name} executable on PATH. Select an executable outside the project using an absolute PATH directory."))
+    })?;
+    if !trusted(path) {
+        return Err(Failed::blocked(
+            code,
+            format!(
+                "Found {name} but its resolved path is not trusted. Use a verified binary outside the project; the file and each parent must be owned by you or root and not writable by group or others. Do not change shared directory permissions."
+            ),
+        ));
+    }
+    Ok(path)
 }
 
 pub(crate) fn trusted(executable: &Path) -> bool {

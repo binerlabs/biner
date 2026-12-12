@@ -1,7 +1,7 @@
 //! ASC 7.16.0 (4ec961f), internal/cli/analytics and internal/asc report results.
 //! Apple Analytics Reports: App Store Downloads and Data completeness and
 //! corrections. A newer processing date replaces the whole event-date batch.
-use super::{Amount, Metric, Window, empty, invalid, scope};
+use super::{Amount, Collection, Metric, Window, empty, invalid, scope};
 use crate::{
     config::AutomationProject,
     operation::{self, Deadline, Failed, Outcome},
@@ -288,8 +288,16 @@ fn segment(file: &Path, app: &str, w: &Window, batch: &mut Batch, d: Deadline) -
     )
 }
 
-fn batches(meta: &Value, dir: &Path, app: &str, w: &Window, d: Deadline) -> Outcome<Batch> {
-    let mut latest = BTreeMap::<String, (&str, Option<Counts>)>::new();
+type Vintages<'a> = BTreeMap<String, (&'a str, Option<Counts>)>;
+
+fn batches<'a>(
+    meta: &'a Value,
+    dir: &Path,
+    app: &str,
+    w: &Window,
+    d: Deadline,
+) -> Outcome<Vintages<'a>> {
+    let mut latest = Vintages::new();
     let mut segments = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut instances = BTreeSet::new();
@@ -345,10 +353,7 @@ fn batches(meta: &Value, dir: &Path, app: &str, w: &Window, d: Deadline) -> Outc
             latest.insert(day, (processed, values));
         }
     }
-    Ok(latest
-        .into_iter()
-        .map(|(day, (_, values))| (day, values))
-        .collect())
+    Ok(latest)
 }
 
 fn daily_instances(cli: &mut impl Transport, report: &str, d: Deadline) -> Outcome {
@@ -424,12 +429,14 @@ fn downloads(cli: &mut Cli, app: &str, w: &Window, d: Deadline) -> Outcome<Vec<M
     let latest = batches(&meta, &output, app, w, d)?;
     let mut total = [0_i64; TYPES.len()];
     let mut dates = vec![];
-    for (day, values) in latest {
+    let mut processing = vec![];
+    for (day, (vintage, values)) in latest {
         if let Some(values) = values {
             for (dst, v) in total.iter_mut().zip(values) {
                 *dst = dst.checked_add(v).ok_or_else(invalid)?;
             }
             dates.push(day);
+            processing.push(vintage.to_owned());
         }
     }
     if dates.is_empty() {
@@ -446,6 +453,9 @@ fn downloads(cli: &mut Cli, app: &str, w: &Window, d: Deadline) -> Outcome<Vec<M
         .map(|((key, label), n)| {
             let mut m = Metric::new(key, label, "iOS device events", freshness);
             m.available_dates.clone_from(&dates);
+            if key == "first_time_downloads" {
+                m.processing_dates = std::mem::take(&mut processing);
+            }
             m.finish(Ok(Amount::Count(n)))
         })
         .collect())
@@ -582,6 +592,7 @@ pub(super) fn collect(
     bundle: &str,
     w: &Window,
     d: Deadline,
+    collection: Collection,
 ) -> Outcome<Vec<Metric>> {
     let mut asc = Asc(Cli::verify_root(&p.root, d)?);
     let app = asc.bind_bundle(
@@ -601,6 +612,10 @@ pub(super) fn collect(
             .finish(Err(e)),
         ]
     });
+    // Portfolio reads app-scoped downloads, not vendor-wide Sales and Trends.
+    if collection == Collection::Portfolio {
+        return Ok(metrics);
+    }
     let mut m = Metric::new(
         "app_units",
         "Sales and Trends: net iOS app units including refunds, excluding IAP, bundles, updates and redownloads.",
@@ -725,8 +740,8 @@ mod tests {
                 part(&old,"a1","2024-02-28\t11\tiPhone\tRedownload\t9\n")]}
         ]});
         let days = batches(&meta, root, "11", &w, deadline()).unwrap();
-        assert_eq!(days["2024-02-28"], Some([4, 0, 0, 0, 0]));
-        assert_eq!(days["2024-02-29"], Some([0, 0, 0, 0, 4]));
+        assert_eq!(days["2024-02-28"], ("2024-03-01", Some([4, 0, 0, 0, 0])));
+        assert_eq!(days["2024-02-29"], ("2024-03-01", Some([0, 0, 0, 0, 4])));
         assert!(batches(&meta, root, "12", &w, deadline()).is_err());
     }
 

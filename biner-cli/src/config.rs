@@ -14,12 +14,15 @@ use std::{
 mod automation_config;
 #[path = "build_selection.rs"]
 mod build_selection;
+#[path = "config_command.rs"]
+pub(crate) mod command;
 #[path = "config_manifest.rs"]
 mod manifest;
 pub(crate) use automation_config::*;
 pub(crate) use build_selection::{
-    BuildSelection, BundleKind, DistributionSelection, TestKind, TestSelection, build_scope,
-    resolve_build, resolve_distribution, resolve_simulator, resolve_tests,
+    BuildSelection, BundleKind, DistributionSelection, PackageRequirement, ReleaseInputs,
+    ReleasePackage, TestKind, TestSelection, build_scope, release_inputs, resolve_build,
+    resolve_distribution, resolve_simulator, resolve_tests,
 };
 
 const LIMIT: u64 = 1024 * 1024;
@@ -87,7 +90,11 @@ struct Pins {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Studio {
-    workflow_file: Option<String>,
+    #[serde(skip)]
+    pub preferred_release_tag_prefix: Option<String>,
+    #[serde(skip)]
+    pub rules_file: Option<String>,
+    pub workflow_file: Option<String>,
     pub sentry_org: Option<String>,
     #[serde(skip)]
     pub domain: Option<String>,
@@ -530,7 +537,7 @@ fn declared(root: &Path, value: &str) -> io::Result<PathBuf> {
     within(root, &root.join(path))
 }
 
-fn read(path: &Path) -> io::Result<String> {
+pub(crate) fn read(path: &Path) -> io::Result<String> {
     read_config(path, false)
 }
 
@@ -709,7 +716,7 @@ fn selector(s: &str) -> bool {
     s.split_once('/')
         .is_some_and(|(a, b)| literal(a) && literal(b))
 }
-fn display_name(s: &str) -> bool {
+pub(crate) fn display_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 120
         && s.bytes()
@@ -1604,6 +1611,8 @@ fn local_configs(
 ) {
     let mut state = State::Skipped;
     let mut mandatory = false;
+    let mut unknown =
+        "Base XCConfig path is missing, outside the project or not an .xcconfig file.";
     let rank = |s| match s {
         State::Fail => 4,
         State::Unknown => 3,
@@ -1627,6 +1636,7 @@ fn local_configs(
             continue;
         }
         let Some(text) = committed(&path) else {
+            unknown = "Cannot read the base XCConfig from Git HEAD. Check Git access and the committed non-secret base file. Uncommitted or ignored contents are not inspected.";
             update(State::Unknown);
             continue;
         };
@@ -1641,19 +1651,17 @@ fn local_configs(
                 continue;
             };
             mandatory |= !optional;
-            let Some((include, _)) = rest
+            let Some(include) = rest
                 .trim_start()
                 .strip_prefix('"')
                 .and_then(|s| s.split_once('"'))
+                .map(|(path, _)| Path::new(path))
+                .filter(|path| relative(path))
             else {
+                unknown = "Use a quoted, literal relative #include or #include? path in the committed base XCConfig.";
                 update(State::Unknown);
                 continue;
             };
-            let include = Path::new(include);
-            if !relative(include) {
-                update(State::Unknown);
-                continue;
-            }
             let parent = path.parent().expect("resolved base has parent");
             match secret(&parent.join(include)) {
                 Secret::Safe => (),
@@ -1675,7 +1683,7 @@ fn local_configs(
             State::Skipped => "No base XCConfig references declared.",
             State::Fail => "A mandatory local XCConfig include is missing or unsafe.",
             State::Warn => "An optional local XCConfig include is missing or unsafe.",
-            _ => "Base XCConfig or include syntax could not be verified.",
+            _ => unknown,
         },
     );
 }

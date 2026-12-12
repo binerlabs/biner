@@ -57,27 +57,78 @@ enum Signing {
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Binding {
-    project: PathBuf,
-    xcode_bundle: PathBuf,
-    target: String,
-    scheme: String,
-    configuration: String,
-    team: String,
-    asc_app_id: Option<String>,
-    asc_disabled: bool,
+    pub project: PathBuf,
+    pub xcode_bundle: PathBuf,
+    pub target: String,
+    pub scheme: String,
+    pub configuration: String,
+    pub team: String,
+    pub asc_app_id: Option<String>,
+    pub asc_disabled: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Receipt {
-    schema_version: u8,
+    pub schema_version: u8,
     created_at_unix: u64,
-    binding: Binding,
+    pub binding: Binding,
     pub identity: Identity,
     pub archive_sha256: String,
     archive_signing: Signing,
     pub ipa: Option<Ipa>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_lineage: Option<crate::lineage::Lineage>,
+}
+
+impl Receipt {
+    /// Validate local metadata only. This does not read or verify the artifact.
+    pub(crate) fn matches_upload(&self, identity: &Identity, app: &str) -> bool {
+        use std::path::Component;
+
+        let b = &self.binding;
+        let literal = |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
+        let canonical_syntax = |p: &Path| {
+            p.is_absolute()
+                && p.components().collect::<PathBuf>().as_os_str() == p.as_os_str()
+                && !p.components().any(|c| matches!(c, Component::ParentDir))
+        };
+        self.schema_version == 1
+            && self.created_at_unix > 0
+            && self.identity == *identity
+            && identity.bundle_id.contains('.')
+            && identity.bundle_id.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+            && canonical_syntax(&b.project)
+            && canonical_syntax(&b.xcode_bundle)
+            && b.xcode_bundle.starts_with(&b.project)
+            && b.xcode_bundle != b.project
+            && b.xcode_bundle
+                .extension()
+                .is_some_and(|ext| ext == "xcodeproj" || ext == "xcworkspace")
+            && literal(&b.target)
+            && literal(&b.scheme)
+            && b.configuration == "Release"
+            && b.team.len() == 10
+            && b.team
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && !b.asc_disabled
+            && b.asc_app_id.as_deref().is_none_or(|id| id == app)
+            && self.ipa.as_ref().is_some_and(|ipa| {
+                let path = &ipa.relative_path;
+                if path.components().collect::<PathBuf>().as_os_str() != path.as_os_str() {
+                    return false;
+                }
+                let mut parts = path.components();
+                matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(Component::Normal(export)), Some(Component::Normal(output)), Some(Component::Normal(file)), None)
+                        if export.to_str().and_then(|s| s.strip_prefix("export-"))
+                            .is_some_and(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+                            && output == "output"
+                            && Path::new(file).extension().is_some_and(|ext| ext == "ipa"))
+            })
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -365,13 +416,15 @@ fn validate_settings(
     })
 }
 
+pub(crate) fn valid_number(s: &str) -> bool {
+    s.len() <= 32
+        && s.split('.').count() <= 3
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn number(value: &Value) -> Option<&str> {
-    value.as_str().filter(|s| {
-        s.len() <= 32
-            && s.split('.').count() <= 3
-            && s.split('.')
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    })
+    value.as_str().filter(|s| valid_number(s))
 }
 
 pub(crate) fn reopen(ctx: &Context<'_>, supplied: &Path) -> Outcome<(PathBuf, Receipt)> {
