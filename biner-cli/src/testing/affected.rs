@@ -56,7 +56,7 @@ pub(crate) fn run(
 ) -> Outcome {
     let phase = crate::profile::phase("test_affected_selection");
     report.stage = "affected_selection";
-    let requested = selected_targets(plan, kind, None)?;
+    let requested = selected_targets(plan, kind, &[])?;
     let role = match rt.role {
         Role::Primary => "primary",
         Role::Peer => "peer",
@@ -132,7 +132,7 @@ pub(crate) fn run(
     }
     let selection = match selection {
         Ok(targets) => Selection::Affected { kind, targets },
-        Err(_) => Selection::Standard { kind, only: None },
+        Err(_) => Selection::Standard { kind, only: &[] },
     };
     execute(rt, cache, plan, selection, report)?;
     if let Some((guard, baseline)) = proof {

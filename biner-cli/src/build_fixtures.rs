@@ -395,6 +395,100 @@ esac"#,
 }
 
 #[test]
+fn focused_suites_share_one_serial_run_without_expanding_to_other_tests() {
+    use crate::{
+        config::{TestKind, TestSelection},
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        testing::{self, Selection},
+    };
+    if !isolated_runtime_fixture(
+        "focused_suites_share_one_serial_run_without_expanding_to_other_tests",
+    ) {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let host = f.host();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    f.native(
+        r#"[ "${12}" = NO ] && [ "${14}" = 1 ] && [ "${16}" = 1 ] || exit 91
+[ -z "${TEST_RUNNER_BINER_QA_PHASE+x}" ] || exit 92
+/bin/mkdir "${18}""#,
+    );
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ xcresulttool:get) /bin/cat {base}/"$4" ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            base = shell_path(&f.base),
+        ),
+    );
+    let plan = TestSelection {
+        targets: [("Unit".into(), TestKind::Unit)].into(),
+        plan: None,
+    };
+    let invoke = |only: &[String]| {
+        let mut report = Report::new("test");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+        let device = json!({"deviceId": PRIMARY});
+        let cases: Vec<_> = only.iter().map(|selector| {
+            let suite = selector.strip_prefix("Unit/").unwrap();
+            json!({"nodeType":"Test Case","name":"testSave","nodeIdentifier":format!("{suite}/testSave()"),"result":"Passed"})
+        }).collect();
+        let summary = json!({
+            "result":"Passed","totalTestCount":cases.len(),"passedTests":cases.len(),
+            "failedTests":0,"skippedTests":0,"expectedFailures":0,
+            "devicesAndConfigurations":[{"device":device}],"testFailures":[]
+        });
+        let tree = json!({"devices":[device],"testNodes":[
+            {"name":"Unit","nodeType":"Unit test bundle","children":cases}
+        ]});
+        write(&f.base.join("summary"), summary.to_string());
+        write(&f.base.join("tests"), tree.to_string());
+        let selection = Selection::Standard {
+            kind: TestKind::Unit,
+            only,
+        };
+        testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report).unwrap();
+        let argv = fs::read_to_string(f.base.join("argv")).unwrap();
+        assert!(
+            argv.lines().skip(18).eq(only
+                .iter()
+                .map(|s| format!("-only-testing:{s}"))
+                .chain(["test".into()]))
+        );
+        serde_json::to_value(report).unwrap()["result"]["cases"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let suites = ["Unit/Data", "Unit/Time", "Unit/Events", "Unit/Access"].map(String::from);
+    let separate: Vec<_> = suites.chunks(1).flat_map(invoke).collect();
+    let before = f.spawns();
+    let grouped = invoke(&suites);
+    assert_eq!(grouped, separate);
+    assert_eq!(before, 4);
+    assert_eq!(f.spawns() - before, 1);
+    eprintln!("Isolated replay: {before} individual native runs vs 1 grouped, identical cases");
+}
+
+#[test]
 fn affected_tests_use_exact_verified_target_selectors_and_fall_back_for_app_changes() {
     use crate::{
         config::TestKind,

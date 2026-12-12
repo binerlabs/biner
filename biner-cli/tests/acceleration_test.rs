@@ -61,6 +61,7 @@ fn usage_errors_precede_any_operation() {
         &["run", "--compact"][..],
         &["run", "--if-changed", "--no-build"],
         &["test", "--affected", "--only", "Unit"],
+        &["test", "--only", "Unit/A", "--only", "Unit/B", "--affected"],
         &["logs", "--follow", "--json"],
         &["logs", "--follow", "--since", "1m"],
         &["profile", "--compare", "one"],
