@@ -10,10 +10,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[path = "config_automation.rs"]
+mod automation_config;
 #[path = "build_selection.rs"]
 mod build_selection;
 #[path = "config_manifest.rs"]
 mod manifest;
+pub(crate) use automation_config::*;
 pub(crate) use build_selection::{
     BuildSelection, BundleKind, DistributionSelection, TestKind, TestSelection, build_scope,
     resolve_build, resolve_distribution, resolve_simulator, resolve_tests,
@@ -25,7 +28,8 @@ const BINER_TOML: &str = "biner.toml";
 type Finding = (&'static str, State, bool, String);
 type Loaded = Result<(Pins, Toggles), &'static str>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lower")]
 pub enum Service {
     Asc,
     RevenueCat,
@@ -84,7 +88,17 @@ struct Pins {
 #[serde(default)]
 pub struct Studio {
     workflow_file: Option<String>,
-    sentry_org: Option<String>,
+    pub sentry_org: Option<String>,
+    #[serde(skip)]
+    pub domain: Option<String>,
+    #[serde(skip)]
+    pub cloudflare_zone: Option<String>,
+    #[serde(skip)]
+    pub primary_research_storefront: Option<String>,
+    #[serde(skip)]
+    pub posthog_host: Option<String>,
+    #[serde(skip)]
+    pub bundle_id_prefix: Option<String>,
     shared_env_file: Option<PathBuf>,
     asc_private_key_path: Option<PathBuf>,
     pub primary_simulator_udid: Option<String>,
@@ -92,50 +106,50 @@ pub struct Studio {
     pub icloud_peer_simulator_udid: Option<String>,
     pub icloud_peer_simulator_name: Option<String>,
     #[serde(skip)]
-    apple_development_team: Option<String>,
+    pub apple_development_team: Option<String>,
     #[serde(skip)]
     apple_iap_key_path: Option<PathBuf>,
     #[serde(skip)]
     migrated: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
-struct App {
-    name: Option<String>,
-    slug: Option<String>,
-    sku: Option<String>,
-    primary_locale: Option<String>,
-    apple_team_override: Option<String>,
-    bundle_id: Option<String>,
-    app_target: Option<String>,
-    xcode_project_or_workspace: Option<String>,
-    scheme: Option<String>,
-    deployment_target: Option<Scalar>,
-    supported_platforms: Option<Words>,
-    asc_app_id: Option<Scalar>,
-    revenuecat_project_id: Option<String>,
-    sentry_project_slug: Option<String>,
-    sentry_project_id: Option<Scalar>,
-    posthog_project_id: Option<Scalar>,
-    cloudflare_worker_name: Option<String>,
-    cloudflare_account_id: Option<String>,
-    cloudflare_zone_id: Option<String>,
-    cloudkit_container_id: Option<String>,
-    revenuecat_apple_app_id: Option<String>,
-    revenuecat_entitlement_ids: Option<Vec<String>>,
-    revenuecat_offering_ids: Option<Vec<String>>,
-    asc_subscription_group_ids: Option<Vec<String>>,
-    asc_store_product_ids: Option<Vec<String>>,
-    asc_iap_resource_ids: Option<Vec<String>>,
-    revenuecat_product_ids: Option<Vec<String>>,
-    revenuecat_package_ids: Option<Vec<String>>,
-    internal_testflight_group_id: Option<String>,
-    posthog_org_id: Option<String>,
-    posthog_host_override: Option<String>,
-    website_url: Option<String>,
-    public_contact_email: Option<String>,
-    github_repo: Option<String>,
+pub(crate) struct App {
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub sku: Option<String>,
+    pub primary_locale: Option<String>,
+    pub apple_team_override: Option<String>,
+    pub bundle_id: Option<String>,
+    pub app_target: Option<String>,
+    pub xcode_project_or_workspace: Option<String>,
+    pub scheme: Option<String>,
+    pub deployment_target: Option<Scalar>,
+    pub supported_platforms: Option<Words>,
+    pub asc_app_id: Option<Scalar>,
+    pub revenuecat_project_id: Option<String>,
+    pub sentry_project_slug: Option<String>,
+    pub sentry_project_id: Option<Scalar>,
+    pub posthog_project_id: Option<Scalar>,
+    pub cloudflare_worker_name: Option<String>,
+    pub cloudflare_account_id: Option<String>,
+    pub cloudflare_zone_id: Option<String>,
+    pub cloudkit_container_id: Option<String>,
+    pub revenuecat_apple_app_id: Option<String>,
+    pub revenuecat_entitlement_ids: Option<Vec<String>>,
+    pub revenuecat_offering_ids: Option<Vec<String>>,
+    pub asc_subscription_group_ids: Option<Vec<String>>,
+    pub asc_store_product_ids: Option<Vec<String>>,
+    pub asc_iap_resource_ids: Option<Vec<String>>,
+    pub revenuecat_product_ids: Option<Vec<String>>,
+    pub revenuecat_package_ids: Option<Vec<String>>,
+    pub internal_testflight_group_id: Option<String>,
+    pub posthog_org_id: Option<String>,
+    pub posthog_host_override: Option<String>,
+    pub website_url: Option<String>,
+    pub public_contact_email: Option<String>,
+    pub github_repo: Option<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
@@ -222,9 +236,9 @@ struct CloudBinding {
     container: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
-enum Scalar {
+pub(crate) enum Scalar {
     Text(String),
     Number(u64),
     Decimal(f64),
@@ -239,9 +253,9 @@ impl Scalar {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
-enum Words {
+pub(crate) enum Words {
     Text(String),
     List(Vec<String>),
 }
@@ -1131,7 +1145,7 @@ fn pbx_targets(path: &Path, data: &Value) -> Option<Vec<Target>> {
     Some(targets)
 }
 
-fn pbx_group(
+pub(crate) fn pbx_group(
     objects: &serde_json::Map<String, Value>,
     id: &Value,
     tail: &Path,
@@ -1318,34 +1332,8 @@ fn site(
     website: Option<Website>,
     rows: &mut Vec<Finding>,
 ) -> (bool, bool, bool, Option<String>, bool) {
-    let declared_site = website.is_some();
+    let (found, unsafe_path) = select_site(root, website.as_ref());
     let explicit = website.unwrap_or_default();
-    let mut unsafe_path = false;
-    let found = if let Some(path) = &explicit.path {
-        declared(root, path)
-            .map_err(|e| {
-                unsafe_path = e.kind() != io::ErrorKind::NotFound;
-                State::Fail
-            })
-            .and_then(|site| {
-                package(root, &site)
-                    .filter(astro)
-                    .map(|p| (site, p))
-                    .ok_or(State::Fail)
-            })
-    } else {
-        let mut candidates = ["website", "web"].into_iter().filter_map(|directory| {
-            let site = declared(root, directory).ok()?;
-            let p = package(root, &site).filter(astro)?;
-            Some((site, p))
-        });
-        match (candidates.next(), candidates.next()) {
-            (Some(a), None) => Ok(a),
-            (Some(_), Some(_)) => Err(State::Unknown),
-            _ if declared_site => Err(State::Fail),
-            _ => Err(State::Skipped),
-        }
-    };
     let (site, p) = match found {
         Ok(pair) => pair,
         Err(status) => {
@@ -1732,8 +1720,24 @@ pub fn inspect(
     root: &Path,
     explicit: Option<&Path>,
     home: Option<&Path>,
-    mut plist: impl FnMut(&Path) -> Option<Value>,
+    plist: impl FnMut(&Path) -> Option<Value>,
     committed: impl FnMut(&Path) -> Option<String>,
+) -> Project {
+    inspect_documents(
+        root,
+        explicit,
+        documents(root, home, true),
+        plist,
+        Some(committed),
+    )
+}
+
+fn inspect_documents(
+    root: &Path,
+    explicit: Option<&Path>,
+    (settings, context, spec, mut invalid): (Loaded, Context, Gen, bool),
+    mut plist: impl FnMut(&Path) -> Option<Value>,
+    committed: Option<impl FnMut(&Path) -> Option<String>>,
 ) -> Project {
     let mut rows = Vec::new();
     row(
@@ -1753,7 +1757,6 @@ pub fn inspect(
             format!("{name} {}.", if exists { "present" } else { "not present" }),
         );
     }
-    let (settings, context, spec, mut invalid) = documents(root, home, true);
     let options_error = settings.as_ref().err().copied();
     invalid |= options_error.is_some();
     let (Pins { studio, app }, toggles) = settings.unwrap_or_default();
@@ -2246,21 +2249,23 @@ pub fn inspect(
     ];
     integrations[Service::RevenueCat as usize].conflict |= rc_invalid;
     invalid |= integrations.iter().any(|s| s.conflict);
-    let base = generated
-        .iter()
-        .chain(static_target.iter())
-        .flat_map(|t| &t.base_configs)
-        .collect();
-    local_configs(
-        root,
-        base,
-        [Service::RevenueCat, Service::Sentry, Service::PostHog]
-            .into_iter()
-            .any(|s| integrations[s as usize].selection == Selection::Enabled),
-        &mut rows,
-        committed,
-    );
-    credentials(root, &studio, &integrations, &mut rows);
+    if let Some(committed) = committed {
+        let base = generated
+            .iter()
+            .chain(static_target.iter())
+            .flat_map(|t| &t.base_configs)
+            .collect();
+        local_configs(
+            root,
+            base,
+            [Service::RevenueCat, Service::Sentry, Service::PostHog]
+                .into_iter()
+                .any(|s| integrations[s as usize].selection == Selection::Enabled),
+            &mut rows,
+            committed,
+        );
+        credentials(root, &studio, &integrations, &mut rows);
+    }
     row(
         &mut rows,
         "config",
@@ -2287,7 +2292,7 @@ pub fn inspect(
     }
 }
 
-fn scalar_text(s: Option<&Scalar>) -> Option<String> {
+pub(crate) fn scalar_text(s: Option<&Scalar>) -> Option<String> {
     match s? {
         Scalar::Text(s) => literal_settings(Some(s.clone())),
         Scalar::Number(n) => Some(n.to_string()),

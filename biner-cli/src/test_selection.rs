@@ -14,6 +14,44 @@ pub(crate) struct TestSelection {
     pub targets: BTreeMap<String, TestKind>,
 }
 
+impl TestSelection {
+    /// A missing integration toggle cannot override positive native evidence.
+    pub(crate) fn native_gates(
+        root: &Path,
+        selection: &BuildSelection,
+        mut plist: impl FnMut(&Path) -> Option<Value>,
+    ) -> Result<(bool, bool), &'static str> {
+        let native = pbx(root, &selection.app_project, &mut plist)
+            .ok_or(INVALID_TARGET)?
+            .into_iter()
+            .find(|t| t.name == selection.app_target)
+            .ok_or(INVALID_TARGET)?;
+        let mut invalid = false;
+        let spec = document(root, "project.yml", yaml::<Gen>, &mut invalid);
+        if invalid {
+            return Err(INVALID_TARGET);
+        }
+        let generated = gen_target(spec, root, Some(&selection.app_target))
+            .0
+            .map_err(|_| INVALID_TARGET)?;
+        let mut purchase = false;
+        let mut cloudkit = false;
+        for target in std::iter::once(native).chain(generated) {
+            purchase |= target
+                .packages
+                .iter()
+                .any(|name| package_matches(name, &["RevenueCat", "purchases-ios"]));
+            cloudkit |= target
+                .entitlements
+                .services
+                .iter()
+                .any(|service| service == "CloudKit")
+                || !target.entitlements.containers.is_empty();
+        }
+        Ok((purchase, cloudkit))
+    }
+}
+
 #[derive(Deserialize)]
 struct Scheme {
     #[serde(rename = "TestAction")]

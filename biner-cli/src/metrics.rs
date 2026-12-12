@@ -1,0 +1,606 @@
+//! On-demand aggregate reads. Keep provider data out of the report type.
+use crate::{
+    build,
+    config::{self, AutomationProject, Service},
+    operation::{self, Common, Deadline, Failed, Outcome, Report},
+    plan,
+    providers::{posthog, sentry},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+mod apple;
+mod charts;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Config {
+    pub(crate) posthog_events: Vec<String>,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    #[command(flatten)]
+    common: Common,
+    /// Request 1–90 complete UTC days, excluding today.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=90))]
+    days: u64,
+    /// Read just this enabled service. Uses scoped credentials, never captures events.
+    #[arg(long, value_enum)]
+    service: Option<Provider>,
+    /// Use existing CLI sessions for RevenueCat, Sentry and PostHog reads. Apple auth is unchanged.
+    #[arg(long)]
+    cli_session: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Provider {
+    Asc,
+    Revenuecat,
+    Sentry,
+    Posthog,
+}
+
+impl Provider {
+    fn service(self) -> Service {
+        match self {
+            Self::Asc => Service::Asc,
+            Self::Revenuecat => Service::RevenueCat,
+            Self::Sentry => Service::Sentry,
+            Self::Posthog => Service::PostHog,
+        }
+    }
+}
+
+const DAY: u64 = 86_400;
+
+#[derive(Serialize)]
+struct Window {
+    start: String,
+    end_exclusive: String,
+    timezone: &'static str,
+    #[serde(skip)]
+    first_unix: u64,
+    #[serde(skip)]
+    end_unix: u64,
+    #[serde(skip)]
+    dates: Vec<String>,
+}
+
+fn date(seconds: u64) -> Outcome<String> {
+    let invalid = || Failed::new("invalid_date", "Check the system clock and report dates.");
+    let seconds: libc::time_t = seconds.try_into().map_err(|_| invalid())?;
+    let mut tm = std::mem::MaybeUninit::uninit();
+    // gmtime_r initializes the caller's tm on success and never mutates process TZ.
+    let tm = unsafe { libc::gmtime_r(&seconds, tm.as_mut_ptr()).as_ref() }.ok_or_else(invalid)?;
+    if !(70..=8099).contains(&tm.tm_year) {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    ))
+}
+
+impl Window {
+    fn new(now: u64, days: u64) -> Outcome<Self> {
+        let end_unix = now - now % DAY;
+        let first_unix = end_unix
+            .checked_sub(days * DAY)
+            .ok_or_else(|| Failed::new("clock_invalid", "Check the system clock."))?;
+        let dates = (0..days)
+            .map(|n| date(first_unix + n * DAY))
+            .collect::<Outcome<Vec<_>>>()?;
+        Ok(Self {
+            start: date(first_unix)?,
+            end_exclusive: date(end_unix)?,
+            first_unix,
+            end_unix,
+            dates,
+            timezone: "UTC",
+        })
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Fields {
+    bundle_id: Option<String>,
+    requested_window: Option<Window>,
+    partial: bool,
+    sources: Vec<Source>,
+}
+
+#[derive(Serialize)]
+struct Source {
+    service: Provider,
+    origin: &'static str,
+    observed_at_unix: u64,
+    status: &'static str,
+    metrics: Option<Vec<Metric>>,
+    failure: Option<Failed>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Amount {
+    Count(i64),
+    Decimal(String),
+    Conversion {
+        numerator: u64,
+        denominator: u64,
+        ratio: f64,
+    },
+}
+
+#[derive(Serialize)]
+struct Metric {
+    metric: &'static str,
+    definition: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<String>,
+    unit: &'static str,
+    currency: Option<String>,
+    timezone: &'static str,
+    available_dates: Vec<String>,
+    computed_at_unix: Option<u64>,
+    freshness: &'static str,
+    value: Option<Amount>,
+    failure: Option<Failed>,
+}
+
+impl Metric {
+    fn new(
+        metric: &'static str,
+        definition: &'static str,
+        unit: &'static str,
+        freshness: &'static str,
+    ) -> Self {
+        Self {
+            metric,
+            definition,
+            unit,
+            freshness,
+            event: None,
+            currency: None,
+            timezone: "UTC",
+            available_dates: vec![],
+            computed_at_unix: None,
+            value: None,
+            failure: None,
+        }
+    }
+
+    fn finish(mut self, result: Outcome<Amount>) -> Self {
+        match result {
+            Ok(value) => self.value = Some(value),
+            Err(error) => self.failure = Some(error),
+        }
+        self
+    }
+}
+
+fn invalid() -> Failed {
+    Failed::new(
+        "invalid_aggregate",
+        "Check the provider's aggregate response format, dates, completeness and numeric bounds.",
+    )
+}
+
+fn scope() -> Failed {
+    Failed::blocked(
+        "metrics_binding_unverified",
+        "Verify the app bundle and exact provider organization, project and app bindings with setup --plan --auth.",
+    )
+}
+
+fn empty() -> Failed {
+    Failed::blocked(
+        "metrics_unavailable",
+        "No complete matching aggregate was reported. Check reporting delay, scope and access; missing data is not zero.",
+    )
+}
+
+fn count(value: &Value) -> Outcome<i64> {
+    value.as_i64().filter(|&v| v >= 0).ok_or_else(invalid)
+}
+
+fn verified(evidence: &Value, org: Option<&str>, project: Option<String>) -> Outcome {
+    if evidence["bound"] != true
+        || org.is_none()
+        || project.is_none()
+        || evidence["org"].as_str() != org
+        || evidence["project_id"].as_str() != project.as_deref()
+    {
+        return Err(scope());
+    }
+    Ok(())
+}
+
+// Sentry Apple's default release name is CFBundleIdentifier@shortVersion+build.
+// Project scope alone cannot establish which app emitted an error.
+fn errors(
+    w: &Window,
+    target: &str,
+    bundle: &str,
+    read: impl FnOnce(&[&str]) -> Outcome<Value>,
+) -> Outcome<Vec<Metric>> {
+    let range = format!("{}T00:00:00Z..{}T00:00:00Z", w.start, w.end_exclusive);
+    let filter = format!("release:{bundle}@*");
+    let reply = read(&[
+        "explore", target, "-F", "count()", "--period", &range, "-q", &filter, "--fresh", "--json",
+    ])?;
+    let rows = reply["data"].as_array().ok_or_else(invalid)?;
+    let mut m = Metric::new(
+        "errors",
+        "Sentry errors in releases named <bundle>@… across environments; not unique users or crashes.",
+        "events",
+        "Fresh Explore query; ingestion delay unknown.",
+    );
+    let value = match rows.as_slice() {
+        [] => Err(empty()),
+        [row] => count(&row["count()"]).map(Amount::Count),
+        _ => Err(invalid()),
+    };
+    if value.is_ok() {
+        m.available_dates.clone_from(&w.dates);
+    }
+    Ok(vec![m.finish(value)])
+}
+
+// PostHog iOS sets $app_namespace from Bundle.main. Both interpolated strings are
+// allowlisted literals, never query fragments; epoch comparisons ignore project TZ.
+fn events(
+    w: &Window,
+    bundle: &str,
+    names: &[String],
+    mut query: impl FnMut(&Value) -> Outcome<Value>,
+) -> Outcome<Vec<Metric>> {
+    let mut unique = BTreeSet::new();
+    if names.is_empty()
+        || names.len() > 20
+        || names.iter().any(|n| {
+            n.trim().is_empty()
+                || n.len() > 100
+                || !unique.insert(n)
+                || !n
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_$ .:-".contains(&b))
+        })
+    {
+        return Err(Failed::blocked(
+            "posthog_events_required",
+            "Set metrics.posthog_events to 1–20 distinct nonempty event names (up to 100 ASCII letters, digits, spaces or _$.:-).",
+        ));
+    }
+    let mut metrics = Vec::with_capacity(names.len());
+    for name in names {
+        let sql = format!(
+            "SELECT count() AS total FROM events WHERE properties.$app_namespace = '{bundle}' AND event = '{name}' AND toUnixTimestamp(timestamp) >= {} AND toUnixTimestamp(timestamp) < {}",
+            w.first_unix, w.end_unix
+        );
+        let body = json!({"query":{"kind":"HogQLQuery", "query":sql}, "refresh":"force_blocking"});
+        let result = query(&body).and_then(|reply| {
+            if reply["is_cached"] == true
+                || reply["query_status"]["complete"] == false
+                || reply["hasMore"] == true
+                || !reply["error"].is_null()
+            {
+                return Err(Failed::blocked(
+                    "posthog_pending",
+                    "Retry after a complete, uncached Query Read response is available.",
+                ));
+            }
+            match reply["results"].as_array().ok_or_else(invalid)?.as_slice() {
+                [] => Err(empty()),
+                [row] if row.as_array().is_some_and(|r| r.len() == 1) => {
+                    count(&row[0]).map(Amount::Count)
+                }
+                _ => Err(invalid()),
+            }
+        });
+        let mut m = Metric::new(
+            "event_count",
+            "PostHog events matching this name and the iOS bundle namespace; not unique people.",
+            "events",
+            "Uncached query; ingestion delay unknown.",
+        );
+        m.event = Some(name.clone());
+        if result.is_ok() {
+            m.available_dates.clone_from(&w.dates);
+        }
+        metrics.push(m.finish(result));
+    }
+    Ok(metrics)
+}
+
+fn collect(
+    p: &AutomationProject,
+    provider: Provider,
+    bundle: &str,
+    w: &Window,
+    d: Deadline,
+    cli_session: bool,
+) -> Outcome<Vec<Metric>> {
+    d.left()?;
+    if !p.enabled(provider.service()) {
+        return Err(Failed::blocked(
+            "service_not_enabled",
+            "Enable and bind the requested metrics integration first.",
+        ));
+    }
+    match provider {
+        Provider::Asc => apple::collect(p, bundle, w, d),
+        Provider::Revenuecat => charts::collect(p, w, d, cli_session),
+        Provider::Sentry => {
+            let org = p.studio.sentry_org.as_deref().ok_or_else(scope)?;
+            let slug = p.app.sentry_project_slug.as_deref().ok_or_else(scope)?;
+            errors(w, &format!("{org}/{slug}"), bundle, |args| {
+                sentry::read(p, args, d, cli_session)
+            })
+        }
+        Provider::Posthog => {
+            let inspection = if cli_session {
+                posthog::session_status(p, d)?
+            } else {
+                posthog::inspect(p, d)?
+            };
+            verified(
+                &inspection.evidence,
+                p.app.posthog_org_id.as_deref(),
+                config::scalar_text(p.app.posthog_project_id.as_ref()),
+            )?;
+            let mut metrics = events(w, bundle, &p.spec.metrics.posthog_events, |body| {
+                if cli_session {
+                    posthog::session_query(p, body, d)
+                } else {
+                    posthog::query(p, body, d)
+                }
+            })?;
+            if cli_session {
+                for metric in &mut metrics {
+                    metric.freshness =
+                        "CLI aggregate; cache freshness and ingestion delay unknown.";
+                }
+            }
+            Ok(metrics)
+        }
+    }
+}
+
+impl Source {
+    fn from_read(
+        service: Provider,
+        read: Outcome<Vec<Metric>>,
+        window: &Window,
+        cli_session: bool,
+    ) -> Self {
+        let (metrics, failure, status) = match read {
+            Err(e) => {
+                let status = if e.blocked { "BLOCKED" } else { "FAIL" };
+                (None, Some(e), status)
+            }
+            Ok(metrics) => {
+                let status = if metrics.iter().any(|m| m.value.is_some()) {
+                    if metrics.iter().any(|m| {
+                        m.failure.is_some() || m.available_dates.len() < window.dates.len()
+                    }) {
+                        "PARTIAL"
+                    } else {
+                        "PASS"
+                    }
+                } else if metrics
+                    .iter()
+                    .any(|m| m.failure.as_ref().is_some_and(|e| !e.blocked))
+                {
+                    "FAIL"
+                } else {
+                    "BLOCKED"
+                };
+                (Some(metrics), None, status)
+            }
+        };
+        Self {
+            service,
+            origin: if cli_session {
+                "cli_session"
+            } else {
+                "scoped_credential"
+            },
+            observed_at_unix: operation::now(),
+            status,
+            metrics,
+            failure,
+        }
+    }
+}
+
+fn summarize(report: &mut Report<Fields>) -> Outcome {
+    let mut available = false;
+    let mut failed = false;
+    for source in &report.result.sources {
+        let label = source.service.service().slug();
+        available |= matches!(source.status, "PASS" | "PARTIAL");
+        failed |= source.status == "FAIL";
+        report.result.partial |= source.status != "PASS";
+        report.text.push(format!("{label}: {}", source.status));
+        if let Some(e) = &source.failure {
+            report.text.push(format!("{}: {}", e.code, e.message));
+        }
+        for m in source.metrics.iter().flatten() {
+            let value = match &m.value {
+                Some(Amount::Count(n)) => n.to_string(),
+                Some(Amount::Decimal(amount)) => amount.clone(),
+                Some(Amount::Conversion {
+                    numerator,
+                    denominator,
+                    ..
+                }) => format!("{numerator}/{denominator}"),
+                None => "unavailable".into(),
+            };
+            report.text.push(format!(
+                "  {}: {value} {} ({} days, {}). {} {}",
+                m.event.as_deref().unwrap_or(m.metric),
+                m.currency.as_deref().unwrap_or(m.unit),
+                m.available_dates.len(),
+                m.timezone,
+                m.definition,
+                m.freshness
+            ));
+            if let Some(e) = &m.failure {
+                report.text.push(format!("  {}: {}", e.code, e.message));
+            }
+        }
+    }
+    if available {
+        Ok(())
+    } else if failed {
+        Err(Failed::new(
+            "metrics_failed",
+            "No aggregates returned. Resolve the source failures above.",
+        ))
+    } else {
+        Err(Failed::blocked(
+            "metrics_unavailable",
+            "No available aggregates. Check enabled services, app bindings, read permissions and reporting delays.",
+        ))
+    }
+}
+
+pub(crate) fn run(args: Args) -> u8 {
+    Report::<Fields>::perform("metrics", &args.common, |report, d| {
+        let host = plan::host()?;
+        let p = config::automation(args.common.project.as_deref(), &host)?;
+        report.project_path = Some(build::path_text(&p.root));
+        let bundle = p
+            .app
+            .bundle_id
+            .as_deref()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            })
+            .ok_or_else(scope)?;
+        report.result.bundle_id = Some(bundle.to_owned());
+        let w = Window::new(operation::now(), args.days)?;
+        report.text.push(format!(
+            "UTC days: {} to {} (exclusive).",
+            w.start, w.end_exclusive
+        ));
+        report.stage = "metrics";
+        for service in [
+            Provider::Asc,
+            Provider::Revenuecat,
+            Provider::Sentry,
+            Provider::Posthog,
+        ] {
+            if args
+                .service
+                .map_or_else(|| p.enabled(service.service()), |v| v == service)
+            {
+                let session = args.cli_session && service != Provider::Asc;
+                let result = collect(&p, service, bundle, &w, d, session);
+                report
+                    .result
+                    .sources
+                    .push(Source::from_read(service, result, &w, session));
+            }
+        }
+        report.result.requested_window = Some(w);
+        summarize(report)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_utc_days_ignore_current_partial_day() {
+        let seven = Window::new(1_709_251_200 + 86_399, 7).unwrap();
+        assert_eq!(seven.start, "2024-02-23");
+        assert_eq!(seven.end_exclusive, "2024-03-01");
+        let month = Window::new(1_709_251_200, 30).unwrap();
+        assert_eq!(month.start, "2024-01-31");
+        assert_eq!(month.dates.last().unwrap(), "2024-02-29");
+    }
+
+    #[test]
+    fn exact_scope_and_sentry_explore_table() {
+        let evidence = json!({"org":"test","project_id":"12","bound":true,"sdk_verified":false});
+        assert!(verified(&evidence, Some("test"), Some("12".into())).is_ok());
+        assert!(verified(&evidence, Some("test"), Some("2".into())).is_err());
+        let w = Window::new(1_709_251_200, 7).unwrap();
+        // Sentry Explore events API, table data[]; sentry 4.7.0 explore --help.
+        let rows = errors(&w, "test/reader", "example.reader", |args| {
+            assert_eq!(
+                args,
+                [
+                    "explore",
+                    "test/reader",
+                    "-F",
+                    "count()",
+                    "--period",
+                    "2024-02-23T00:00:00Z..2024-03-01T00:00:00Z",
+                    "-q",
+                    "release:example.reader@*",
+                    "--fresh",
+                    "--json"
+                ]
+            );
+            Ok(json!({"data":[{"count()":0}],"context":"SECRET_RESPONSE"}))
+        })
+        .unwrap();
+        assert!(matches!(rows[0].value, Some(Amount::Count(0))));
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("SECRET_RESPONSE")
+        );
+        let rows = errors(&w, "test/reader", "example.reader", |_| {
+            Ok(json!({"data":[]}))
+        })
+        .unwrap();
+        assert!(rows[0].value.is_none());
+    }
+
+    #[test]
+    fn posthog_queries_are_aggregate_only_and_preserve_partial_results() {
+        let w = Window::new(1_709_251_200, 1).unwrap();
+        assert!(
+            events(
+                &w,
+                "example.reader",
+                &["x' OR true".into()],
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+        let mut calls = 0;
+        let names = ["opened".into(), "paused".into(), "resumed".into()];
+        let rows = events(&w,"example.reader",&names,|body| {
+            let event = &names[calls];
+            calls += 1;
+            assert_eq!(body, &json!({"refresh":"force_blocking","query":{"kind":"HogQLQuery","query":format!("SELECT count() AS total FROM events WHERE properties.$app_namespace = 'example.reader' AND event = '{event}' AND toUnixTimestamp(timestamp) >= 1709164800 AND toUnixTimestamp(timestamp) < 1709251200")}}));
+            match calls {
+                1 => Ok(json!({"results":[[0]]})),
+                2 => Ok(json!({"results":[[9]],"is_cached":true})),
+                _ => Err(Failed::blocked("access_denied", "Check Query Read.")),
+            }
+        }).unwrap();
+        assert!(matches!(rows[0].value, Some(Amount::Count(0))));
+        assert!(rows[1].value.is_none());
+        assert_eq!(rows[2].failure.as_ref().unwrap().code, "access_denied");
+        let mut report = Report::<Fields>::new("metrics");
+        report
+            .result
+            .sources
+            .push(Source::from_read(Provider::Posthog, Ok(rows), &w, false));
+        summarize(&mut report).unwrap();
+        assert!(report.result.partial);
+    }
+}

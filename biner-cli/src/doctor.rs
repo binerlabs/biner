@@ -567,9 +567,24 @@ fn dev_extras(tools: &mut Tools, report: &mut Report, project: Option<&Project>,
     }
 }
 
+pub(crate) const OPENASO_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"biner-doctor","version":"1"}}}"#;
+
+pub(crate) fn openaso_version(response: &Value) -> Option<&str> {
+    let result = &response["result"];
+    let server = &result["serverInfo"];
+    let version = server["version"].as_str()?;
+    (response["jsonrpc"] == "2.0"
+        && response["id"] == 1
+        && response.get("error").is_none()
+        && result["protocolVersion"] == "2025-06-18"
+        && server["name"] == "openaso"
+        && server["title"] == "OpenASO"
+        && !version.is_empty()
+        && result["capabilities"]["tools"].is_object())
+    .then_some(version)
+}
+
 fn openaso_mcp(tools: &mut Tools, home: Option<&Path>) -> (State, &'static str) {
-    const PROTOCOL: &str = "2025-06-18";
-    const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"biner-doctor","version":"1"}}}"#;
     let Ok(port) = config::openaso_port(home) else {
         return (State::Unknown, "Could not read the saved OpenASO MCP port.");
     };
@@ -593,7 +608,7 @@ fn openaso_mcp(tools: &mut Tools, home: Option<&Path>) -> (State, &'static str) 
             "--write-out",
             "\n%{http_code}",
             "--data-binary",
-            INIT,
+            OPENASO_INIT,
             &url,
         ],
         Probe::Remote,
@@ -606,18 +621,8 @@ fn openaso_mcp(tools: &mut Tools, home: Option<&Path>) -> (State, &'static str) 
         Ok(o)
             if o.status.success()
                 && o.stdout.strip_suffix(b"\n200").is_some_and(|body| {
-                    serde_json::from_slice::<Value>(body).is_ok_and(|response| {
-                        let result = &response["result"];
-                        let server = &result["serverInfo"];
-                        response["jsonrpc"] == "2.0"
-                            && response["id"] == 1
-                            && response.get("error").is_none()
-                            && result["protocolVersion"] == PROTOCOL
-                            && server["name"] == "openaso"
-                            && server["title"] == "OpenASO"
-                            && server["version"].as_str().is_some_and(|v| !v.is_empty())
-                            && result["capabilities"]["tools"].is_object()
-                    })
+                    serde_json::from_slice::<Value>(body)
+                        .is_ok_and(|response| openaso_version(&response).is_some())
                 }) =>
         {
             (State::Pass, "Local OpenASO MCP handshake verified.")

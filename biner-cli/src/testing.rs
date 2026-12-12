@@ -6,14 +6,21 @@ use crate::{
     runtime::{self, Runtime},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const EVIDENCE: &str = "Xcode did not produce complete test evidence for the selected tests and simulator. Inspect the private result bundle and log.";
 const MAX_CASES: usize = 200;
 const MAX_FAILURES: usize = 40;
 
 #[derive(Default, Serialize)]
-struct ResultFields {
+pub(crate) struct ResultFields {
+    #[serde(skip)]
+    pub result_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub exact: Option<Exact>,
     simulator_role: Role,
     kind: TestKind,
     test_plan: Option<String>,
@@ -22,6 +29,49 @@ struct ResultFields {
     cases: Vec<Case>,
     failures: Vec<TestFailure>,
     app_specific_qa: Option<&'static str>,
+}
+
+/// Unredacted identifiers are kept private and evaluated before the report's display cap.
+#[derive(Default)]
+pub(crate) struct Exact {
+    required: BTreeSet<String>,
+    pub passed: BTreeMap<String, Passed>,
+    pub configuration: String,
+}
+
+pub(crate) struct Passed {
+    pub identifier: String,
+    pub url: Option<String>,
+}
+
+pub(crate) fn case_id(raw: &str) -> &str {
+    raw.strip_suffix("()").unwrap_or(raw)
+}
+
+pub(crate) fn validate_case(plan: &TestSelection, id: &str) -> Outcome {
+    selected_targets(plan, TestKind::All, Some(id))?;
+    if case_id(id).split('/').count() != 3
+        || case_id(id).ends_with('/')
+        || case_id(id).contains(['(', ')', '*', '?', '[', ']'])
+    {
+        return Err(Failed::new(
+            "invalid_test_identifier",
+            "Specify a literal Target/Suite/Test method for QA.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) enum Selection<'a> {
+    Standard {
+        kind: TestKind,
+        only: Option<&'a str>,
+    },
+    Batch {
+        ids: &'a [&'a str],
+        run_id: &'a str,
+        phase: &'a str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -66,8 +116,19 @@ struct Summary {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunDevice {
     device: Device,
+    test_plan_configuration: Option<Configuration>,
+    #[serde(flatten)]
+    counts: Option<Counts>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct Configuration {
+    configuration_id: String,
+    configuration_name: String,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +148,8 @@ struct FailureSummary {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Tree {
+    #[serde(default)]
+    test_plan_configurations: Vec<Configuration>,
     devices: Vec<Device>,
     test_nodes: Vec<Node>,
 }
@@ -97,6 +160,8 @@ struct Node {
     node_type: String,
     name: String,
     node_identifier: Option<String>,
+    #[serde(rename = "nodeIdentifierURL")]
+    node_identifier_url: Option<String>,
     result: Option<String>,
     source_location: Option<Source>,
     #[serde(default)]
@@ -140,110 +205,153 @@ pub(crate) fn run(common: Common, role: Role, kind: TestKind, only: Option<&str>
         )?;
         let plan = config::resolve_tests(&rt.root, &rt.selected, |p| host.plist(p))
             .map_err(|reason| Failed::blocked("test_action_unverified", reason))?;
-        let targets = selected_targets(&plan, kind, only)?;
-        report.result.test_plan = plan.plan.clone();
         let cache = rt.cache()?;
-        rt.preflight()?;
-        report.stage = "simulator_ready";
-        rt.ready()?;
-        cache.invalidate_run_receipt()?;
-        let (log, log_path) = cache.log()?;
-        let result_path = log_path.with_file_name("tests.xcresult");
-        report.artifact("xcode_test_log", &log_path);
-        let mut cmd = rt.project_command();
-        cmd.args([
-            "-configuration",
-            "Debug",
-            "-destination",
-            &build::destination(rt.pin()),
-            "-derivedDataPath",
-        ])
-        .arg(&cache.derived)
-        .args([
-            "-parallel-testing-enabled",
-            "NO",
-            "-maximum-concurrent-test-simulator-destinations",
-            "1",
-            "-maximum-concurrent-test-device-destinations",
-            "1",
-            "-resultBundlePath",
-        ])
-        .arg(&result_path);
-        if let Some(name) = &plan.plan {
-            cmd.args(["-testPlan", name]);
-        }
-        if let Some(id) = only {
-            cmd.arg(format!("-only-testing:{id}"));
-        } else if kind != TestKind::All {
-            cmd.args(targets.iter().map(|name| format!("-only-testing:{name}")));
-        }
-        cmd.arg("test");
-        report.stage = "testing";
-        let mut evidence = Evidence::new(
-            &rt.selected.app_target,
-            &rt.selected.app_project,
-            &cache.derived,
-        );
-        let native = build_process::execute(cmd, deadline.left()?, log, &mut evidence);
-        let mut built = BuildReport::new();
-        built.record(evidence);
-        built.redact_destination(&rt.selected.primary_udid);
-        if let Some(peer) = &rt.selected.cloudkit_peer {
-            built.redact_destination(peer);
-        }
-        report.diagnostics = built.diagnostics;
-        report.diagnostics_truncated = built.diagnostics_truncated;
-        report.logs_truncated = built.log_truncated;
-        report.result.native_exit_code = native.status.and_then(|status| status.code());
-        let has_results = log_path
-            .parent()
-            .is_some_and(|base| operation::owned_path(base, &result_path, true).is_ok());
-        if has_results {
-            report.artifact("xcresult", &result_path);
-        }
-        if let Some(code) = native.failure {
-            return Err((code, "Native testing did not complete safely.".into()).into());
-        }
-        rt.require_active()?;
-        report.stage = "result_verification";
-        if has_results {
-            let summary: Summary = read_result(&rt, &result_path, "summary")?;
-            let tree: Tree = read_result(&rt, &result_path, "tests")?;
-            let mut truncated = false;
-            let fields = &mut report.result;
-            let verified = verify_results(
-                summary,
-                tree,
-                &targets,
-                only,
-                rt.pin(),
-                fields,
-                &mut |raw| rt.clean(raw, &mut truncated),
-            );
-            report.diagnostics_truncated |= truncated
-                || fields.cases.len() == MAX_CASES
-                || fields.failures.len() == MAX_FAILURES;
-            verified?;
-        } else if native.status.is_some_and(|status| status.success()) {
-            return Err(evidence_error());
-        }
-        if !native.status.is_some_and(|status| status.success())
-            || report.result.counts.is_some_and(|counts| counts.failed > 0)
-        {
-            return Err(Failed::new(
-                "tests_failed",
-                "Xcode testing failed. Inspect the private result bundle, build diagnostics or log.",
-            ));
-        }
-        if report.result.counts.is_none_or(|counts| counts.passed == 0) {
-            return Err(Failed::blocked(
-                "no_passing_tests",
-                "No passing test was observed. Skipped or expected-failure-only runs do not verify the suite.",
-            ));
-        }
-        report.stage = "tests_verified";
-        Ok(())
+        execute(
+            &rt,
+            &cache,
+            &plan,
+            Selection::Standard { kind, only },
+            report,
+        )
     })
+}
+
+pub(crate) fn execute(
+    rt: &Runtime<'_>,
+    cache: &build::Cache,
+    plan: &TestSelection,
+    selection: Selection<'_>,
+    report: &mut Report<ResultFields>,
+) -> Outcome {
+    let deadline = rt.deadline;
+    let (targets, only, kind) = match &selection {
+        Selection::Standard { kind, only } => (selected_targets(plan, *kind, *only)?, *only, *kind),
+        Selection::Batch { ids, .. } => {
+            let mut exact = Exact::default();
+            let mut targets = BTreeSet::new();
+            for id in *ids {
+                validate_case(plan, id)?;
+                if !exact.required.insert(case_id(id).into()) {
+                    return Err(evidence_error());
+                }
+                targets.insert(id.split_once('/').unwrap().0);
+            }
+            if targets.is_empty() {
+                return Err(evidence_error());
+            }
+            report.result.exact = Some(exact);
+            (targets, None, TestKind::All)
+        }
+    };
+    report.result.simulator_role = rt.role;
+    report.result.test_plan = plan.plan.clone();
+    rt.preflight()?;
+    report.stage = "simulator_ready";
+    rt.ready()?;
+    cache.invalidate_run_receipt()?;
+    let (log, log_path) = cache.log()?;
+    let result_path = log_path.with_file_name("tests.xcresult");
+    report.artifact("xcode_test_log", &log_path);
+    let mut cmd = rt.project_command();
+    cmd.args([
+        "-configuration",
+        "Debug",
+        "-destination",
+        &build::destination(rt.pin()),
+        "-derivedDataPath",
+    ])
+    .arg(&cache.derived)
+    .args([
+        "-parallel-testing-enabled",
+        "NO",
+        "-maximum-concurrent-test-simulator-destinations",
+        "1",
+        "-maximum-concurrent-test-device-destinations",
+        "1",
+        "-resultBundlePath",
+    ])
+    .arg(&result_path);
+    if let Some(name) = &plan.plan {
+        cmd.args(["-testPlan", name]);
+    }
+    if let Selection::Batch { ids, run_id, phase } = selection {
+        cmd.env("TEST_RUNNER_BINER_QA_RUN_ID", run_id)
+            .env("TEST_RUNNER_BINER_QA_PHASE", phase)
+            .args(
+                ids.iter()
+                    .map(|id| format!("-only-testing:{}", case_id(id))),
+            );
+    } else if let Some(id) = only {
+        cmd.arg(format!("-only-testing:{id}"));
+    } else if kind != TestKind::All {
+        cmd.args(targets.iter().map(|name| format!("-only-testing:{name}")));
+    }
+    cmd.arg("test");
+    report.stage = "testing";
+    let mut evidence = Evidence::new(
+        &rt.selected.app_target,
+        &rt.selected.app_project,
+        &cache.derived,
+    );
+    let native = build_process::execute(cmd, deadline.left()?, log, &mut evidence);
+    let mut built = BuildReport::new();
+    built.record(evidence);
+    built.redact_destination(&rt.selected.primary_udid);
+    if let Some(peer) = &rt.selected.cloudkit_peer {
+        built.redact_destination(peer);
+    }
+    report.diagnostics = built.diagnostics;
+    report.diagnostics_truncated = built.diagnostics_truncated;
+    report.logs_truncated = built.log_truncated;
+    report.result.native_exit_code = native.status.and_then(|status| status.code());
+    let has_results = log_path
+        .parent()
+        .is_some_and(|base| operation::owned_path(base, &result_path, true).is_ok());
+    if has_results {
+        report.artifact("xcresult", &result_path);
+        report.result.result_path = Some(result_path.clone());
+    }
+    if let Some(code) = native.failure {
+        return Err((code, "Native testing did not complete safely.".into()).into());
+    }
+    rt.require_active()?;
+    report.stage = "result_verification";
+    if has_results {
+        let summary: Summary = read_result(rt, &result_path, "summary")?;
+        let tree: Tree = read_result(rt, &result_path, "tests")?;
+        let mut truncated = false;
+        let fields = &mut report.result;
+        let verified = verify_results(
+            summary,
+            tree,
+            &targets,
+            only,
+            rt.pin(),
+            fields,
+            &mut |raw| rt.clean(raw, &mut truncated),
+        );
+        report.diagnostics_truncated |=
+            truncated || fields.cases.len() == MAX_CASES || fields.failures.len() == MAX_FAILURES;
+        verified?;
+    } else if native.status.is_some_and(|status| status.success()) {
+        return Err(evidence_error());
+    }
+    if !native.status.is_some_and(|status| status.success())
+        || report.result.counts.is_some_and(|counts| counts.failed > 0)
+    {
+        return Err(Failed::new(
+            "tests_failed",
+            "Xcode testing failed. Inspect the private result bundle, build diagnostics or log.",
+        ));
+    }
+    if report.result.counts.is_none_or(|counts| counts.passed == 0) {
+        return Err(Failed::blocked(
+            "no_passing_tests",
+            "No passing test was observed. Skipped or expected-failure-only runs do not verify the suite.",
+        ));
+    }
+    report.stage = "tests_verified";
+    Ok(())
 }
 
 fn evidence_error() -> Failed {
@@ -340,6 +448,35 @@ fn verify_results(
     {
         return Err(evidence_error());
     }
+    if let Some(exact) = &mut fields.exact {
+        let [device] = summary.devices_and_configurations.as_slice() else {
+            return Err(evidence_error());
+        };
+        let [configuration] = tree.test_plan_configurations.as_slice() else {
+            return Err(evidence_error());
+        };
+        let [root] = tree.test_nodes.as_slice() else {
+            return Err(evidence_error());
+        };
+        if device.counts != Some(summary.counts)
+            || device.test_plan_configuration.as_ref() != Some(configuration)
+            || configuration.configuration_name.is_empty()
+            || root.node_type != "Test Plan"
+            || fields
+                .test_plan
+                .as_deref()
+                .is_some_and(|name| name != root.name)
+            || root
+                .result
+                .as_deref()
+                .is_some_and(|result| result != summary.result)
+        {
+            return Err(evidence_error());
+        }
+        exact
+            .configuration
+            .clone_from(&configuration.configuration_name);
+    }
     let mut walk = TestWalk {
         fields,
         targets,
@@ -352,6 +489,24 @@ fn verify_results(
         walk.visit(node, None)?;
     }
     let witnessed = walk.case_counts;
+    if let Some(exact) = &walk.fields.exact {
+        if summary.counts.failed > 0 || witnessed.failed > 0 {
+            return Err(Failed::new(
+                "tests_failed",
+                "A selected QA test failed. Inspect the private XCResult.",
+            ));
+        }
+        if witnessed != summary.counts
+            || summary.result != "Passed"
+            || exact.passed.len() != exact.required.len()
+            || witnessed.total() != Some(exact.required.len() as u64)
+        {
+            return Err(Failed::blocked(
+                "qa_case_unverified",
+                "Every selected case must pass exactly once in the matching XCResult.",
+            ));
+        }
+    }
     if witnessed.total() == Some(0)
         || walk.observed != *targets
         || (summary.counts.passed == 0) != (witnessed.passed == 0)
@@ -431,6 +586,25 @@ impl<F: FnMut(&str) -> String> TestWalk<'_, '_, F> {
                 .as_deref()
                 .filter(|s| matches!(*s, "Passed" | "Failed" | "Skipped" | "Expected Failure"))
                 .ok_or_else(evidence_error)?;
+            if let Some(exact) = &mut self.fields.exact {
+                let raw = node.node_identifier.as_deref().ok_or_else(evidence_error)?;
+                let full = format!("{target}/{}", case_id(raw));
+                if !exact.required.contains(&full) || exact.passed.contains_key(&full) {
+                    return Err(evidence_error());
+                }
+                if result == "Passed" {
+                    if node.children.iter().any(ambiguous_run) {
+                        return Err(evidence_error());
+                    }
+                    exact.passed.insert(
+                        full,
+                        Passed {
+                            identifier: raw.into(),
+                            url: node.node_identifier_url.clone(),
+                        },
+                    );
+                }
+            }
             self.observed.insert(target);
             match result {
                 "Passed" => self.case_counts.passed += 1,
@@ -488,6 +662,17 @@ impl<F: FnMut(&str) -> String> TestWalk<'_, '_, F> {
     }
 }
 
+fn ambiguous_run(node: &Node) -> bool {
+    matches!(
+        node.node_type.as_str(),
+        "Repetition" | "Arguments" | "Expected Failure" | "Failure Message" | "Skip Message"
+    ) || node
+        .result
+        .as_deref()
+        .is_some_and(|status| status != "Passed")
+        || node.children.iter().any(ambiguous_run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +698,54 @@ mod tests {
         );
         for id in ["Screen/Test", "Missing/Test", "Fast/@file", "Fast//Test"] {
             assert!(selected_targets(&plan, TestKind::Unit, Some(id)).is_err());
+        }
+    }
+
+    #[test]
+    fn exact_batch_matches_unredacted_cases_beyond_display_limit() {
+        let device = json!({"deviceId":"pinned"});
+        let config = json!({"configurationId":"config","configurationName":"Default"});
+        let ids: BTreeSet<_> = (0..=MAX_CASES)
+            .map(|i| format!("Target/Suite/test{i}"))
+            .collect();
+        let validate = |last: &str, status: &str, plan: &str| {
+            let mut children:Vec<_>=(0..MAX_CASES).map(|i|json!({"name":"case","nodeType":"Test Case","nodeIdentifier":format!("Suite/test{i}()"),"result":"Passed"})).collect();
+            children.push(
+                json!({"name":"case","nodeType":"Test Case","nodeIdentifier":last,"result":status}),
+            );
+            let tree = json!({"devices":[device],"testPlanConfigurations":[config],"testNodes":[
+                {"name":plan,"nodeType":"Test Plan","children":[{"name":"Target","nodeType":"UI test bundle","children":children}]}
+            ]});
+            let summary = json!({"result":"Passed","totalTestCount":201,"passedTests":201,"failedTests":0,"skippedTests":0,"expectedFailures":0,
+                "testFailures":[],"devicesAndConfigurations":[{"device":device,"testPlanConfiguration":config,
+                    "passedTests":201,"failedTests":0,"skippedTests":0,"expectedFailures":0}]});
+            let mut fields = ResultFields {
+                test_plan: Some("Smoke".into()),
+                exact: Some(Exact {
+                    required: ids.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            verify_results(
+                serde_json::from_value(summary).unwrap(),
+                serde_json::from_value(tree).unwrap(),
+                &["Target"].into(),
+                None,
+                "pinned",
+                &mut fields,
+                &mut |_| "redacted".into(),
+            )
+        };
+        validate("Suite/test200()", "Passed", "Smoke").unwrap();
+        for (case, status, plan) in [
+            ("Other/test200", "Passed", "Smoke"),
+            ("Suite/test199", "Passed", "Smoke"),
+            ("Suite/test200", "Skipped", "Smoke"),
+            ("Suite/test200", "Expected Failure", "Smoke"),
+            ("Suite/test200", "Passed", "Other"),
+        ] {
+            assert!(validate(case, status, plan).is_err());
         }
     }
 

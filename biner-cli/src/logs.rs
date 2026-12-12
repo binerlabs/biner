@@ -19,7 +19,7 @@ const CRASH_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CRASHES: usize = 20;
 
 #[derive(Default, Serialize)]
-struct ResultFields {
+pub(crate) struct ResultFields {
     simulator_role: Role,
     bundle_id: Option<String>,
     since_minutes: u32,
@@ -94,84 +94,117 @@ pub(crate) fn run(common: Common, role: Role, since_minutes: u32, limit: u32) ->
             report,
             deadline,
         )?;
-        let bundle = rt.bundle_id()?;
-        report.result.bundle_id = Some(bundle.into());
-        rt.require_active()?;
-        let app = installed(&rt, bundle)?;
-        let predicate = app.predicate(bundle).ok_or_else(installed_error)?;
-        report.stage = "collecting";
-        let output = rt.sim(
-            &[
-                "spawn",
-                rt.pin(),
-                "log",
-                "show",
-                "--style",
-                "ndjson",
-                "--last",
-                &format!("{since_minutes}m"),
-                "--predicate",
-                &predicate,
-                "--no-pager",
-                "--info",
-            ],
-            LOG_BYTES,
-        )?;
-        let mut clipped = output.truncated;
-        report.logs_truncated = output.truncated;
-        if output.status.success() {
-            let (entries, problems, complete) = events(
-                &output.stdout,
-                |event| app.attributed(event, bundle),
-                limit as usize,
-                &mut clipped,
-                &|s, clipped| rt.clean(s, clipped),
-            );
-            report.result.entries = entries;
-            report.result.malformed_events = problems;
-            report.result.unified_log = Some(if complete && problems == 0 && !output.truncated {
-                "verified"
-            } else {
-                "partial"
-            });
-        } else {
-            report.result.unified_log = Some("unavailable");
-        }
-        let host_crashes = host.home.join("Library/Logs/DiagnosticReports");
-        let min = operation::now().saturating_sub(u64::from(since_minutes) * 60);
-        let (source, crashes) = crash_reports(&rt, &app, &host_crashes, min, &mut clipped)?;
-        report.result.crashes = crashes;
-        report.result.crash_reports = Some(source);
-        if !common.json {
-            report.text.push(format!(
-                "{} log entries, {} attributed crash reports ({source})",
-                report.result.entries.len(),
-                report.result.crashes.len()
-            ));
-            report
-                .text
-                .extend(report.result.entries.iter().take(8).map(|entry| {
-                    format!(
-                        "{} {} {}",
-                        entry.timestamp,
-                        entry.severity.as_deref().unwrap_or("-"),
-                        entry.message
-                    )
-                }));
-        }
-        report.diagnostics_truncated = clipped;
-        rt.require_active()?;
-        if report.result.unified_log == Some("unavailable")
-            || report.result.unified_log == Some("partial") && report.result.entries.is_empty()
-        {
-            return Err(Failed::blocked(
-                "unified_log_unverified",
-                "simctl did not return complete attributable app logs. Inspect crash evidence separately.",
-            ));
-        }
-        report.stage = "collected";
-        Ok(())
+        collect(&rt, since_minutes, limit, None, !common.json, report)
     })
+}
+
+pub(crate) fn collect(
+    rt: &Runtime<'_>,
+    since_minutes: u32,
+    limit: u32,
+    since_unix: Option<u64>,
+    text: bool,
+    report: &mut Report<ResultFields>,
+) -> Outcome {
+    report.result.simulator_role = rt.role;
+    report.result.since_minutes = since_minutes;
+    let bundle = rt.bundle_id()?;
+    report.result.bundle_id = Some(bundle.into());
+    rt.require_active()?;
+    let app = installed(rt, bundle)?;
+    let predicate = app.predicate(bundle).ok_or_else(installed_error)?;
+    report.stage = "collecting";
+    let output = rt.sim(
+        &[
+            "spawn",
+            rt.pin(),
+            "log",
+            "show",
+            "--style",
+            "ndjson",
+            "--last",
+            &format!("{since_minutes}m"),
+            "--predicate",
+            &predicate,
+            "--no-pager",
+            "--info",
+        ],
+        LOG_BYTES,
+    )?;
+    let mut clipped = output.truncated;
+    report.logs_truncated = output.truncated;
+    if output.status.success() {
+        let (entries, problems, complete) = events(
+            &output.stdout,
+            |event| app.attributed(event, bundle),
+            limit as usize,
+            &mut clipped,
+            &|s, clipped| rt.clean(s, clipped),
+        );
+        report.result.entries = entries;
+        report.result.malformed_events = problems;
+        report.result.unified_log = Some(if complete && problems == 0 && !output.truncated {
+            "verified"
+        } else {
+            "partial"
+        });
+    } else {
+        report.result.unified_log = Some("unavailable");
+    }
+    let host_crashes = rt.host.home.join("Library/Logs/DiagnosticReports");
+    let min = since_unix
+        .unwrap_or_else(|| operation::now().saturating_sub(u64::from(since_minutes) * 60));
+    let (source, crashes) = crash_reports(rt, &app, &host_crashes, min, &mut clipped)?;
+    report.result.crashes = crashes;
+    report.result.crash_reports = Some(source);
+    if text {
+        report.text.push(format!(
+            "{} log entries, {} attributed crash reports ({source})",
+            report.result.entries.len(),
+            report.result.crashes.len()
+        ));
+        report
+            .text
+            .extend(report.result.entries.iter().take(8).map(|entry| {
+                format!(
+                    "{} {} {}",
+                    entry.timestamp,
+                    entry.severity.as_deref().unwrap_or("-"),
+                    entry.message
+                )
+            }));
+    }
+    report.diagnostics_truncated = clipped;
+    rt.require_active()?;
+    if report.result.unified_log == Some("unavailable")
+        || report.result.unified_log == Some("partial") && report.result.entries.is_empty()
+    {
+        return Err(Failed::blocked(
+            "unified_log_unverified",
+            "simctl did not return complete attributable app logs. Inspect crash evidence separately.",
+        ));
+    }
+    report.stage = "collected";
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Coverage {
+    pub entries: usize,
+    pub crashes: usize,
+    pub unified_log: String,
+    pub crash_reports: String,
+}
+
+impl ResultFields {
+    pub(crate) fn coverage(&self) -> Coverage {
+        Coverage {
+            entries: self.entries.len(),
+            crashes: self.crashes.len(),
+            unified_log: self.unified_log.unwrap_or("unavailable").into(),
+            crash_reports: self.crash_reports.unwrap_or("unavailable").into(),
+        }
+    }
 }
 
 struct Installed {

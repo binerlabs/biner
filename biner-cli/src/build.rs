@@ -206,7 +206,7 @@ impl From<io::Error> for CacheError {
 }
 
 pub(crate) struct Cache {
-    _lock: File,
+    _lock: Lock,
     pub slot: PathBuf,
     pub derived: PathBuf,
 }
@@ -220,11 +220,7 @@ impl Cache {
     ) -> Result<Self, CacheError> {
         let base = home.join("Library/Caches/biner/build-v1");
         let identity = slot_identity(root, bundle, scheme);
-        let hash = identity.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        });
-        let name = format!("{hash:016x}");
-        let slot = base.join(&name);
+        let slot = base.join(slot_name(&identity));
         if base.starts_with(root) || slot.starts_with(root) || !local(home) {
             return Err(CacheError::Io);
         }
@@ -269,6 +265,28 @@ impl Cache {
 }
 
 pub(crate) fn private_cache(home: &Path, root: &Path) -> io::Result<PathBuf> {
+    cache_path(home, root, directory)
+}
+
+pub(crate) fn existing_cache(home: &Path, root: &Path) -> io::Result<Option<PathBuf>> {
+    let device = checked_directory(home, 0o022)?.dev();
+    match cache_path(home, root, |path, mask| {
+        if checked_directory(path, mask)?.dev() != device {
+            return Err(io::Error::other("unexpected cache device"));
+        }
+        Ok(())
+    }) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn cache_path(
+    home: &Path,
+    root: &Path,
+    check: impl Fn(&Path, u32) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let mut path = home.join("Library/Caches/biner");
     if path.starts_with(root) || !local(home) {
         return Err(io::Error::other(
@@ -278,12 +296,28 @@ pub(crate) fn private_cache(home: &Path, root: &Path) -> io::Result<PathBuf> {
     path = home.to_owned();
     for (part, mask) in [("Library", 0o022), ("Caches", 0o022), ("biner", 0o077)] {
         path.push(part);
-        directory(&path, mask)?;
+        check(&path, mask)?;
     }
     Ok(path)
 }
 
-pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
+pub(crate) struct Lock(File);
+
+impl Lock {
+    pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a duplicate until exec, even with
+        // CLOEXEC. Release our flock before closing the owner's descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn exclusive_lock(path: &Path) -> Result<Lock, CacheError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -292,9 +326,13 @@ pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    lock_file(file)
+}
+
+pub(crate) fn lock_file(file: File) -> Result<Lock, CacheError> {
     private_file(&file)?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        Ok(file)
+        Ok(Lock(file))
     } else if io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
         Err(CacheError::Busy)
     } else {
@@ -302,7 +340,7 @@ pub(crate) fn exclusive_lock(path: &Path) -> Result<File, CacheError> {
     }
 }
 
-fn slot_identity(root: &Path, bundle: &Path, scheme: &str) -> Vec<u8> {
+pub(crate) fn slot_identity(root: &Path, bundle: &Path, scheme: &str) -> Vec<u8> {
     let fields = [
         root.as_os_str().as_bytes(),
         bundle.as_os_str().as_bytes(),
@@ -316,18 +354,32 @@ fn slot_identity(root: &Path, bundle: &Path, scheme: &str) -> Vec<u8> {
     identity
 }
 
+pub(crate) fn slot_name(identity: &[u8]) -> String {
+    let hash = identity.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
 pub(crate) fn directory(path: &Path, mask: u32) -> io::Result<()> {
-    let metadata = match path.symlink_metadata() {
+    match checked_directory(path, mask) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match fs::DirBuilder::new().mode(0o700).create(path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e),
             }
-            path.symlink_metadata()?
+            checked_directory(path, mask)?;
         }
-        result => result?,
-    };
+        result => {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_directory(path: &Path, mask: u32) -> io::Result<fs::Metadata> {
+    let metadata = path.symlink_metadata()?;
     if !metadata.is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & mask != 0
@@ -335,7 +387,7 @@ pub(crate) fn directory(path: &Path, mask: u32) -> io::Result<()> {
     {
         return Err(io::Error::other("unsafe cache directory"));
     }
-    Ok(())
+    Ok(metadata)
 }
 
 #[cfg(target_os = "macos")]
@@ -367,22 +419,27 @@ pub(crate) fn private_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn label(slot: &Path, identity: &[u8]) -> io::Result<()> {
-    let path = slot.join("identity");
-    match OpenOptions::new()
+pub(crate) fn read_label(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(file) => {
-            private_file(&file)?;
-            let mut contents = Vec::with_capacity(identity.len() + 1);
-            file.take(identity.len() as u64 + 1)
-                .read_to_end(&mut contents)?;
-            if contents != identity {
-                return Err(io::Error::other("cache identity mismatch"));
-            }
+        .open(path)?;
+    private_file(&file)?;
+    let mut contents = Vec::with_capacity(limit.min(1024) + 1);
+    file.take(limit as u64 + 1).read_to_end(&mut contents)?;
+    if contents.len() > limit {
+        return Err(io::Error::other("oversized cache identity"));
+    }
+    Ok(contents)
+}
+
+fn label(slot: &Path, identity: &[u8]) -> io::Result<()> {
+    let path = slot.join("identity");
+    match read_label(&path, identity.len()) {
+        Ok(contents) if contents != identity => {
+            return Err(io::Error::other("cache identity mismatch"));
         }
+        Ok(_) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             for entry in fs::read_dir(slot)? {
                 if entry?.file_name() != "lock" {

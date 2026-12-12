@@ -1,0 +1,1567 @@
+//! RevenueCat CLI 1.0.1. Wire contracts: RevenueCat/cli v1.0.1 internal/{cli,api},
+//! https://www.revenuecat.com/docs/tools/cli/commands and /docs/api-v2/{app,project,
+//! product,entitlement,offering,package}. Only typed, non-interactive writes below.
+use super::{Change, Discovery, session::Session};
+use crate::{
+    config::{App, AutomationProject},
+    operation::{self, Deadline, Failed, Outcome},
+    plan, process, release_asc,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+const GUARD: &str =
+    r#"(version 1) (allow default) (deny file-write* (require-not (literal "/dev/null")))"#;
+
+fn contract() -> Failed {
+    Failed::blocked(
+        "revenuecat_evidence_unverified",
+        "Expected complete RevenueCat 1.0.1 data for the selected project and resource. Check access and reconcile before writing.",
+    )
+}
+
+fn conflict() -> Failed {
+    Failed::blocked(
+        "revenuecat_binding_conflict",
+        "Reconcile the RevenueCat project, Apple app and catalog IDs with the approved active resources. Conflicting, ambiguous or archived resources cannot be adopted or replaced.",
+    )
+}
+
+fn invalid() -> Failed {
+    Failed::new(
+        "invalid_revenuecat_catalog",
+        "Use an app-relative, regular RevenueCat JSON catalog with unique identifiers, exact Apple product types and package/entitlement references to declared products.",
+    )
+}
+
+fn id(s: &str) -> bool {
+    release_asc::identifier(s)
+        && !["sk_", "test_", "appl_"]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+}
+
+fn resource_id<'a>(item: &'a Value, kind: &str) -> Outcome<&'a str> {
+    if item["object"] != kind {
+        return Err(contract());
+    }
+    item["id"].as_str().filter(|s| id(s)).ok_or_else(contract)
+}
+
+fn project_id(p: &AutomationProject) -> Outcome<&str> {
+    // rc auth status intentionally withholds cached account identity for RC_API_KEY
+    // (internal/cli/auth.go). projects create --name has no owner selector.
+    p.app.revenuecat_project_id.as_deref().filter(|s| id(s)).ok_or_else(|| Failed::blocked(
+        "unsupported_capability", "rc 1.0.1 cannot verify the account owner for project creation with RC_API_KEY. Select or create the approved project and set app.revenuecat_project_id and RC_PROJECT_ID.",
+    ))
+}
+
+struct Cli<'a> {
+    executable: PathBuf,
+    project: &'a str,
+    key: String,
+    deadline: Deadline,
+}
+
+fn command(executable: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .args(["-p", GUARD])
+        .arg(executable)
+        .env_clear()
+        .current_dir(process::EMPTY)
+        .envs([
+            ("PATH", process::SYSTEM_PATH),
+            ("HOME", process::EMPTY),
+            ("XDG_CONFIG_HOME", process::EMPTY),
+            ("XDG_CACHE_HOME", process::EMPTY),
+            ("XDG_STATE_HOME", process::EMPTY),
+            ("CI", "1"),
+            ("LC_ALL", "C"),
+            ("NO_COLOR", "1"),
+            ("DO_NOT_TRACK", "1"),
+        ]);
+    command
+}
+
+fn envelope(bytes: &[u8]) -> Outcome<Value> {
+    envelope_data(serde_json::from_slice(bytes).map_err(|_| contract())?)
+}
+
+fn envelope_data(mut result: Value) -> Outcome<Value> {
+    if result["schema_version"] != 1 || result.get("error").is_some() || !result["data"].is_object()
+    {
+        return Err(contract());
+    }
+    Ok(result["data"].take())
+}
+
+impl<'a> Cli<'a> {
+    fn scoped(p: &'a AutomationProject, deadline: Deadline) -> Outcome<Self> {
+        let project = project_id(p)?;
+        if env::var("RC_PROJECT_ID").as_deref() != Ok(project) {
+            return Err(Failed::blocked(
+                "revenuecat_project_mismatch",
+                "Set RC_PROJECT_ID to the exact app.revenuecat_project_id.",
+            ));
+        }
+        let key = env::var("RC_API_KEY")
+            .ok()
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.starts_with("appl_")
+                    && !s.starts_with("test_")
+                    && s.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .ok_or_else(|| {
+                Failed::blocked(
+                    "revenuecat_credentials_unavailable",
+                    "Provide a scoped RevenueCat v2 RC_API_KEY in the environment.",
+                )
+            })?;
+        let unsupported = || {
+            Failed::blocked(
+                "revenuecat_contract_unsupported",
+                "Use the trusted native RevenueCat CLI 1.0.1 outside the app on PATH.",
+            )
+        };
+        let executable = process::Tools::new(Some(&p.root))
+            .resolve("rc")
+            .filter(|path| release_asc::trusted(path))
+            .ok_or_else(unsupported)?
+            .to_owned();
+        let mut version = command(&executable);
+        version.args(["version", "--json", "--no-input"]);
+        let output = operation::capture(version, deadline.capped(Duration::from_secs(5)), 8192)?;
+        if !output.status.success()
+            || output.truncated
+            || envelope(&output.stdout)?["version"] != "1.0.1"
+        {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            executable,
+            project,
+            key,
+            deadline,
+        })
+    }
+
+    fn invocation(&self, args: &[&str]) -> Command {
+        let mut cmd = command(&self.executable);
+        cmd.env("RC_API_KEY", &self.key)
+            .env("RC_PROJECT_ID", self.project)
+            .args(args)
+            .args(["--project-id", self.project, "--json", "--no-input"]);
+        cmd
+    }
+
+    fn call(&self, args: &[&str], mutate: bool) -> Outcome<Value> {
+        for attempt in 0..=2 {
+            let until = if mutate {
+                self.deadline
+            } else {
+                self.deadline.capped(Duration::from_secs(30))
+            };
+            let out = operation::capture_with_stderr(
+                self.invocation(args),
+                until,
+                4 * 1024 * 1024,
+                64 * 1024,
+            )?;
+            if out.truncated {
+                return Err(contract());
+            }
+            match out.status.code() {
+                Some(0) if args.starts_with(&["api", "GET"]) => {
+                    // Unlike typed commands, `rc api` prints the raw v2 response.
+                    return serde_json::from_slice(&out.stdout).map_err(|_| contract());
+                }
+                Some(0) => return envelope(&out.stdout),
+                Some(4 | 5) => {
+                    return Err(Failed::blocked(
+                        "provider_access_denied",
+                        "RevenueCat denied access or could not find the resource. Verify the project ID and scoped key permissions.",
+                    ));
+                }
+                Some(6) => {
+                    let error = serde_json::from_slice::<Value>(&out.stderr).ok();
+                    let wait = error
+                        .as_ref()
+                        .filter(|e| e["schema_version"] == 1 && e["error"]["exit_code"] == 6)
+                        .and_then(|e| e["error"]["retry_after_seconds"].as_u64())
+                        .map(Duration::from_secs);
+                    if !mutate
+                        && attempt < 2
+                        && let Some(delay) = wait
+                        && !delay.is_zero()
+                        && delay < self.deadline.left()?
+                    {
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    return Err(Failed::blocked(
+                        "revenuecat_rate_limited",
+                        "RevenueCat rate limited the request. Reconcile after the rate limit clears.",
+                    ));
+                }
+                _ => {
+                    return Err(Failed::new(
+                        "revenuecat_operation_failed",
+                        "RevenueCat did not complete the scoped operation. Check the CLI and reconcile remote state before retrying.",
+                    ));
+                }
+            }
+        }
+        unreachable!("the last rate-limited attempt returns without retrying")
+    }
+}
+
+trait Reader {
+    fn get(&self, args: &[&str]) -> Outcome<Value>;
+}
+
+impl Reader for Cli<'_> {
+    fn get(&self, args: &[&str]) -> Outcome<Value> {
+        self.call(args, false)
+    }
+}
+
+enum Access<'a> {
+    Key(Cli<'a>),
+    Session(Session),
+}
+
+pub(crate) struct BoundApp<'a> {
+    project: &'a str,
+    pub app: &'a str,
+    access: Access<'a>,
+}
+
+impl BoundApp<'_> {
+    fn read(&self, args: &[&str]) -> Outcome<Value> {
+        match &self.access {
+            Access::Key(cli) => cli.get(args),
+            Access::Session(session) => {
+                let mut argv = Vec::with_capacity(args.len() + 5);
+                argv.extend_from_slice(args);
+                argv.extend([
+                    "--project-id",
+                    self.project,
+                    "--json",
+                    "--no-input",
+                    "--no-color",
+                ]);
+                envelope_data(session.json(&argv)?)
+            }
+        }
+    }
+
+    /// Metrics can request charts, not arbitrary CLI verbs or global flags.
+    pub fn chart(&self, args: &[&str]) -> Outcome<Value> {
+        let allowed = match args {
+            ["charts", "options", chart] => id(chart),
+            ["charts", "show", chart, filters @ ..] => id(chart) && !filters.is_empty() && filters.chunks(2).all(|pair| {
+                matches!(pair, ["--filter", value] if !value.starts_with('-') && value.contains('=') && !value.chars().any(char::is_control))
+            }),
+            _ => false,
+        };
+        if !allowed {
+            return Err(contract());
+        }
+        self.read(args)
+    }
+}
+
+// Typed projects/apps list exhaust their cursors. Other CLI lists return one
+// page; request continuations only for the same path and the last item seen.
+fn list(api: &impl Reader, args: &[&str], path: &str) -> Outcome<Vec<Value>> {
+    let mut page = api.get(args)?;
+    let mut items = Vec::new();
+    for _ in 0..50 {
+        if page["object"] != "list" || page["url"] != path {
+            return Err(contract());
+        }
+        let rows = page["items"].as_array_mut().ok_or_else(contract)?;
+        if items.len() + rows.len() > 2000 {
+            return Err(contract());
+        }
+        let empty = rows.is_empty();
+        items.append(rows);
+        let next = &page["next_page"];
+        if next.is_null() || next == "" {
+            return Ok(items);
+        }
+        if empty {
+            return Err(contract());
+        }
+        let last = items.last().ok_or_else(contract)?;
+        let cursor = last.get("product").unwrap_or(last)["id"]
+            .as_str()
+            .filter(|s| id(s))
+            .ok_or_else(contract)?;
+        let url = format!("{path}?starting_after={cursor}");
+        if next != &url {
+            return Err(contract());
+        }
+        page = api.get(&["api", "GET", url.strip_prefix("/v2").ok_or_else(contract)?])?;
+    }
+    Err(contract())
+}
+
+struct AppleApp {
+    id: String,
+    name: String,
+    credentials: bool,
+}
+
+fn apple_app(
+    api: &impl Reader,
+    project: &str,
+    project_name: Option<&str>,
+    bundle: &str,
+    pinned: Option<&str>,
+) -> Outcome<Option<AppleApp>> {
+    let mut matched = None;
+    for item in list(api, &["projects", "list"], "/v2/projects")? {
+        if resource_id(&item, "project")? == project && matched.replace(item).is_some() {
+            return Err(conflict());
+        }
+    }
+    let project_row = matched.ok_or_else(conflict)?;
+    let detail = api.get(&["projects", "show", project])?;
+    verify_project(&detail, project, project_name)?;
+    if detail["name"] != project_row["name"] {
+        return Err(conflict());
+    }
+    let mut candidate = None;
+    let mut ids = BTreeSet::new();
+    for app in list(
+        api,
+        &["apps", "list"],
+        &format!("/v2/projects/{project}/apps"),
+    )? {
+        let app_id = resource_id(&app, "app")?;
+        if !ids.insert(app_id.to_owned())
+            || app["project_id"] != project
+            || !app["type"].as_str().is_some_and(release_asc::identifier)
+            || app["type"] != "app_store" && !app["app_store"].is_null()
+            || app["mac_app_store"]["bundle_id"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(bundle))
+        {
+            return Err(conflict());
+        }
+        if app["type"] == "app_store" {
+            let remote_bundle = app["app_store"]["bundle_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(contract)?;
+            if remote_bundle != bundle && remote_bundle.eq_ignore_ascii_case(bundle) {
+                return Err(conflict());
+            }
+        }
+        if app["type"] == "app_store" && app["app_store"]["bundle_id"] == bundle {
+            if pinned.is_some_and(|s| s != app_id) || candidate.replace(app_id.to_owned()).is_some()
+            {
+                return Err(conflict());
+            }
+        } else if pinned == Some(app_id) {
+            return Err(conflict());
+        }
+    }
+    let Some(id) = candidate else {
+        return if pinned.is_some() {
+            Err(conflict())
+        } else {
+            Ok(None)
+        };
+    };
+    let detail = api.get(&["apps", "show", &id])?;
+    verify_app(&detail, project, &id, bundle)?;
+    let store = &detail["app_store"];
+    Ok(Some(AppleApp {
+        id,
+        name: detail["name"].as_str().ok_or_else(contract)?.to_owned(),
+        credentials: store["app_store_connect_api_key_configured"] == true
+            && store["subscription_key_configured"] == true,
+    }))
+}
+
+fn verify_project(detail: &Value, project: &str, name: Option<&str>) -> Outcome {
+    if resource_id(detail, "project")? != project
+        || !detail["name"].is_string()
+        || name.is_some_and(|s| s != detail["name"])
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+fn verify_app(detail: &Value, project: &str, app: &str, bundle: &str) -> Outcome {
+    if resource_id(detail, "app")? != app
+        || detail["project_id"] != project
+        || detail["type"] != "app_store"
+        || detail["app_store"]["bundle_id"] != bundle
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+fn bundle(p: &AutomationProject) -> Outcome<&str> {
+    p.app.bundle_id.as_deref().filter(|s| id(s)).ok_or_else(|| {
+        Failed::blocked(
+            "revenuecat_bundle_missing",
+            "Set the intended app.bundle_id before resolving RevenueCat.",
+        )
+    })
+}
+
+pub(crate) fn binding(
+    p: &AutomationProject,
+    d: Deadline,
+    cli_session: bool,
+) -> Outcome<BoundApp<'_>> {
+    let app = p
+        .app
+        .revenuecat_apple_app_id
+        .as_deref()
+        .filter(|s| id(s))
+        .ok_or_else(|| {
+            Failed::blocked(
+                "revenuecat_app_unbound",
+                "Bind the verified app.revenuecat_apple_app_id first.",
+            )
+        })?;
+    let project_name = p.spec.setup.revenuecat_project_name.as_deref();
+    let bundle = bundle(p)?;
+    if cli_session {
+        let project = p
+            .app
+            .revenuecat_project_id
+            .as_deref()
+            .filter(|s| id(s))
+            .ok_or_else(|| {
+                Failed::blocked(
+                    "revenuecat_project_unbound",
+                    "Set the approved app.revenuecat_project_id before reading RevenueCat.",
+                )
+            })?;
+        let bound = BoundApp {
+            project,
+            app,
+            access: Access::Session(Session::open(&p.root, "rc", d)?),
+        };
+        // Do not enumerate unrelated projects or apps in a user's session.
+        verify_project(
+            &bound.read(&["projects", "show", project])?,
+            project,
+            project_name,
+        )?;
+        verify_app(&bound.read(&["apps", "show", app])?, project, app, bundle)?;
+        return Ok(bound);
+    }
+    let cli = Cli::scoped(p, d)?;
+    apple_app(&cli, cli.project, project_name, bundle, Some(app))?.ok_or_else(conflict)?;
+    Ok(BoundApp {
+        project: cli.project,
+        app,
+        access: Access::Key(cli),
+    })
+}
+
+pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let bound = binding(p, d, true)?;
+    Ok(Discovery {
+        evidence: json!({
+            "project_id": bound.project,
+            "apple_app_id": bound.app,
+            "bundle_id": p.app.bundle_id,
+            "app_store_verified": true,
+        }),
+        ..Discovery::default()
+    })
+}
+
+fn sdk(
+    api: &impl Reader,
+    project: &str,
+    app: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Outcome<bool> {
+    let keys = list(
+        api,
+        &["apps", "keys", app],
+        &format!("/v2/projects/{project}/apps/{app}/public_api_keys"),
+    )?;
+    for item in &keys {
+        if item["object"] != "public_api_key" || item["app_id"] != app {
+            return Err(conflict());
+        }
+    }
+    Ok(keys.iter().any(|item| {
+        item["environment"] == "production"
+            && item["key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("appl_") && key.len() > 5 && matches(key))
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    products: Vec<Product>,
+    entitlements: Vec<Mapping>,
+    offerings: Vec<Offering>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Product {
+    store_id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping {
+    lookup_key: String,
+    display_name: String,
+    store_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offering {
+    lookup_key: String,
+    display_name: String,
+    packages: Vec<Mapping>,
+}
+
+fn label(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control) && s.chars().count() <= max
+}
+
+fn unique<'a>(items: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut keys = BTreeSet::new();
+    for (key, name) in items {
+        if !label(key, 200) || !label(name, 1500) || !keys.insert(key) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Catalog {
+    fn validate(&self, app: &App) -> Outcome {
+        let stores: BTreeSet<_> = self.products.iter().map(|p| p.store_id.as_str()).collect();
+        let valid_mappings = |entries: &[Mapping], package: bool| {
+            unique(
+                entries
+                    .iter()
+                    .map(|m| (m.lookup_key.as_str(), m.display_name.as_str())),
+            ) && entries.iter().all(|m| {
+                !m.store_ids.is_empty()
+                    && (!package || m.store_ids.len() == 1)
+                    && m.store_ids.iter().all(|s| stores.contains(s.as_str()))
+                    && m.store_ids.iter().collect::<BTreeSet<_>>().len() == m.store_ids.len()
+            })
+        };
+        if stores.is_empty()
+            || stores.len() != self.products.len()
+            || self.products.iter().any(|p| {
+                !id(&p.store_id)
+                    || !label(&p.display_name, 1500)
+                    || !matches!(
+                        p.kind.as_str(),
+                        "subscription"
+                            | "non_renewing_subscription"
+                            | "consumable"
+                            | "non_consumable"
+                    )
+                    || app
+                        .asc_store_product_ids
+                        .as_ref()
+                        .is_some_and(|ids| !ids.contains(&p.store_id))
+            })
+            || !valid_mappings(&self.entitlements, false)
+            || !unique(
+                self.offerings
+                    .iter()
+                    .map(|o| (o.lookup_key.as_str(), o.display_name.as_str())),
+            )
+            || self
+                .offerings
+                .iter()
+                .any(|o| !valid_mappings(&o.packages, true))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn apple(&self, store: &BTreeMap<String, String>) -> Outcome {
+        if self.products.iter().any(|p| {
+            store
+                .get(&p.store_id)
+                .is_none_or(|kind| !kind.eq_ignore_ascii_case(&p.kind))
+        }) {
+            return Err(Failed::blocked(
+                "revenuecat_asc_mismatch",
+                "Create or reconcile the exact product IDs and types on this App Store Connect app before changing RevenueCat.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn catalog(p: &AutomationProject) -> Outcome<Option<(Catalog, String)>> {
+    let Some(name) = p.spec.setup.revenuecat_catalog.as_deref() else {
+        return Ok(None);
+    };
+    if Path::new(name).is_absolute() {
+        return Err(invalid());
+    }
+    let path = p.root.join(name);
+    let meta = operation::owned_path(&p.root, &path, false).map_err(|_| invalid())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let actual = file.metadata()?;
+    if actual.dev() != meta.dev() || actual.ino() != meta.ino() || actual.len() > 65536 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::with_capacity(actual.len() as usize);
+    file.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != actual.len() {
+        return Err(invalid());
+    }
+    let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    catalog.validate(&p.app)?;
+    Ok(Some((catalog, plan::hash(&bytes))))
+}
+
+pub(crate) fn local(p: &AutomationProject) -> Outcome {
+    catalog(p)?;
+    project_id(p)?;
+    bundle(p)?;
+    Ok(())
+}
+
+fn missing_catalog() -> Failed {
+    Failed::blocked(
+        "revenuecat_catalog_missing",
+        "Declare setup.revenuecat_catalog to verify the approved Apple product, entitlement, offering and package mappings.",
+    )
+}
+
+struct Pending {
+    change: Change,
+    // Never deserialize executable arguments from an approval artifact.
+    argv: Vec<String>,
+}
+
+#[derive(Default)]
+struct Diff {
+    pending: Vec<Pending>,
+    verified: BTreeSet<String>,
+    verified_creates: BTreeMap<String, String>,
+    ids: BTreeMap<&'static str, BTreeSet<String>>,
+    scope: String,
+}
+
+impl Diff {
+    // Positive postconditions, not merely absence from the next diff: removing
+    // a parent can also make an attachment disappear from the action list.
+    fn verify(&mut self, argv: &[&str]) -> Outcome {
+        self.verified.insert(plan::digest(&argv)?);
+        Ok(())
+    }
+    fn verify_create(&mut self, argv: &[&str], id: &str) -> Outcome {
+        let request = plan::digest(&argv)?;
+        self.verified_creates.insert(request, id.to_owned());
+        Ok(())
+    }
+    fn push(&mut self, argv: &[&str], target: &str, before: Value) -> Outcome {
+        let after = json!({"scope_sha256": self.scope, "request_sha256": plan::digest(&argv)?});
+        let change = Change {
+            kind: format!("revenuecat.{}.{}", argv[0], argv[1]),
+            target: target.to_owned(),
+            before,
+            after,
+        };
+        self.pending.push(Pending {
+            change,
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+        });
+        Ok(())
+    }
+
+    fn remember(
+        &mut self,
+        kind: &'static str,
+        remote: &Value,
+        display: &str,
+        pinned: Option<&Vec<String>>,
+    ) -> Outcome<String> {
+        let rid = remote["id"].as_str().ok_or_else(contract)?;
+        if !self.ids.entry(kind).or_default().insert(rid.to_owned()) {
+            return Err(conflict());
+        }
+        if remote["display_name"] == display {
+            self.verify(&[kind, "update", rid, "--display-name", display])?;
+        } else {
+            if !(remote["display_name"].is_string()
+                || kind == "products" && remote.get("display_name") == Some(&Value::Null))
+            {
+                return Err(contract());
+            }
+            if !pinned.is_some_and(|ids| ids.iter().any(|id| id == rid)) {
+                return Err(Failed::blocked(
+                    "revenuecat_unbound_update",
+                    "Bind the existing RevenueCat resource ID in app.revenuecat_*_ids before renaming it.",
+                ));
+            }
+            self.push(
+                &[kind, "update", rid, "--display-name", display],
+                rid,
+                json!({"display_name_sha256":plan::digest(&remote["display_name"])?}),
+            )?;
+        }
+        Ok(rid.to_owned())
+    }
+
+    fn pins(&self, app: &App) -> Outcome {
+        for (kind, pins) in [
+            ("products", &app.revenuecat_product_ids),
+            ("entitlements", &app.revenuecat_entitlement_ids),
+            ("offerings", &app.revenuecat_offering_ids),
+            ("packages", &app.revenuecat_package_ids),
+        ] {
+            if let Some(pins) = pins
+                && pins
+                    .iter()
+                    .any(|id| self.ids.get(kind).is_none_or(|known| !known.contains(id)))
+            {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Graph<'a, T> {
+    api: &'a T,
+    project: &'a str,
+    apple: &'a str,
+    app: &'a App,
+}
+
+impl<T: Reader> Graph<'_, T> {
+    fn index(&self, kind: &str, args: &[&str], path: &str) -> Outcome<BTreeMap<String, Value>> {
+        let mut by_key = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for item in list(
+            self.api,
+            args,
+            &format!("/v2/projects/{}/{path}", self.project),
+        )? {
+            let rid = resource_id(&item, kind)?;
+            if !ids.insert(rid.to_owned()) {
+                return Err(conflict());
+            }
+            let key = match kind {
+                "product" => {
+                    if !item["app_id"].as_str().is_some_and(id) {
+                        return Err(contract());
+                    }
+                    if item["app_id"] != self.apple {
+                        continue;
+                    }
+                    &item["store_identifier"]
+                }
+                "entitlement" | "offering" if item["project_id"] != self.project => {
+                    return Err(conflict());
+                }
+                _ => &item["lookup_key"],
+            };
+            let key = key
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(contract)?;
+            if by_key.insert(key.to_owned(), item).is_some() {
+                return Err(conflict());
+            }
+        }
+        Ok(by_key)
+    }
+
+    fn links(
+        &self,
+        diff: &mut Diff,
+        kind: &str,
+        parent: &str,
+        mapping: &Mapping,
+        products: &BTreeMap<String, Value>,
+    ) -> Outcome {
+        let mut missing: BTreeSet<_> = mapping
+            .store_ids
+            .iter()
+            .filter_map(|store| products.get(store)?.get("id")?.as_str())
+            .collect();
+        for entry in list(
+            self.api,
+            &[kind, "products", parent],
+            &format!("/v2/projects/{}/{kind}/{parent}/products", self.project),
+        )? {
+            let product = if kind == "packages" {
+                &entry["product"]
+            } else {
+                &entry
+            };
+            let rid = resource_id(product, "product")?;
+            let owner = product["app_id"]
+                .as_str()
+                .filter(|s| id(s))
+                .ok_or_else(contract)?;
+            if owner != self.apple {
+                continue;
+            }
+            let store = product["store_identifier"].as_str().ok_or_else(contract)?;
+            if !missing.remove(rid)
+                || product["state"] != "active"
+                || products
+                    .get(store)
+                    .is_none_or(|p| p["id"] != rid || p["type"] != product["type"])
+                || (kind == "packages" && entry["eligibility_criteria"] != "all")
+            {
+                return Err(conflict());
+            }
+            diff.verify(&[kind, "attach", parent, rid])?;
+        }
+        for product in missing {
+            diff.push(
+                &[kind, "attach", parent, product],
+                &format!("{parent}/{product}"),
+                Value::Null,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reconcile(&self, catalog: &Catalog, diff: &mut Diff) -> Outcome {
+        let key_label = |key: &str| {
+            if id(key) || key.strip_prefix("$rc_").is_some_and(id) {
+                key.to_owned()
+            } else {
+                plan::hash(key.as_bytes())
+            }
+        };
+        let products = self.index("product", &["products", "list"], "products")?;
+        for desired in &catalog.products {
+            let key = &desired.store_id;
+            let create = [
+                "products",
+                "create",
+                "--app-id",
+                self.apple,
+                "--store-id",
+                key,
+                "--type",
+                &desired.kind,
+                "--display-name",
+                &desired.display_name,
+            ];
+            if let Some(row) = products.get(key) {
+                if row["type"] != desired.kind || row["state"] != "active" {
+                    return Err(conflict());
+                }
+                let product = diff.remember(
+                    "products",
+                    row,
+                    &desired.display_name,
+                    self.app.revenuecat_product_ids.as_ref(),
+                )?;
+                if row["display_name"] == desired.display_name {
+                    diff.verify_create(&create, &product)?;
+                }
+            } else {
+                diff.push(&create, &format!("{}/{key}", self.apple), Value::Null)?;
+            }
+        }
+        let entitlements = self.index("entitlement", &["entitlements", "list"], "entitlements")?;
+        for entry in &catalog.entitlements {
+            let create = [
+                "entitlements",
+                "create",
+                "--lookup-key",
+                &entry.lookup_key,
+                "--display-name",
+                &entry.display_name,
+            ];
+            if let Some(row) = entitlements.get(&entry.lookup_key) {
+                if row["state"] != "active" {
+                    return Err(conflict());
+                }
+                let ent = diff.remember(
+                    "entitlements",
+                    row,
+                    &entry.display_name,
+                    self.app.revenuecat_entitlement_ids.as_ref(),
+                )?;
+                if row["display_name"] == entry.display_name {
+                    diff.verify_create(&create, &ent)?;
+                }
+                self.links(diff, "entitlements", &ent, entry, &products)?;
+            } else {
+                diff.push(&create, &key_label(&entry.lookup_key), Value::Null)?;
+            }
+        }
+        let offerings = self.index("offering", &["offerings", "list"], "offerings")?;
+        for offering in &catalog.offerings {
+            let create = [
+                "offerings",
+                "create",
+                "--lookup-key",
+                &offering.lookup_key,
+                "--display-name",
+                &offering.display_name,
+            ];
+            let Some(row) = offerings.get(&offering.lookup_key) else {
+                diff.push(&create, &key_label(&offering.lookup_key), Value::Null)?;
+                continue;
+            };
+            if row["state"] != "active" {
+                return Err(conflict());
+            }
+            let offer = diff.remember(
+                "offerings",
+                row,
+                &offering.display_name,
+                self.app.revenuecat_offering_ids.as_ref(),
+            )?;
+            if row["display_name"] == offering.display_name {
+                diff.verify_create(&create, &offer)?;
+            }
+            let packages = self.index(
+                "package",
+                &["offerings", "packages", &offer],
+                &format!("offerings/{offer}/packages"),
+            )?;
+            for entry in &offering.packages {
+                let create = [
+                    "packages",
+                    "create",
+                    &offer,
+                    "--lookup-key",
+                    &entry.lookup_key,
+                    "--display-name",
+                    &entry.display_name,
+                ];
+                if let Some(row) = packages.get(&entry.lookup_key) {
+                    let pkg = diff.remember(
+                        "packages",
+                        row,
+                        &entry.display_name,
+                        self.app.revenuecat_package_ids.as_ref(),
+                    )?;
+                    if row["display_name"] == entry.display_name {
+                        diff.verify_create(&create, &pkg)?;
+                    }
+                    self.links(diff, "packages", &pkg, entry, &products)?;
+                } else {
+                    diff.push(
+                        &create,
+                        &format!("{offer}/{}", key_label(&entry.lookup_key)),
+                        Value::Null,
+                    )?;
+                }
+            }
+        }
+        diff.pins(self.app)
+    }
+}
+
+fn discover(
+    p: &AutomationProject,
+    cli: &Cli<'_>,
+    d: Deadline,
+) -> Outcome<(Discovery, Vec<Pending>)> {
+    let catalog = catalog(p)?;
+    let project = cli.project;
+    let bundle = bundle(p)?;
+    let project_name = p.spec.setup.revenuecat_project_name.as_deref();
+    let pinned = p.app.revenuecat_apple_app_id.as_deref();
+    let apple = apple_app(cli, project, project_name, bundle, pinned)?;
+    let mut result = Discovery::default();
+    let mut diff = Diff {
+        scope: plan::digest(&(
+            project,
+            project_name,
+            pinned,
+            bundle,
+            p.team(),
+            p.asc_id(),
+            catalog.as_ref().map(|(_, hash)| hash),
+            &p.app.revenuecat_product_ids,
+            &p.app.revenuecat_entitlement_ids,
+            &p.app.revenuecat_offering_ids,
+            &p.app.revenuecat_package_ids,
+        ))?,
+        ..Diff::default()
+    };
+    let mut sdk_verified = false;
+    let mut credentials = false;
+    let mut catalog_verified = false;
+    if let Some(app) = &apple {
+        if p.app.name.as_deref() == Some(app.name.as_str()) {
+            diff.verify_create(
+                &[
+                    "apps",
+                    "create",
+                    "--type",
+                    "app_store",
+                    "--bundle-id",
+                    bundle,
+                    "--name",
+                    &app.name,
+                ],
+                &app.id,
+            )?;
+        }
+        credentials = app.credentials;
+        if !credentials {
+            result.blockers.push("Configure the Apple IAP and App Store Connect credentials for this exact RevenueCat app. Biner never uploads Apple keys.".into());
+        }
+        if p.spec.setup.sdk_config.is_some() {
+            match sdk(cli, project, &app.id, |key| {
+                super::sentry::sdk_matches(p, "REVENUECAT_API_KEY", key, d)
+            }) {
+                Ok(ok) => sdk_verified = ok,
+                Err(e) if e.code == "provider_access_denied" => result.blockers.push(e.message),
+                Err(e) => return Err(e),
+            }
+        }
+        if !sdk_verified {
+            result.blockers.push("Match REVENUECAT_API_KEY in the target's setup.sdk_config to the production App Store public SDK key.".into());
+        }
+        if pinned.is_none() {
+            result.blockers.push("Verify and pin app.revenuecat_apple_app_id to this exact App Store app before planning catalog writes.".into());
+        } else if let Some((approved, _)) = &catalog {
+            approved.apple(&super::apple::store_products(p, d)?)?;
+            Graph {
+                api: cli,
+                project,
+                apple: &app.id,
+                app: &p.app,
+            }
+            .reconcile(approved, &mut diff)?;
+            catalog_verified = diff.pending.is_empty();
+        } else {
+            result.blockers.push(missing_catalog().message);
+        }
+    } else {
+        let name = p
+            .app
+            .name
+            .as_deref()
+            .filter(|s| label(s, 255))
+            .ok_or_else(|| {
+                Failed::blocked(
+                    "revenuecat_app_name_missing",
+                    "Set app.name for the new RevenueCat Apple app.",
+                )
+            })?;
+        if !project_name.is_some_and(|s| label(s, 255)) || catalog.is_none() {
+            return Err(Failed::blocked(
+                "revenuecat_app_intent_missing",
+                "Set setup.revenuecat_project_name and setup.revenuecat_catalog to request a new App Store app in the bound RevenueCat project.",
+            ));
+        }
+        let store = super::apple::store_products(p, d)?;
+        if let Some((approved, _)) = &catalog {
+            approved.apple(&store)?;
+        }
+        diff.push(
+            &[
+                "apps",
+                "create",
+                "--type",
+                "app_store",
+                "--bundle-id",
+                bundle,
+                "--name",
+                name,
+            ],
+            &format!("{project}/{bundle}"),
+            Value::Null,
+        )?;
+    }
+    result.evidence = json!({"project_id":project,"apple_app_id":apple.as_ref().map(|a| &a.id),"apple_credentials_configured":credentials,"sdk_verified":sdk_verified,"catalog_verified":catalog_verified,"catalog_ids":diff.ids,"scope_sha256":diff.scope,"verified_requests":diff.verified,"verified_creates":diff.verified_creates});
+    Ok((result, diff.pending))
+}
+
+pub(crate) fn observed(action: &Change, fresh: &Discovery, receipt: Option<&str>) -> bool {
+    let Some(request) = action.after["request_sha256"].as_str() else {
+        return false;
+    };
+    if fresh.evidence["scope_sha256"] != action.after["scope_sha256"] {
+        return false;
+    }
+    if action.kind.ends_with(".create") {
+        return fresh.evidence["verified_creates"][request]
+            .as_str()
+            .is_some_and(|rid| id(rid) && receipt.is_none_or(|r| r == rid));
+    }
+    receipt.is_none_or(|r| r == action.target)
+        && fresh.evidence["verified_requests"]
+            .as_array()
+            .is_some_and(|verified| verified.contains(&action.after["request_sha256"]))
+}
+
+pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let (mut result, pending) = discover(p, &Cli::scoped(p, d)?, d)?;
+    result.changes = pending.into_iter().map(|entry| entry.change).collect();
+    Ok(result)
+}
+
+pub(crate) fn apply(
+    p: &AutomationProject,
+    action: &Change,
+    d: Deadline,
+) -> Outcome<Option<String>> {
+    let cli = Cli::scoped(p, d)?;
+    let (_, pending) = discover(p, &cli, d)?;
+    let next = pending
+        .into_iter()
+        .find(|op| &op.change == action)
+        .ok_or_else(|| {
+            Failed::blocked(
+                "stale_plan",
+                "RevenueCat inputs or state changed. Review a fresh authenticated plan.",
+            )
+        })?;
+    let args: Vec<_> = next.argv.iter().map(String::as_str).collect();
+    let response = cli.call(&args, true)?;
+    if args[1] == "attach" {
+        let parent = if args[0] == "packages" {
+            "package_id"
+        } else {
+            "entitlement_id"
+        };
+        if response["ok"] != true
+            || response[parent] != args[2]
+            || response["product_ids"] != json!([args[3]])
+        {
+            return Err(contract());
+        }
+        Ok(None)
+    } else {
+        let rid = resource_id(&response, args[0].trim_end_matches('s'))?;
+        if args[1] == "update" && rid != args[2] {
+            return Err(conflict());
+        }
+        Ok(Some(rid.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+
+    // Sanitized v2 examples from /docs/api-v2/{project,app,product,package,
+    // entitlement,offering}; CLI envelopes and association shapes from
+    // github.com/RevenueCat/cli/tree/v1.0.1/internal/cli.
+    struct Fixture(BTreeMap<&'static str, Value>);
+
+    impl Reader for Fixture {
+        fn get(&self, args: &[&str]) -> Outcome<Value> {
+            let command = args.join(" ");
+            Ok(self
+                .0
+                .get(command.as_str())
+                .unwrap_or_else(|| panic!("unexpected request: {command}"))
+                .clone())
+        }
+    }
+
+    fn page(path: &str, items: Value) -> Value {
+        json!({"object":"list","url":format!("/v2/projects/projX/{path}"),"items":items})
+    }
+
+    fn product() -> Value {
+        json!({"object":"product","id":"prodX","type":"non_consumable","app_id":"appX","state":"active","store_identifier":"com.example.pro","display_name":"Lifetime"})
+    }
+
+    fn data() -> Fixture {
+        let project = json!({"object":"project","id":"projX","name":"Example"});
+        let app = json!({"object":"app","name":"Example iOS","id":"appX","type":"app_store","project_id":"projX","app_store":{"bundle_id":"com.example","subscription_key_configured":true,"app_store_connect_api_key_configured":true}});
+        Fixture(BTreeMap::from([
+            (
+                "projects list",
+                json!({"object":"list","url":"/v2/projects","items":[project]}),
+            ),
+            ("projects show projX", project),
+            ("apps list", page("apps", json!([app]))),
+            ("apps show appX", app),
+            (
+                "apps keys appX",
+                page(
+                    "apps/appX/public_api_keys",
+                    json!([{"object":"public_api_key","app_id":"appX","key":"test_private","environment":"production"},{"object":"public_api_key","app_id":"appX","key":"appl_owned","environment":"production"}]),
+                ),
+            ),
+            ("products list", page("products", json!([product()]))),
+            (
+                "entitlements list",
+                page(
+                    "entitlements",
+                    json!([{"object":"entitlement","id":"entlX","project_id":"projX","lookup_key":"pro","display_name":"Pro","state":"active"}]),
+                ),
+            ),
+            (
+                "entitlements products entlX",
+                page("entitlements/entlX/products", json!([product()])),
+            ),
+            (
+                "offerings list",
+                page(
+                    "offerings",
+                    json!([{"object":"offering","id":"ofrngX","lookup_key":"default","project_id":"projX","display_name":"Standard","is_current":true,"state":"active"}]),
+                ),
+            ),
+            (
+                "offerings packages ofrngX",
+                page(
+                    "offerings/ofrngX/packages",
+                    json!([{"object":"package","id":"pkgX","lookup_key":"$rc_lifetime","display_name":"Lifetime"}]),
+                ),
+            ),
+            (
+                "packages products pkgX",
+                page(
+                    "packages/pkgX/products",
+                    json!([{"product":product(),"eligibility_criteria":"all"}]),
+                ),
+            ),
+        ]))
+    }
+
+    fn approved() -> Catalog {
+        serde_json::from_value(json!({
+            "products":[{"store_id":"com.example.pro","type":"non_consumable","display_name":"Lifetime"}],
+            "entitlements":[{"lookup_key":"pro","display_name":"Pro","store_ids":["com.example.pro"]}],
+            "offerings":[{"lookup_key":"default","display_name":"Standard","packages":[{"lookup_key":"$rc_lifetime","display_name":"Lifetime","store_ids":["com.example.pro"]}]}]
+        })).unwrap()
+    }
+
+    fn plan_graph(api: &Fixture, app: &App) -> Outcome<Diff> {
+        let mut diff = Diff {
+            scope: "scope".into(),
+            ..Diff::default()
+        };
+        Graph {
+            api,
+            app,
+            project: "projX",
+            apple: "appX",
+        }
+        .reconcile(&approved(), &mut diff)?;
+        Ok(diff)
+    }
+
+    #[test]
+    fn scoped_identity_cannot_cross_projects_bundles_or_test_store() {
+        let mut api = data();
+        let bind =
+            |api: &Fixture| apple_app(api, "projX", Some("Example"), "com.example", Some("appX"));
+        assert!(bind(&api).unwrap().unwrap().credentials);
+        assert!(apple_app(&api, "projX", Some("Other"), "com.example", None).is_err());
+        assert!(apple_app(&api, "projX", None, "com.example", Some("appOther")).is_err());
+        api.0.get_mut("apps show appX").unwrap()["type"] = json!("test_store");
+        assert!(bind(&api).is_err());
+        api.0.get_mut("apps list").unwrap()["items"][0]["project_id"] = json!("projOther");
+        assert!(bind(&api).is_err());
+        api.0.get_mut("apps list").unwrap()["items"] = json!([]);
+        assert!(bind(&api).is_err());
+        assert!(
+            apple_app(&api, "projX", None, "com.example", None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pinned_details_require_the_exact_project_app_store_and_bundle() {
+        let api = data();
+        let project = &api.0["projects show projX"];
+        assert!(verify_project(project, "projOther", None).is_err());
+        assert!(verify_project(project, "projX", Some("Other")).is_err());
+        let detail = &api.0["apps show appX"];
+        assert!(verify_app(detail, "projX", "appX", "com.example").is_ok());
+        assert!(verify_app(detail, "projOther", "appX", "com.example").is_err());
+        assert!(verify_app(detail, "projX", "appOther", "com.example").is_err());
+        assert!(verify_app(detail, "projX", "appX", "com.Example").is_err());
+        let mut test = detail.clone();
+        test["type"] = json!("test_store");
+        assert!(verify_app(&test, "projX", "appX", "com.example").is_err());
+    }
+
+    #[test]
+    fn test_store_can_coexist_but_cannot_hide_an_apple_app() {
+        let mut api = data();
+        let find = |api: &Fixture| apple_app(api, "projX", None, "com.example", None);
+        let test = json!({"object":"app","id":"testApp","project_id":"projX","type":"test_store"});
+        let apple = api.0["apps show appX"].clone();
+        api.0.get_mut("apps list").unwrap()["items"] = json!([test, apple]);
+        assert_eq!(find(&api).unwrap().unwrap().id, "appX");
+        api.0.get_mut("apps list").unwrap()["items"][0]["id"] = json!("appX");
+        assert!(find(&api).is_err());
+        api.0.get_mut("apps list").unwrap()["items"] = json!([apple]);
+        api.0.get_mut("apps list").unwrap()["items"][0]["type"] = json!("test_store");
+        assert!(find(&api).is_err());
+    }
+
+    #[test]
+    fn sdk_requires_production_key_for_this_apple_app() {
+        let mut api = data();
+        assert!(sdk(&api, "projX", "appX", |k| k == "appl_owned").unwrap());
+        assert!(!sdk(&api, "projX", "appX", |k| k == "test_private").unwrap());
+        api.0.get_mut("apps keys appX").unwrap()["items"][1]["environment"] = json!("sandbox");
+        assert!(!sdk(&api, "projX", "appX", |_| true).unwrap());
+        api.0.get_mut("apps keys appX").unwrap()["items"][1]["app_id"] = json!("appOther");
+        assert!(sdk(&api, "projX", "appX", |_| true).is_err());
+    }
+
+    #[test]
+    fn catalog_rejects_unknown_targets_duplicates_and_wrong_apple_type() {
+        let mut desired = approved();
+        let app = App::default();
+        desired.validate(&app).unwrap();
+        desired
+            .apple(&BTreeMap::from([(
+                "com.example.pro".into(),
+                "NON_CONSUMABLE".into(),
+            )]))
+            .unwrap();
+        assert!(
+            desired
+                .apple(&BTreeMap::from([(
+                    "com.example.pro".into(),
+                    "SUBSCRIPTION".into()
+                )]))
+                .is_err()
+        );
+        assert!(desired.apple(&BTreeMap::new()).is_err());
+        desired.entitlements[0].store_ids[0] = "com.example.other".into();
+        assert!(desired.validate(&app).is_err());
+        let mut desired = approved();
+        desired.products.extend(approved().products);
+        assert!(desired.validate(&app).is_err());
+        let mut desired = approved();
+        desired.offerings[0].packages[0]
+            .store_ids
+            .push("com.example.pro".into());
+        assert!(desired.validate(&app).is_err());
+    }
+
+    #[test]
+    fn create_only_resolved_nodes_and_prove_partial_success_before_replanning() {
+        let mut api = data();
+        let app = App::default();
+        let complete = plan_graph(&api, &app).unwrap();
+        assert!(complete.pending.is_empty());
+        let confirmed = Discovery {
+            evidence: json!({"scope_sha256":complete.scope,"verified_requests":complete.verified,"verified_creates":complete.verified_creates}),
+            ..Discovery::default()
+        };
+        for name in ["entitlements products entlX", "packages products pkgX"] {
+            api.0.get_mut(name).unwrap()["items"] = json!([]);
+        }
+        let links = plan_graph(&api, &app).unwrap();
+        assert_eq!(links.pending.len(), 2);
+        assert_eq!(
+            links.pending[0].argv,
+            ["entitlements", "attach", "entlX", "prodX"]
+        );
+        assert_eq!(
+            links.pending[1].argv,
+            ["packages", "attach", "pkgX", "prodX"]
+        );
+        for op in &links.pending {
+            assert!(observed(&op.change, &confirmed, None));
+        }
+        for name in ["products list", "entitlements list", "offerings list"] {
+            api.0.get_mut(name).unwrap()["items"] = json!([]);
+        }
+        let empty = plan_graph(&api, &app).unwrap();
+        let lost = Discovery {
+            evidence: json!({"scope_sha256":empty.scope,"verified_requests":empty.verified}),
+            ..Discovery::default()
+        };
+        assert!(!observed(&links.pending[0].change, &lost, None));
+        assert_eq!(empty.pending.len(), 3);
+        assert_eq!(
+            empty.pending[0].argv,
+            [
+                "products",
+                "create",
+                "--app-id",
+                "appX",
+                "--store-id",
+                "com.example.pro",
+                "--type",
+                "non_consumable",
+                "--display-name",
+                "Lifetime"
+            ]
+        );
+        assert_eq!(
+            empty.pending[1].argv,
+            [
+                "entitlements",
+                "create",
+                "--lookup-key",
+                "pro",
+                "--display-name",
+                "Pro"
+            ]
+        );
+        assert_eq!(
+            empty.pending[2].argv,
+            [
+                "offerings",
+                "create",
+                "--lookup-key",
+                "default",
+                "--display-name",
+                "Standard"
+            ]
+        );
+        for op in &empty.pending {
+            assert!(observed(&op.change, &confirmed, None));
+            assert!(!observed(&op.change, &confirmed, Some("other")));
+        }
+        assert!(observed(
+            &empty.pending[0].change,
+            &confirmed,
+            Some("prodX")
+        ));
+        let mut partial = data();
+        partial.0.get_mut("offerings packages ofrngX").unwrap()["items"] = json!([]);
+        let packages = plan_graph(&partial, &app).unwrap();
+        assert_eq!(packages.pending.len(), 1);
+        assert_eq!(
+            packages.pending[0].argv,
+            [
+                "packages",
+                "create",
+                "ofrngX",
+                "--lookup-key",
+                "$rc_lifetime",
+                "--display-name",
+                "Lifetime"
+            ]
+        );
+        assert!(observed(
+            &packages.pending[0].change,
+            &confirmed,
+            Some("pkgX")
+        ));
+    }
+
+    #[test]
+    fn display_update_needs_bound_resource_and_exact_before_state() {
+        let mut api = data();
+        api.0.get_mut("products list").unwrap()["items"][0]["display_name"] = json!("old value");
+        let mut app = App::default();
+        assert!(plan_graph(&api, &app).is_err());
+        app.revenuecat_product_ids = Some(vec!["prodX".into()]);
+        let first = plan_graph(&api, &app).unwrap();
+        assert_eq!(
+            first.pending[0].argv,
+            ["products", "update", "prodX", "--display-name", "Lifetime"]
+        );
+        assert!(
+            !serde_json::to_string(&first.pending[0].change)
+                .unwrap()
+                .contains("old value")
+        );
+        api.0.get_mut("products list").unwrap()["items"][0]["display_name"] =
+            json!("another value");
+        let second = plan_graph(&api, &app).unwrap();
+        assert_ne!(first.pending[0].change, second.pending[0].change);
+        api.0.get_mut("packages products pkgX").unwrap()["items"][0]["product"]["id"] =
+            json!("prodOther");
+        assert!(plan_graph(&api, &app).is_err());
+    }
+
+    #[test]
+    fn rejects_incomplete_pages_and_conflicting_resource_parents() {
+        let mut api = data();
+        let app = App::default();
+        api.0.get_mut("products list").unwrap()["next_page"] =
+            json!("https://other.invalid/v2/projects/projX/products?starting_after=prodX");
+        assert!(plan_graph(&api, &app).is_err());
+        api.0.get_mut("products list").unwrap()["next_page"] =
+            json!("/v2/projects/projX/products?starting_after=prodX");
+        let mut other = product();
+        other["app_id"] = json!("testApp");
+        other["id"] = json!("prodTest");
+        api.0.insert(
+            "api GET /projects/projX/products?starting_after=prodX",
+            page("products", json!([other])),
+        );
+        assert!(plan_graph(&api, &app).unwrap().pending.is_empty());
+        api.0.get_mut("entitlements list").unwrap()["items"][0]["project_id"] = json!("projOther");
+        assert!(plan_graph(&api, &app).is_err());
+    }
+
+    #[test]
+    fn isolated_cli_uses_known_args_and_never_forwards_provider_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("rc");
+        fs::write(&executable,r#"#!/bin/sh
+[ "$HOME" = /var/empty ] && [ "$DO_NOT_TRACK" = 1 ] && [ "$RC_API_KEY" = sk_fixture ] && [ "$RC_PROJECT_ID" = projX ] || exit 1
+[ "$PWD" = /var/empty ] || [ "$PWD" = /private/var/empty ] || exit 1
+case "$*" in
+"projects list --project-id projX --json --no-input") printf '%s\n' '{"schema_version":1,"data":{"items":[]}}' ;;
+"apps list --project-id projX --json --no-input") printf '%s\n' '{"schema_version":1,"error":{"exit_code":4,"type":"authorization_error","message":"sk_fixture"}}' >&2; exit 4 ;;
+"apps create --project-id projX --json --no-input") printf '%s\n' '{"schema_version":1,"error":{"exit_code":6,"retry_after_seconds":1}}' >&2; exit 6 ;;
+*) exit 1 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = Cli {
+            executable,
+            project: "projX",
+            key: "sk_fixture".into(),
+            deadline: Deadline(Instant::now() + Duration::from_secs(5)),
+        };
+        assert_eq!(cli.get(&["projects", "list"]).unwrap(), json!({"items":[]}));
+        let denied = cli.get(&["apps", "list"]).unwrap_err();
+        assert_eq!(denied.code, "provider_access_denied");
+        assert!(!denied.message.contains("sk_fixture"));
+        assert_eq!(
+            cli.call(&["apps", "create"], true).unwrap_err().code,
+            "revenuecat_rate_limited"
+        );
+        assert!(envelope(br#"{"schema_version":1,"data":{},"error":{}}"#).is_err());
+        assert!(envelope(br#"{"schema_version":2,"data":{}}"#).is_err());
+    }
+}

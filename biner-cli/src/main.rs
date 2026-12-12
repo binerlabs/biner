@@ -1,20 +1,33 @@
 mod archive;
 mod archive_fs;
+mod aso;
 mod build;
 mod build_process;
 mod build_report;
+mod clean;
 mod config;
+mod deploy;
 mod doctor;
+mod init;
+mod lineage;
 mod logs;
+mod metadata;
+mod metrics;
 mod operation;
+mod plan;
 mod process;
+mod providers;
+mod qa;
 mod release;
 mod release_asc;
 mod report;
 mod run;
 mod runtime;
 mod screenshot;
+mod setup;
+mod ship;
 mod simulator;
+mod status;
 mod testing;
 
 use clap::{Parser, Subcommand};
@@ -34,6 +47,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Plan or create missing local app declarations and workflow directories.
+    Init(init::Args),
+    /// Plan or reconcile exact service bindings and approved provider resources.
+    Setup(setup::Args),
+    /// Run declared simulator checks, review a candidate or bind it to a verified archive.
+    Qa(qa::Args),
+    /// Validate storefront content and reconcile approved edits without submission.
+    Metadata(metadata::Args),
+    /// Plan, build or deploy a locked Astro site to its verified Cloudflare target.
+    Deploy(deploy::Args),
+    /// Plan, execute or resume gated iOS delivery. Never requests manual publication.
+    Ship(ship::Args),
+    /// Inspect local receipts or refresh scoped provider and storefront observations.
+    Status(status::Args),
+    /// Read bounded app-specific aggregates for complete UTC days.
+    Metrics(metrics::Args),
+    /// Research storefront keywords or separately plan approved tracking additions.
+    Aso(aso::Args),
+    /// Inventory or remove only approved old, unreferenced Biner build logs.
+    Clean(clean::Args),
     /// Check this Mac and optionally a native iOS project.
     Doctor {
         /// Write one schema-versioned JSON report.
@@ -151,6 +184,16 @@ fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) 
 
 fn main() -> ExitCode {
     let code = match Cli::parse().command {
+        Action::Init(args) => init::run(args),
+        Action::Setup(args) => setup::run(args),
+        Action::Qa(args) => qa::run(args),
+        Action::Metadata(args) => metadata::run(args),
+        Action::Deploy(args) => deploy::run(args),
+        Action::Ship(args) => ship::run(args),
+        Action::Status(args) => status::run(args),
+        Action::Metrics(args) => metrics::run(args),
+        Action::Aso(args) => aso::run(args),
+        Action::Clean(args) => clean::run(args),
         Action::Release {
             common,
             archive,

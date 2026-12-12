@@ -27,6 +27,7 @@ const DESTINATION: &str = "generic/platform=iOS";
 #[derive(Default, Serialize)]
 pub(crate) struct ResultFields {
     pub identity: Option<Identity>,
+    pub source_lineage: Option<String>,
     archive_sha256: Option<String>,
     archive_signing: Option<Signing>,
     ipa_sha256: Option<String>,
@@ -75,6 +76,8 @@ pub(crate) struct Receipt {
     pub archive_sha256: String,
     archive_signing: Signing,
     pub ipa: Option<Ipa>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_lineage: Option<crate::lineage::Lineage>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -216,51 +219,87 @@ impl<'a> Context<'a> {
 pub(crate) fn run(common: Common, export: bool) -> u8 {
     Report::<ResultFields>::perform("archive", &common, |report, deadline| {
         let host = runtime::system_host()?;
-        let ctx = Context::resolve(&host, common.project.as_deref(), true, report, deadline)?;
-        let release_cache = build::private_cache(&host.home, &ctx.root)?.join(RELEASE_CACHE);
-        build::directory(&release_cache, 0o077)?;
-        let attempt = private_attempt(&release_cache, "attempt-")?.keep();
-        let derived = attempt.join("DerivedData");
-        build::directory(&derived, 0o077)?;
-        report.stage = "release_settings";
-        let expected = effective_settings(&ctx, &derived)?;
-        report.result.identity = Some(expected.clone());
-        let archive = attempt.join(ARCHIVE);
-        let mut cmd = ctx.command();
-        cmd.arg("-derivedDataPath")
-            .arg(&derived)
-            .arg("-archivePath")
-            .arg(&archive)
-            .arg("archive");
-        report.stage = "archiving";
-        ctx.xcode_build(cmd, &attempt, &derived, "archive.log", report)?;
-        report.stage = "archive_verification";
-        let archive_signing = inspect_archive(&ctx, &attempt, &archive, &expected)?;
-        let archive_sha256 = archive_fs::digest_tree(&archive, deadline)?;
-        let mut receipt = Receipt {
-            schema_version: 1,
-            created_at_unix: operation::now(),
-            binding: ctx.binding(),
-            identity: expected,
-            archive_sha256,
-            archive_signing,
-            ipa: None,
-        };
-        operation::save_receipt(&attempt.join(RECEIPT), &receipt)?;
-        report.artifact("xcarchive", &archive);
-        report.artifact("archive_receipt", &attempt.join(RECEIPT));
-        report.result.archive_signing = Some(archive_signing);
-        report.result.archive_sha256 = Some(receipt.archive_sha256.clone());
-        report.stage = "archived";
-        if export {
-            report.stage = "exporting";
-            let ipa = export_ipa(&ctx, &attempt, &archive, &mut receipt, report)?;
-            report.result.ipa_sha256 = Some(ipa.sha256);
-            report.result.ipa_signing = Some(Signing::Distribution);
-            report.stage = "exported";
-        }
-        Ok(())
+        execute(
+            &host,
+            common.project.as_deref(),
+            export,
+            true,
+            report,
+            deadline,
+        )
+        .map(|_| ())
     })
+}
+
+pub(crate) fn execute(
+    host: &BuildHost,
+    project: Option<&Path>,
+    export: bool,
+    initialize: bool,
+    report: &mut Report<ResultFields>,
+    deadline: Deadline,
+) -> Outcome<PathBuf> {
+    let ctx = Context::resolve(host, project, initialize, report, deadline)?;
+    let before = match crate::lineage::fingerprint(&ctx.root, deadline) {
+        Ok(lineage) => Some(lineage),
+        Err(_) if initialize => None,
+        Err(error) => return Err(error),
+    };
+    let release_cache = build::private_cache(&host.home, &ctx.root)?.join(RELEASE_CACHE);
+    build::directory(&release_cache, 0o077)?;
+    let attempt = private_attempt(&release_cache, "attempt-")?.keep();
+    let derived = attempt.join("DerivedData");
+    build::directory(&derived, 0o077)?;
+    report.stage = "release_settings";
+    let expected = effective_settings(&ctx, &derived)?;
+    report.result.identity = Some(expected.clone());
+    let archive = attempt.join(ARCHIVE);
+    let mut cmd = ctx.command();
+    cmd.arg("-derivedDataPath")
+        .arg(&derived)
+        .arg("-archivePath")
+        .arg(&archive)
+        .arg("archive");
+    report.stage = "archiving";
+    ctx.xcode_build(cmd, &attempt, &derived, "archive.log", report)?;
+    report.stage = "archive_verification";
+    let archive_signing = inspect_archive(&ctx, &attempt, &archive, &expected)?;
+    let archive_sha256 = archive_fs::digest_tree(&archive, deadline)?;
+    let source_lineage = before.filter(|first| {
+        crate::lineage::fingerprint(&ctx.root, deadline).is_ok_and(|second| first == &second)
+    });
+    report.result.source_lineage = source_lineage
+        .as_ref()
+        .map(|l| format!("sha256:{}", l.sha256));
+    if source_lineage.is_none() {
+        report.text.push(
+            "Source lineage is unavailable or changed; automatic QA binding is blocked.".into(),
+        )
+    }
+    let mut receipt = Receipt {
+        schema_version: 1,
+        created_at_unix: operation::now(),
+        binding: ctx.binding(),
+        source_lineage,
+        identity: expected,
+        archive_sha256,
+        archive_signing,
+        ipa: None,
+    };
+    operation::save_receipt(&attempt.join(RECEIPT), &receipt)?;
+    report.artifact("xcarchive", &archive);
+    report.artifact("archive_receipt", &attempt.join(RECEIPT));
+    report.result.archive_signing = Some(archive_signing);
+    report.result.archive_sha256 = Some(receipt.archive_sha256.clone());
+    report.stage = "archived";
+    if export {
+        report.stage = "exporting";
+        let ipa = export_ipa(&ctx, &attempt, &archive, &mut receipt, report)?;
+        report.result.ipa_sha256 = Some(ipa.sha256);
+        report.result.ipa_signing = Some(Signing::Distribution);
+        report.stage = "exported";
+    }
+    Ok(archive)
 }
 
 fn private_attempt(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
@@ -732,6 +771,7 @@ mod tests {
             asc_disabled: false,
             purchase_qa: false,
             cloudkit_qa: false,
+            entitlements_file: None,
             private_pins: [None, None],
         };
         let config = json!({"target":"App","buildSettings":{"CONFIGURATION":"Release","PLATFORM_NAME":"iphoneos","PRODUCT_TYPE":"com.apple.product-type.application","PRODUCT_BUNDLE_IDENTIFIER":"test.example.app","DEVELOPMENT_TEAM":"TESTTEAM01","CODE_SIGNING_ALLOWED":"YES","SKIP_INSTALL":"NO","PROJECT_FILE_PATH":"/fixture/App.xcodeproj","MARKETING_VERSION":"1.2.0","CURRENT_PROJECT_VERSION":"71"}});

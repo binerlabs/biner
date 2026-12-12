@@ -40,11 +40,11 @@ impl Mode {
 }
 
 #[derive(Default, Serialize)]
-struct ResultFields {
+pub(crate) struct ResultFields {
     mode: Mode,
     identity: Option<Identity>,
     archive_sha256: Option<String>,
-    ipa_sha256: Option<String>,
+    pub ipa_sha256: Option<String>,
     qa_verified: bool,
     remote_verified: bool,
     release_mode: Option<ReleaseType>,
@@ -52,6 +52,34 @@ struct ResultFields {
     will_export_if_needed: bool,
     actions: &'static [&'static str],
     readiness_blockers: Vec<String>,
+    pub upload_id: Option<String>,
+    pub build_id: Option<String>,
+    pub submission_id: Option<String>,
+    #[serde(skip)]
+    pub receipt: Option<PathBuf>,
+}
+
+// Ship authorizes one version, never an extra review item or a replacement
+// upload. Standalone release continues to use its own explicit evidence scope.
+pub(crate) struct ShipEvidence<'a> {
+    pub bound: &'a crate::qa::Bound,
+    pub approval: ShipApproval<'a>,
+}
+
+pub(crate) struct ShipApproval<'a> {
+    pub app: &'a str,
+    pub team: &'a str,
+    pub version_id: &'a str,
+    pub release_mode: &'a str,
+    pub date: Option<&'a str>,
+    pub archive_sha256: &'a str,
+    pub ipa_sha256: Option<&'a str>,
+    pub upload_id: Option<&'a str>,
+    pub build_id: Option<&'a str>,
+    pub review_id: Option<&'a str>,
+    pub receipt: Option<&'a Path>,
+    pub attached: bool,
+    pub observe_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,161 +151,260 @@ impl QaEvidence {
 
 pub(crate) fn run(common: Common, archive_path: &Path, mode: Mode, evidence: Option<&Path>) -> u8 {
     Report::<ResultFields>::perform("release", &common, |report, d| {
-        report.result.mode = mode;
-        report.result.actions = match mode {
-            Mode::Plan => &[
-                "validate exact local artifact",
-                "no remote requests or writes",
-                "execution may export locally before upload",
-                "existing automatic or scheduled modes may publish after approval",
-            ],
-            Mode::Attach => &[
-                "validate and reconcile",
-                "upload exact IPA if needed",
-                "attach exact build without submitting",
-            ],
-            Mode::Submit => &[
-                "validate and reconcile",
-                "upload and attach if needed",
-                "submit exact eligible version for review",
-                "existing automatic or scheduled modes may publish after approval",
-            ],
-            Mode::Publish => &[
-                "reconcile exact approved manual version and attached build",
-                "request publication only",
-            ],
-        };
         let host = runtime::system_host()?;
-        let ctx = Context::resolve(&host, common.project.as_deref(), false, report, d)?;
-        report.stage = "validating_artifact";
-        let (path, mut receipt) = archive::reopen(&ctx, archive_path)?;
-        let attempt = path.parent().unwrap();
-        report.artifact("xcarchive", &path);
-        report.result.identity = Some(receipt.identity.clone());
-        report.result.archive_sha256 = Some(receipt.archive_sha256.clone());
-        report.result.will_export_if_needed = receipt.ipa.is_none() && mode != Mode::Publish;
-        if mode == Mode::Plan {
-            if receipt.ipa.is_some() {
-                ready_ipa(&ctx, attempt, &receipt, report)?;
-            }
-            if let Some(evidence) = evidence {
-                read_qa(&ctx, evidence, &receipt)?;
-                report.result.qa_verified = true;
-            }
-            report.stage = "PLANNED";
-            if !common.json {
-                report
-                    .text
-                    .push("Local plan only. No ASC requests or writes.".into());
-            }
-            return Ok(());
-        }
-        if ctx.selected.asc_disabled {
-            return Err(Failed::blocked(
-                "asc_disabled",
-                "The selected app configuration disables App Store Connect.",
-            ));
-        }
-        let qa = read_qa(
-            &ctx,
-            evidence.ok_or_else(|| {
-                Failed::blocked(
-                    "qa_evidence_missing",
-                    "Pass --qa-evidence with approved evidence for this exact archive.",
-                )
-            })?,
-            &receipt,
-        )?;
-        report.result.qa_verified = true;
-        let mut asc = Asc(Cli::verify(&ctx)?);
-        let exact = &receipt.identity;
-        let store = attempt.parent().unwrap().join("reconcile");
-        build::directory(&store, 0o077)?;
-        let version_key = key(&[&ctx.selected.team, &exact.bundle_id, &exact.version]);
-        let _lock = build::exclusive_lock(&store.join(format!("{version_key}.lock")))?;
-        report.stage = "reconciling";
-        let app = asc.bind_app(
-            exact,
-            ctx.selected.asc_app_id.as_deref(),
-            &ctx.selected.team,
+        execute(
+            &host,
+            common.project.as_deref(),
+            archive_path,
+            mode,
+            evidence.map(|path| (path, None)),
+            report,
             d,
-        )?;
-        let initial = asc.version(&app, exact, d)?;
-        version_policy(&initial, &qa, report)?;
-        if mode != Mode::Publish && initial.state == VersionState::Ineligible {
-            return Err(ineligible());
-        }
-        if mode == Mode::Publish
-            && !matches!(
-                initial.state,
-                VersionState::Approved | VersionState::Distributing | VersionState::Released
-            )
-        {
-            return Err(Failed::blocked(
-                "not_approved",
-                "The exact version is not approved for manual release. Wait for Apple review; do not upload or submit again.",
-            ));
-        }
-        // A second invocation may have exported this archive before this version lock was acquired.
-        if receipt.ipa.is_none() {
-            let fresh: Receipt = operation::read_receipt(&attempt.join(archive::RECEIPT))?;
-            if fresh.archive_sha256 != receipt.archive_sha256 || fresh.identity != receipt.identity
-            {
-                return Err(integrity());
-            }
-            receipt.ipa = fresh.ipa;
-        }
-        let ipa = if receipt.ipa.is_some() {
-            ready_ipa(&ctx, attempt, &receipt, report)?
-        } else if mode == Mode::Publish
-            || initial.state != VersionState::Editable
-            || initial.attached.is_some()
-        {
-            return Err(Failed::blocked(
-                "ipa_evidence_missing",
-                "An existing App Store build requires the original exported Biner IPA and its provenance; no replacement IPA will be exported for it.",
-            ));
-        } else {
-            report.stage = "exporting";
-            let ipa = archive::export_ipa(&ctx, attempt, &path, &mut receipt, report)?;
-            report.result.ipa_sha256 = Some(ipa.sha256);
-            attempt.join(ipa.relative_path)
-        };
-        let digest = report.result.ipa_sha256.clone().ok_or_else(integrity)?;
-        let journal_key = key(&[
-            &app,
-            &receipt.identity.version,
-            &receipt.identity.build_number,
-            &receipt.archive_sha256,
-            &digest,
-        ]);
-        let journal_path = store.join(format!("{journal_key}.json"));
-        let journal = Journal::open(journal_path, &app, &initial.id, &receipt.identity, &digest)?;
-        let mut engine = Engine {
-            asc: &mut asc,
-            app: &app,
-            identity: &receipt.identity,
-            ipa: &ipa,
-            qa: &qa,
-            journal,
-            expected_version: initial.id,
-            deadline: d,
-            poll_interval: Duration::from_secs(4),
-        };
-        let outcome = engine.reconcile(mode, report);
-        if engine.journal.path.is_file() {
-            report.artifact("release_receipt", &engine.journal.path);
-        }
-        if !common.json {
-            if let Some(mode) = report.result.release_mode {
-                report.text.push(format!("Existing release mode: {mode:?}"));
-            }
-            if report.result.apple_may_publish_after_approval == Some(true) {
-                report.text.push("Apple may publish this version under its existing release mode after approval.".into());
-            }
-        }
-        outcome
+        )
     })
+}
+
+pub(crate) fn execute(
+    host: &build::BuildHost,
+    project: Option<&Path>,
+    archive_path: &Path,
+    mode: Mode,
+    evidence: Option<(&Path, Option<ShipEvidence<'_>>)>,
+    report: &mut Report<ResultFields>,
+    d: Deadline,
+) -> Outcome {
+    report.result.mode = mode;
+    report.result.actions = match mode {
+        Mode::Plan => &[
+            "validate exact local artifact",
+            "no remote requests or writes",
+            "execution may export locally before upload",
+            "existing automatic or scheduled modes may publish after approval",
+        ],
+        Mode::Attach => &[
+            "validate and reconcile",
+            "upload exact IPA if needed",
+            "attach exact build without submitting",
+        ],
+        Mode::Submit => &[
+            "validate and reconcile",
+            "upload and attach if needed",
+            "submit exact eligible version for review",
+            "existing automatic or scheduled modes may publish after approval",
+        ],
+        Mode::Publish => &[
+            "reconcile exact approved manual version and attached build",
+            "request publication only",
+        ],
+    };
+    let ctx = Context::resolve(host, project, false, report, d)?;
+    report.stage = "validating_artifact";
+    let (path, mut receipt) = archive::reopen(&ctx, archive_path)?;
+    let attempt = path.parent().unwrap();
+    report.artifact("xcarchive", &path);
+    report.result.identity = Some(receipt.identity.clone());
+    report.result.archive_sha256 = Some(receipt.archive_sha256.clone());
+    report.result.will_export_if_needed = receipt.ipa.is_none() && mode != Mode::Publish;
+    if mode == Mode::Plan {
+        if receipt.ipa.is_some() {
+            ready_ipa(&ctx, attempt, &receipt, report)?;
+        }
+        if let Some((path, _)) = evidence {
+            read_qa(&ctx, path, &receipt)?;
+            report.result.qa_verified = true;
+        }
+        report.stage = "PLANNED";
+        report
+            .text
+            .push("Local plan only. No ASC requests or writes.".into());
+        return Ok(());
+    }
+    if ctx.selected.asc_disabled {
+        return Err(Failed::blocked(
+            "asc_disabled",
+            "The selected app configuration disables App Store Connect.",
+        ));
+    }
+    let (path_to_qa, ship) = evidence.ok_or_else(|| {
+        Failed::blocked(
+            "qa_evidence_missing",
+            "Pass --qa-evidence with approved evidence for this exact archive.",
+        )
+    })?;
+    let qa = read_qa(&ctx, path_to_qa, &receipt)?;
+    if let Some(ShipEvidence { bound, approval }) = &ship {
+        qa.matches_candidate(bound)?;
+        let project = crate::config::automation(project, host)?;
+        if ctx.selected.team != approval.team
+            || ctx.selected.asc_app_id.as_deref() != Some(approval.app)
+            || project.spec.release.mode.as_deref() != Some(approval.release_mode)
+            || project.spec.release.earliest_release_date.as_deref() != approval.date
+            || project.identity()? != receipt.identity
+            || receipt.archive_sha256 != approval.archive_sha256
+            || approval
+                .ipa_sha256
+                .is_some_and(|hash| receipt.ipa.as_ref().is_none_or(|ipa| ipa.sha256 != hash))
+        {
+            return Err(crate::plan::stale());
+        }
+    }
+    report.result.qa_verified = true;
+    let mut asc = Asc(Cli::verify(&ctx)?);
+    let exact = &receipt.identity;
+    let store = attempt.parent().unwrap().join("reconcile");
+    build::directory(&store, 0o077)?;
+    let version_key = key(&[&ctx.selected.team, &exact.bundle_id, &exact.version]);
+    let _lock = build::exclusive_lock(&store.join(format!("{version_key}.lock")))?;
+    report.stage = "reconciling";
+    let app = asc.bind_app(
+        exact,
+        ctx.selected.asc_app_id.as_deref(),
+        &ctx.selected.team,
+        d,
+    )?;
+    let initial = asc.version(&app, exact, d)?;
+    if let Some(ship) = &ship {
+        ship.approval.verify(&qa, &app, &initial.id, mode)?;
+    }
+    version_policy(&initial, &qa, report)?;
+    if mode != Mode::Publish && initial.state == VersionState::Ineligible {
+        return Err(ineligible());
+    }
+    if mode == Mode::Publish
+        && !matches!(
+            initial.state,
+            VersionState::Approved | VersionState::Distributing | VersionState::Released
+        )
+    {
+        return Err(Failed::blocked(
+            "not_approved",
+            "The exact version is not approved for manual release. Wait for Apple review; do not upload or submit again.",
+        ));
+    }
+    // A second invocation may have exported this archive before this version lock was acquired.
+    if receipt.ipa.is_none() {
+        let fresh: Receipt = operation::read_receipt(&attempt.join(archive::RECEIPT))?;
+        if fresh.archive_sha256 != receipt.archive_sha256 || fresh.identity != receipt.identity {
+            return Err(integrity());
+        }
+        receipt.ipa = fresh.ipa;
+    }
+    let ipa = if receipt.ipa.is_some() {
+        ready_ipa(&ctx, attempt, &receipt, report)?
+    } else if mode == Mode::Publish
+        || initial.state != VersionState::Editable
+        || initial.attached.is_some()
+    {
+        return Err(Failed::blocked(
+            "ipa_evidence_missing",
+            "An existing App Store build requires the original exported Biner IPA and its provenance; no replacement IPA will be exported for it.",
+        ));
+    } else {
+        report.stage = "exporting";
+        let ipa = archive::export_ipa(&ctx, attempt, &path, &mut receipt, report)?;
+        report.result.ipa_sha256 = Some(ipa.sha256);
+        attempt.join(ipa.relative_path)
+    };
+    let digest = report.result.ipa_sha256.clone().ok_or_else(integrity)?;
+    let journal_key = key(&[
+        &app,
+        &receipt.identity.version,
+        &receipt.identity.build_number,
+        &receipt.archive_sha256,
+        &digest,
+    ]);
+    let journal_path = store.join(format!("{journal_key}.json"));
+    let journal = Journal::open(journal_path, &app, &initial.id, &receipt.identity, &digest)?;
+    let mut engine = Engine {
+        asc: &mut asc,
+        app: &app,
+        identity: &receipt.identity,
+        ipa: &ipa,
+        qa: &qa,
+        journal,
+        expected_version: initial.id,
+        deadline: d,
+        poll_interval: Duration::from_secs(4),
+    };
+    let outcome = engine.deliver(mode, ship.as_ref().map(|s| &s.approval), report);
+    if let Some(mode) = report.result.release_mode {
+        report.text.push(format!("Existing release mode: {mode:?}"));
+    }
+    if report.result.apple_may_publish_after_approval == Some(true) {
+        report.text.push(
+            "Apple may publish this version under its existing release mode after approval.".into(),
+        );
+    }
+    outcome
+}
+
+impl ShipApproval<'_> {
+    fn verify(&self, qa: &QaEvidence, app: &str, version: &str, mode: Mode) -> Outcome {
+        let policy = match qa.approved_release_mode {
+            ReleaseType::Manual => "manual",
+            ReleaseType::Automatic => "automatic",
+            ReleaseType::Scheduled => "scheduled",
+        };
+        if !qa.approved_existing_review_item_ids.is_empty() {
+            return Err(review_conflict());
+        }
+        if self.app != app
+            || self.version_id != version
+            || self.release_mode != policy
+            || self.date != qa.earliest_release_date.as_deref()
+            || self.archive_sha256 != qa.archive_sha256
+            || !matches!(mode, Mode::Attach | Mode::Submit)
+            || (self.observe_only && !self.attached)
+            || (mode == Mode::Submit && (!self.attached || self.observe_only))
+        {
+            return Err(crate::plan::stale());
+        }
+        Ok(())
+    }
+
+    fn check_journal(&self, journal: &Journal) -> Outcome {
+        let state = &journal.state;
+        if self.ipa_sha256.is_some_and(|hash| hash != state.digest)
+            || self
+                .receipt
+                .is_some_and(|path| path != journal.path || state.upload_started.is_none())
+            || self
+                .upload_id
+                .is_some_and(|id| Some(id) != state.upload_id.as_deref())
+            || self
+                .build_id
+                .is_some_and(|id| Some(id) != state.build_id.as_deref())
+            || self
+                .review_id
+                .is_some_and(|id| Some(id) != state.draft_id.as_deref())
+            || (self.attached && (self.upload_id.is_none() || self.build_id.is_none()))
+        {
+            return Err(uncertain());
+        }
+        Ok(())
+    }
+}
+
+impl QaEvidence {
+    fn matches_candidate(&self, bound: &crate::qa::Bound) -> Outcome {
+        let exact = |attestation: Option<&Attestation>, reference: Option<&String>| {
+            reference.is_none_or(|id| {
+                attestation.is_some_and(|a| a.status == QaStatus::Pass && &a.evidence == id)
+            })
+        };
+        if self.source_lineage != bound.source_lineage
+            || self.simulator_tests.evidence != bound.simulator_tests
+            || self.visual_qa.evidence != bound.visual_qa
+            || !exact(self.purchase_qa.as_ref(), bound.purchase_qa.as_ref())
+            || !exact(self.cloudkit_qa.as_ref(), bound.cloudkit_qa.as_ref())
+        {
+            return Err(Failed::blocked(
+                "qa_candidate_mismatch",
+                "Attest the exact bound candidate references and source lineage, including the Debug to Release configuration change.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn read_qa(ctx: &Context<'_>, evidence: &Path, archive: &Receipt) -> Outcome<QaEvidence> {
@@ -325,6 +452,32 @@ fn ready_ipa(
     report.result.ipa_sha256 = Some(ipa.sha256.clone());
     report.artifact("app_store_ipa", &path);
     Ok(path)
+}
+
+pub(crate) fn version_lock(
+    host: &build::BuildHost,
+    root: &Path,
+    app: &str,
+    version: &str,
+) -> Outcome<build::Lock> {
+    let project = crate::config::automation(Some(root), host)?;
+    if project.asc_id().is_some_and(|id| id != app) {
+        return Err(crate::plan::stale());
+    }
+    let team = project.team().ok_or_else(crate::plan::stale)?;
+    let bundle = project
+        .app
+        .bundle_id
+        .as_deref()
+        .ok_or_else(crate::plan::stale)?;
+    let base = build::private_cache(&host.home, root)?.join(archive::RELEASE_CACHE);
+    build::directory(&base, 0o077)?;
+    let store = base.join("reconcile");
+    build::directory(&store, 0o077)?;
+    let version_key = key(&[team, bundle, version]);
+    Ok(build::exclusive_lock(
+        &store.join(format!("{version_key}.lock")),
+    )?)
 }
 
 fn key(parts: &[&str]) -> String {
@@ -498,7 +651,33 @@ impl<T: Transport> Engine<'_, T> {
         Ok(())
     }
 
-    fn reconcile(&mut self, mode: Mode, report: &mut Report<ResultFields>) -> Outcome {
+    fn deliver(
+        &mut self,
+        mode: Mode,
+        approval: Option<&ShipApproval<'_>>,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
+        if let Some(approval) = approval {
+            approval.check_journal(&self.journal)?;
+        }
+        let result = self.reconcile(mode, approval, report);
+        let state = &self.journal.state;
+        report.result.upload_id.clone_from(&state.upload_id);
+        report.result.build_id.clone_from(&state.build_id);
+        report.result.submission_id.clone_from(&state.draft_id);
+        if self.journal.path.is_file() {
+            report.artifact("release_receipt", &self.journal.path);
+            report.result.receipt = Some(self.journal.path.clone());
+        }
+        result
+    }
+
+    fn reconcile(
+        &mut self,
+        mode: Mode,
+        approval: Option<&ShipApproval<'_>>,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
         if mode == Mode::Plan {
             return Ok(());
         }
@@ -569,6 +748,9 @@ impl<T: Transport> Engine<'_, T> {
             return self.publish(&version, report);
         }
         if version.attached.is_none() {
+            if approval.is_some_and(|a| a.attached || a.observe_only) {
+                return Err(attach_conflict());
+            }
             if version.state != VersionState::Editable {
                 return Err(ineligible());
             }
@@ -591,6 +773,9 @@ impl<T: Transport> Engine<'_, T> {
             }
         }
         report.stage = observed_stage(version.state).unwrap_or("BUILD_ATTACHED");
+        if approval.is_some_and(|a| a.observe_only) && version.state == VersionState::Editable {
+            return Err(uncertain());
+        }
         if mode == Mode::Submit && version.state == VersionState::Editable {
             self.submit(&version, &build, report)?;
         } else if version.state == VersionState::Ineligible {
@@ -854,7 +1039,7 @@ fn distribution_pending() -> Failed {
 
 #[cfg(test)]
 #[path = "release_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 fn observed_stage(state: VersionState) -> Option<&'static str> {
     match state {

@@ -35,12 +35,12 @@ pub(crate) enum Role {
     Peer,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct Failed {
-    code: &'static str,
-    message: String,
+    pub code: &'static str,
+    pub message: String,
     #[serde(skip)]
-    blocked: bool,
+    pub blocked: bool,
 }
 
 impl Failed {
@@ -116,7 +116,7 @@ pub(crate) struct Report<T> {
     schema_version: u8,
     cli_version: &'static str,
     command: &'static str,
-    status: &'static str,
+    pub status: &'static str,
     duration_ms: u128,
     pub project_path: Option<String>,
     pub stage: &'static str,
@@ -370,6 +370,9 @@ pub(crate) fn save_receipt(path: &Path, value: &impl Serialize) -> io::Result<()
             .ok_or_else(|| io::Error::other("missing parent"))?,
     )?;
     serde_json::to_writer(tmp.as_file_mut(), value)?;
+    if tmp.as_file().metadata()?.len() > 64 * 1024 {
+        return Err(io::Error::other("oversized receipt"));
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     File::open(path.parent().unwrap())?.sync_all()

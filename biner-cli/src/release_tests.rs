@@ -57,7 +57,9 @@ struct Fake {
     missing_metadata: bool,
     malformed: bool,
     cancel_upload: bool,
+    cancel_submit: bool,
     unrelated_review_item: bool,
+    extra_upload: Option<&'static str>,
 }
 
 impl Default for Fake {
@@ -78,7 +80,9 @@ impl Default for Fake {
             missing_metadata: false,
             malformed: false,
             cancel_upload: false,
+            cancel_submit: false,
             unrelated_review_item: false,
+            extra_upload: None,
         }
     }
 }
@@ -130,7 +134,7 @@ impl Transport for Fake {
                 }
                 json!({"data":[{"type":"apps","id":APP,"attributes":{"bundleId":BUNDLE}}]})
             }
-            ["bundle-ids", "list", "--identifier", BUNDLE, ..] => {
+            ["bundle-ids", "list", "--identifier", BUNDLE, "--paginate"] => {
                 json!({"data":[{"type":"bundleIds","id":"bundle-1","attributes":{"identifier":BUNDLE,"platform":"IOS","seedId":if self.wrong_team {"OTHERTEAM1"} else {TEAM}},"relationships":{"app":app_link}}]})
             }
             ["versions", "list", "--app", APP, ..] => {
@@ -149,7 +153,16 @@ impl Transport for Fake {
                 "/v1/appStoreVersions/version-1/relationships/build",
             ] => json!({"data":self.attached.map(|id| linked("builds", id))}),
             ["builds", "uploads", "list", "--app", APP, ..] => {
-                if self.uploaded {
+                if let Some(state) = self.extra_upload {
+                    let mut complete = attrs_upload.clone();
+                    complete["state"] = json!({"state":"COMPLETE"});
+                    let mut other = attrs_upload;
+                    other["state"] = json!({"state":state});
+                    json!({"data":[
+                        {"type":"buildUploads","id":"other","attributes":other},
+                        {"type":"buildUploads","id":UPLOAD,"attributes":complete}
+                    ]})
+                } else if self.uploaded {
                     json!({"data":[{"type":"buildUploads","id":UPLOAD,"attributes":attrs_upload}]})
                 } else {
                     json!({"data":[]})
@@ -289,6 +302,9 @@ impl Transport for Fake {
                 assert!(self.draft && self.item && self.attached == Some(BUILD));
                 self.mutations.push("submit");
                 self.version = "WAITING_FOR_REVIEW";
+                if self.cancel_submit {
+                    return Err(Failed::new("cancelled", "Submission reply was lost."));
+                }
                 json!({})
             }
             ["versions", "release", "--version-id", VERSION, "--confirm"] => {
@@ -307,7 +323,7 @@ impl Transport for Fake {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _tmp: tempfile::TempDir,
     ipa: PathBuf,
     journal: PathBuf,
@@ -321,7 +337,7 @@ fn deadline() -> Deadline {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let archive = tmp.path().join("App.xcarchive");
         let payload = archive.join("Products/Applications/Fixture.app");
@@ -373,7 +389,53 @@ impl Fixture {
         }
     }
 
+    pub(crate) fn mutations(&self) -> &[&'static str] {
+        &self.asc.0.mutations
+    }
+
+    pub(crate) fn processing(&mut self, processing: bool) {
+        self.asc.0.processing = processing;
+    }
+
+    pub(crate) fn lose_upload_visibility(&mut self) {
+        self.asc.0.uploaded = false;
+    }
+
+    pub(crate) fn interrupt_submit(&mut self) {
+        self.asc.0.cancel_submit = true;
+    }
+
+    pub(crate) fn archive_sha256(&self) -> &str {
+        &self.qa.archive_sha256
+    }
+
+    pub(crate) fn ship(
+        &mut self,
+        mode: Mode,
+        evidence: &Path,
+        approval: ShipApproval<'_>,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
+        let proof: QaEvidence = operation::read_receipt(evidence)?;
+        proof.verify(&identity(), self.archive_sha256(), false, false)?;
+        approval.verify(&proof, APP, VERSION, mode)?;
+        self.qa = proof;
+        report.result.ipa_sha256 = Some(self.digest.clone());
+        self.deliver(mode, Some(&approval), report)
+    }
+
     fn drive(&mut self, mode: Mode) -> (Outcome, &'static str) {
+        let mut report = Report::new("release");
+        let outcome = self.deliver(mode, None, &mut report);
+        (outcome, report.stage)
+    }
+
+    fn deliver(
+        &mut self,
+        mode: Mode,
+        approval: Option<&ShipApproval<'_>>,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
         let id = identity();
         let journal = Journal::open(self.journal.clone(), APP, VERSION, &id, &self.digest).unwrap();
         let mut engine = Engine {
@@ -387,9 +449,7 @@ impl Fixture {
             deadline: deadline(),
             poll_interval: Duration::ZERO,
         };
-        let mut report = Report::new("release");
-        let outcome = engine.reconcile(mode, &mut report);
-        (outcome, report.stage)
+        engine.deliver(mode, approval, report)
     }
 }
 
@@ -542,6 +602,40 @@ fn read_auth_failures_never_expose_raw_error_bodies_or_authorize_writes() {
             .is_err()
     );
     assert!(f.asc.0.mutations.is_empty());
+}
+
+#[test]
+fn abandoned_slot_does_not_hide_verified_status_or_authorize_delivery() {
+    let mut asc = Asc(Fake {
+        uploaded: true,
+        extra_upload: Some("AWAITING_UPLOAD"),
+        ..Default::default()
+    });
+    let exact = asc.builds(APP, &identity(), deadline()).unwrap().unwrap();
+    let (upload, count) = asc
+        .observed_upload(APP, &identity(), Some(&exact), deadline())
+        .unwrap();
+    assert_eq!(upload.unwrap().id, UPLOAD);
+    assert_eq!(count, 2);
+    assert!(asc.uploads(APP, &identity(), deadline()).is_err());
+    assert!(
+        asc.observed_upload(APP, &identity(), None, deadline())
+            .is_err()
+    );
+    asc.0.wrong_build = true;
+    let wrong = asc.builds(APP, &identity(), deadline()).unwrap();
+    assert!(
+        asc.observed_upload(APP, &identity(), wrong.as_ref(), deadline())
+            .is_err()
+    );
+    for state in ["COMPLETE", "PROCESSING", "UNKNOWN"] {
+        asc.0.extra_upload = Some(state);
+        assert!(
+            asc.observed_upload(APP, &identity(), Some(&exact), deadline())
+                .is_err()
+        );
+    }
+    assert!(asc.0.mutations.is_empty());
 }
 
 #[test]
