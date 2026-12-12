@@ -20,6 +20,7 @@ use std::{
 };
 
 mod audit;
+mod progress;
 mod settle;
 mod visual;
 
@@ -27,6 +28,9 @@ mod visual;
 pub(crate) struct Args {
     #[command(flatten)]
     common: Common,
+    /// Show live stages, verified batch counts and 30-second heartbeats on stderr.
+    #[arg(long)]
+    progress: bool,
     /// Resolve the QA contract without building, booting, running tests or creating evidence.
     #[arg(long, conflicts_with = "candidate")]
     plan: bool,
@@ -91,6 +95,8 @@ struct Screen {
 
 #[derive(Default, Serialize)]
 pub(crate) struct ResultFields {
+    #[serde(skip)]
+    progress: progress::Progress,
     pub candidate: Option<PathBuf>,
     pub blockers: Vec<String>,
     pub fingerprint: String,
@@ -155,7 +161,13 @@ impl ResultFields {
 }
 
 pub(crate) fn run(args: Args) -> u8 {
+    progress::run(args.progress, |progress| execute(args, progress))
+}
+
+fn execute(args: Args, progress: progress::Progress) -> u8 {
     Report::<ResultFields>::perform("qa", &args.common, |report, d| {
+        report.result.progress = progress;
+        report.result.progress.stage(format_args!("Preflight"));
         if args.audit {
             report.stage = "production_audit";
         }
@@ -167,6 +179,10 @@ pub(crate) fn run(args: Args) -> u8 {
         let p = config::automation(args.common.project.as_deref(), &host)?;
         drop(selection);
         if args.audit {
+            report
+                .result
+                .progress
+                .stage(format_args!("Production audit"));
             let _phase = crate::profile::phase("qa_production_audit");
             return audit::run(&host, &p, d, report);
         }
@@ -175,8 +191,13 @@ pub(crate) fn run(args: Args) -> u8 {
             .then(|| plan::lock(&host, &p.root))
             .transpose()?;
         if let (Some(candidate), Some(spec)) = (&args.candidate, &args.visual_diff) {
+            report.result.progress.stage(format_args!("Visual diff"));
             visual::run(&host, &p, d, report, candidate, spec, &args.screen)
         } else if let (Some(candidate), Some(archive)) = (&args.candidate, &args.bind_archive) {
+            report
+                .result
+                .progress
+                .stage(format_args!("Archive binding"));
             report.result.bound = Some(bind(&host, &p, d, report, candidate, archive)?);
             Ok(())
         } else {
@@ -544,6 +565,10 @@ pub(crate) fn perform(
     visual: Option<&Path>,
 ) -> Outcome {
     report.project_path = Some(build::path_text(&p.root));
+    report
+        .result
+        .progress
+        .stage(format_args!("Resolving QA plan"));
     let prepared = prepare(host, p, d, &mut report.result);
     if planning {
         if let Err(e) = prepared {
@@ -577,6 +602,10 @@ pub(crate) fn perform(
     let outcome: Outcome = (|| {
         let (path, mut proof) = if let Some(path) = candidate {
             report.stage = "revalidating_candidate";
+            report
+                .result
+                .progress
+                .stage(format_args!("Revalidating candidate"));
             reopen(host, p, d, &prepared, path, report)?
         } else {
             let dir = plan::dir(host, &p.root, "qa")?;
@@ -594,6 +623,10 @@ pub(crate) fn perform(
         report.result.candidate = Some(path.clone());
         report.artifact("qa_candidate", &path);
         report.stage = "visual";
+        report
+            .result
+            .progress
+            .stage(format_args!("Checking visual evidence"));
         let reviewed = review(host, &path, &mut proof, visual);
         if let Err(e) = &reviewed {
             report.result.failed("visual", e);
@@ -732,6 +765,10 @@ fn collect(
 ) -> Outcome<Candidate> {
     let _collection = crate::profile::phase("qa_collect");
     report.stage = "build";
+    report
+        .result
+        .progress
+        .stage(format_args!("Primary: simulator preflight"));
     let simulator_preflight = crate::profile::phase("qa_simulator_preflight");
     let mut rt = Runtime::resolve(host, Some(selected(p)), Role::Primary, false, report, d)?;
     let build = &prepared.build;
@@ -751,7 +788,8 @@ fn collect(
     let start = operation::now();
     let mut product = None;
     let mut captures = Vec::new();
-    for (screen, reference) in p.spec.qa.screens.iter().zip(&prepared.references) {
+    let screens = &p.spec.qa.screens;
+    for (index, (screen, reference)) in screens.iter().zip(&prepared.references).enumerate() {
         let stage = format!("capture:{}", screen.id);
         let mut record = Capture {
             id: screen.id.clone(),
@@ -761,12 +799,27 @@ fn collect(
             capture_sha256: None,
         };
         if reference.is_none() {
+            report.result.progress.stage(format_args!(
+                "Screen {}/{}: skipped (no reference)",
+                index + 1,
+                screens.len()
+            ));
             report
                 .result
                 .mark(&stage, "SKIPPED", "skipped", Some("reference_missing"));
             captures.push(record);
             continue;
         }
+        let action = if product.is_none() {
+            "build and launch"
+        } else {
+            "launch"
+        };
+        report.result.progress.stage(format_args!(
+            "Screen {}/{}: {action}",
+            index + 1,
+            screens.len()
+        ));
         let mut launched = Report::new("run");
         let launch_phase = crate::profile::phase("qa_screen_launch");
         let current = run::launch(
@@ -799,6 +852,11 @@ fn collect(
             _ => (),
         }
         report.stage = "capture";
+        report.result.progress.stage(format_args!(
+            "Screen {}/{}: capture",
+            index + 1,
+            screens.len()
+        ));
         let _capture = crate::profile::phase("qa_screen_capture");
         match settle::capture(&rt, d) {
             Ok(path) => {
@@ -817,6 +875,10 @@ fn collect(
         captures.push(record);
     }
     report.stage = "logs";
+    report
+        .result
+        .progress
+        .stage(format_args!("Checking logs and crashes"));
     let mut log = Report::new("logs");
     let minutes = (operation::now().saturating_sub(start) / 60 + 1).min(1440) as u32;
     let collected = {
@@ -844,27 +906,55 @@ fn collect(
         second: None,
     };
     let mut results = Vec::new();
-    for (phase, ids) in p.spec.qa.batches() {
+    let batches = p.spec.qa.batches();
+    let total: usize = batches
+        .iter()
+        .filter(|(phase, _)| *phase != "optional")
+        .map(|(_, ids)| ids.len())
+        .sum();
+    let mut verified = 0;
+    for (phase, ids) in batches {
         if ids.is_empty() {
             continue;
         }
         report.stage = phase;
         let _suite = crate::profile::phase("qa_verified_test_batch");
+        let (label, switch) = match phase {
+            "cloudkit_peer" => ("CloudKit peer", Some(Role::Peer)),
+            "cloudkit_return" => ("CloudKit return", Some(Role::Primary)),
+            "optional" => ("Optional", None),
+            _ => ("Primary", None),
+        };
         let outcome = (|| {
-            match phase {
-                "cloudkit_peer" => rt.switch_cloudkit(Role::Peer)?,
-                "cloudkit_return" => rt.switch_cloudkit(Role::Primary)?,
-                _ => (),
+            if let Some(role) = switch {
+                report
+                    .result
+                    .progress
+                    .stage(format_args!("{label}: switching simulator"));
+                rt.switch_cloudkit(role)?;
             }
+            report.result.progress.batch(label, &ids);
             assertions.batch(&rt, &cache, &prepared.tests, phase, &ids, report)
         })();
         match outcome {
             Ok(result) => {
                 report.result.pass(phase);
+                if result.required {
+                    verified += ids.len();
+                }
+                report.result.progress.stage(format_args!(
+                    "{label}: {0}/{0} passed · {verified}/{total} required verified",
+                    ids.len()
+                ));
                 results.push(result);
             }
             Err(e) => {
                 report.result.failed(phase, &e);
+                let status = if e.blocked { "blocked" } else { "failed" };
+                report.result.progress.stage(format_args!(
+                    "{label}: {status} ({}) · {verified}/{total} required verified",
+                    e.code
+                ));
                 if phase != "optional"
                     || !matches!(
                         e.code,
@@ -889,6 +979,10 @@ fn collect(
     drop(cache);
     drop(rt);
     report.stage = "source_recheck";
+    report
+        .result
+        .progress
+        .stage(format_args!("Rechecking source"));
     let refreshed = config::automation(Some(selected(p)), host)?;
     let after = prepare(host, &refreshed, d, &mut ResultFields::default())?;
     if prepared.fingerprint != after.fingerprint {

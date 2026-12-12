@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.11.1
+# Biner Labs CLI 0.12.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.11.1. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.12.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -590,10 +590,14 @@ An empty `[qa.audit]` opts into baseline production checks. Declare extra text f
 
 ```sh
 biner qa --project "$APP" --plan --json
-biner qa --project "$APP" --timeout 900 --json
+biner qa --project "$APP" --timeout 900 --progress --json
 biner qa --project "$APP" --candidate "$CANDIDATE" --visual-report "$VISUAL" --json
 biner qa --project "$APP" --candidate "$CANDIDATE" --bind-archive "$ARCHIVE" --json
 ```
+
+If `qa --help` lists `--progress` (0.12.0+), add it to see elapsed time and stage changes on stderr. During long stages, Biner repeats the current stage every 30 seconds with its elapsed time. A heartbeat means Biner is waiting; it cannot tell whether Xcode or iCloud is making progress. Keep stderr separate from the final JSON on stdout. Omit the flag for the previous quiet behavior.
+
+Biner names a single selected test when it has a short, plain `test…` method name. For a batch, it shows the batch size, not a guess about which test Xcode is running. The required count advances only after the batch and its evidence pass. Optional tests do not count toward that total. Use the final report and exit code for decisions, including pending visual review.
 
 Use a trusted, committed Git checkout with a matching shared scheme for Debug Run/Test and Release Archive, a configured team, literal bundle/version/build, an isolated launch fixture, and the pinned simulator(s). In `biner.automation.toml`:
 

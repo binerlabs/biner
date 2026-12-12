@@ -8,7 +8,7 @@ fn qa_local_plan_reports_missing_contract_without_creating_native_inputs() {
     let app = root.join("Example");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("biner.toml"), "[integrations]\n").unwrap();
-    for flags in [&["--plan"][..], &["--plan", "--project", "."]] {
+    for flags in [&["--plan"][..], &["--plan", "--project", ".", "--progress"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_biner"))
             .current_dir(&app)
             .args(["qa", "--json"])
@@ -19,6 +19,14 @@ fn qa_local_plan_reports_missing_contract_without_creating_native_inputs() {
         assert_eq!(result.status.code(), Some(0), "{report}");
         assert_eq!(report["command"], "qa");
         assert_eq!(report["status"], "PLANNED");
+        let progress = String::from_utf8(result.stderr).unwrap();
+        if flags.contains(&"--progress") {
+            assert!(progress.contains("QA Resolving QA plan"));
+            assert!(progress.contains("QA finished (exit 0)"));
+            assert!(!progress.contains("passed"));
+        } else {
+            assert!(progress.is_empty());
+        }
         assert!(
             report["result"]["blockers"][0]
                 .as_str()
@@ -31,6 +39,34 @@ fn qa_local_plan_reports_missing_contract_without_creating_native_inputs() {
         assert_eq!(result.stdout.iter().filter(|&&c| c == b'\n').count(), 1);
     }
     assert_eq!(fs::read_dir(app).unwrap().count(), 1);
+}
+
+#[test]
+fn qa_progress_keeps_json_and_blocked_exit_independent_of_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("biner.toml"), "[integrations]\n").unwrap();
+    for progress in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_biner"));
+        cmd.current_dir(tmp.path())
+            .args(["qa", "--audit", "--json"]);
+        if progress {
+            cmd.arg("--progress");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["failure"]["code"], "qa_audit_missing");
+        assert!(report["result"].get("progress").is_none());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if progress {
+            assert!(stderr.contains("QA Preflight"));
+            assert!(stderr.contains("QA Production audit"));
+            assert!(stderr.contains("QA blocked (exit 3)"));
+            assert!(!stderr.contains(tmp.path().to_str().unwrap()));
+        } else {
+            assert!(stderr.is_empty());
+        }
+    }
 }
 
 #[test]
