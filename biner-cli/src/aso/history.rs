@@ -70,47 +70,14 @@ pub(super) fn show(
     report: &mut AsoReport,
 ) -> Outcome {
     report.stage = "ranking_history";
-    let asc = p.asc_id();
-    let requested = &report.result.requested;
-    let missing = |reason| {
-        requested
-            .iter()
-            .map(|term| Series::default().row(term, reason))
-            .collect()
-    };
-    let (rows, failure): (Vec<Row>, Option<Failed>) = match (
-        p.app.bundle_id.as_deref().filter(|id| bundle_id(id)),
-        asc.as_deref().filter(|id| live_id(id)),
-    ) {
-        (Some(bundle), Some(asc)) => {
-            let binding = Binding {
-                bundle,
-                asc,
-                country: &report.result.storefront,
-            };
-            match read(
-                host,
-                &p.root,
-                &binding,
-                requested,
-                operation::now(),
-                deadline,
-            ) {
-                Ok(Some(series)) => (
-                    requested
-                        .iter()
-                        .zip(series)
-                        .map(|(term, s)| s.row(term, "missing_history"))
-                        .collect(),
-                    None,
-                ),
-                Ok(None) => (missing("missing_history"), None),
-                Err(e) if e.code == "timeout" => (missing("timeout"), Some(e)),
-                Err(_) => (missing("invalid_evidence"), Some(invalid())),
-            }
-        }
-        _ => (missing("missing_identity"), None),
-    };
+    let (rows, failure) = rank_rows(
+        host,
+        p,
+        &report.result.storefront,
+        &report.result.requested,
+        operation::now(),
+        deadline,
+    );
     let usable = rows.iter().filter(|r| r.change != "unavailable").count();
     report.result.partial = Some(usable != rows.len());
     report.text.push(format!(
@@ -146,6 +113,50 @@ pub(super) fn show(
         ));
     }
     Ok(())
+}
+
+pub(super) fn rank_rows(
+    host: &BuildHost,
+    p: &AutomationProject,
+    country: &str,
+    requested: &[String],
+    now: u64,
+    deadline: Deadline,
+) -> (Vec<Row>, Option<Failed>) {
+    let _phase = crate::profile::phase("aso.rank_change");
+    let asc = p.asc_id();
+    let missing = |reason| {
+        requested
+            .iter()
+            .map(|term| Series::default().row(term, reason))
+            .collect()
+    };
+    match (
+        p.app.bundle_id.as_deref().filter(|id| bundle_id(id)),
+        asc.as_deref().filter(|id| live_id(id)),
+    ) {
+        (Some(bundle), Some(asc)) => {
+            let binding = Binding {
+                bundle,
+                asc,
+                country,
+            };
+            match read(host, &p.root, &binding, requested, now, deadline) {
+                Ok(Some(series)) => (
+                    requested
+                        .iter()
+                        .zip(series)
+                        .map(|(term, s)| s.row(term, "missing_history"))
+                        .collect(),
+                    None,
+                ),
+                Ok(None) => (missing("missing_history"), None),
+                Err(e) if e.code == "timeout" => (missing("timeout"), Some(e)),
+                Err(_) => (missing("invalid_evidence"), Some(invalid())),
+            }
+        }
+        _ => (missing("missing_identity"), None),
+    }
 }
 
 fn open_history(host: &BuildHost, root: &Path) -> io::Result<Option<(File, File)>> {
@@ -279,9 +290,17 @@ pub(super) struct Row {
     depth: u32,
     previous: Option<Observation>,
     current: Option<Observation>,
-    change: &'static str,
-    delta: Option<i32>,
+    pub(super) change: &'static str,
+    pub(super) delta: Option<i32>,
     reason: Option<&'static str>,
+}
+
+impl Row {
+    pub(super) fn matching_delta(&self, data_at_ms: Option<u64>) -> Option<i32> {
+        let current = self.current?;
+        data_at_ms.filter(|ms| Some(*ms) == current.data_at_ms)?;
+        self.delta
+    }
 }
 
 #[derive(PartialEq, Eq)]

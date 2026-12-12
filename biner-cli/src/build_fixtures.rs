@@ -26,6 +26,10 @@ fn isolated_runtime_fixture(name: &str) -> bool {
     if env::var(MARKER).as_deref() == Ok(name) {
         return true;
     }
+    // These subprocess fixtures each exercise a full fake Xcode toolchain.
+    // Queue before creating their operation deadlines, not inside a timed run.
+    static RUNTIME_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let slot = RUNTIME_SLOT.lock().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
     let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
@@ -33,18 +37,23 @@ fn isolated_runtime_fixture(name: &str) -> bool {
         .env(MARKER, name)
         .output()
         .unwrap();
+    drop(slot);
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     false
 }
 
 #[test]
 fn run_builds_incrementally_and_reuses_only_the_verified_product() {
-    use crate::operation::{Deadline, Report, Role};
+    use crate::{
+        operation::{Deadline, Report, Role},
+        run::Mode,
+    };
     if !isolated_runtime_fixture("run_builds_incrementally_and_reuses_only_the_verified_product") {
         return;
     }
@@ -60,11 +69,17 @@ fn run_builds_incrementally_and_reuses_only_the_verified_product() {
     let state = f.base.join("sim-inventory");
     let ledger = f.base.join("sim-actions");
     let launch_argv = f.base.join("launch-argv");
+    let reuse_race = f.base.join("change-during-verification");
+    let source = f.root.join("App.swift");
     write(&state, blocked.to_string());
     script(
         &f.tools.join("xcrun"),
         &format!(
             r#"if [ "$1" = vtool ]; then
+  if [ -f {reuse_race} ]; then
+    /bin/rm {reuse_race}
+    printf 'let revision = 19' > {source}
+  fi
   printf ' platform IOSSIMULATOR\n'
   exit
 fi
@@ -83,6 +98,8 @@ printf '%s\n' "$2" >> {ledger}"#,
             ledger = shell_path(&ledger),
             launch_argv = shell_path(&launch_argv),
             pin = shell_quote(PRIMARY),
+            reuse_race = shell_path(&reuse_race),
+            source = shell_path(&source),
         ),
     );
     f.native(&format!(
@@ -101,19 +118,22 @@ printf '%s\n' "$2" >> {ledger}"#,
 esac"#,
         project = shell_path(&f.bundle),
     ));
-    let invoke = |reuse, args: &[String]| {
+    let runnable = fs::read(f.executable()).unwrap();
+    let invoke_mode = |mode, args: &[String]| {
         let mut report = Report::new("run");
         let result = crate::run::execute(
             &f.host(),
             Some(&f.root),
             Role::Primary,
-            reuse,
+            mode,
             args,
             &mut report,
             Deadline(Instant::now() + Duration::from_secs(15)),
         );
         (result, serde_json::to_value(report).unwrap())
     };
+    let invoke =
+        |reuse, args: &[String]| invoke_mode(if reuse { Mode::NoBuild } else { Mode::Build }, args);
     assert!(invoke(false, &[]).0.is_err());
     assert_eq!(f.spawns(), 0);
     write(&state, active.to_string());
@@ -158,13 +178,365 @@ esac"#,
     assert_eq!(report["result"]["build"]["xcodebuild_exit_code"], 65);
     assert_eq!(report["result"]["launched"], false);
     assert_eq!(
-        fs::read_to_string(ledger)
+        fs::read_to_string(&ledger)
             .unwrap()
             .lines()
             .filter(|s| *s == "launch")
             .count(),
         2
     );
+
+    // Transition to a supported closed native project. None of these inputs
+    // are in Git: the source-aware branch must observe their actual bytes.
+    fs::remove_file(app.join("Fixture")).unwrap();
+    write(&f.executable(), &runnable);
+    f.closed_development_project();
+    let baseline_start = Instant::now();
+    invoke_mode(Mode::Build, &[]).0.unwrap();
+    let baseline_ms = baseline_start.elapsed().as_micros() as f64 / 1_000.0;
+    let invoke = || {
+        invoke_mode(
+            Mode::IfChanged {
+                project: Some(&f.root),
+                already_active: false,
+            },
+            &[],
+        )
+    };
+    let cold_start = Instant::now();
+    let (result, cold) = invoke();
+    let cold_ms = cold_start.elapsed().as_micros() as f64 / 1_000.0;
+    result.unwrap();
+    assert_eq!(cold["result"]["source_reuse"], "no_source_receipt");
+    let spawns = f.spawns();
+    let warm_start = Instant::now();
+    let (result, warm) = invoke();
+    let warm_ms = warm_start.elapsed().as_micros() as f64 / 1_000.0;
+    result.unwrap();
+    eprintln!(
+        "Synthetic run milliseconds: standard={baseline_ms:.3} source_aware_cold={cold_ms:.3} source_aware_warm={warm_ms:.3}; warm xcodebuild invocations={}",
+        f.spawns() - spawns
+    );
+    assert_eq!(warm["result"]["build_disposition"], "reused_current");
+    assert_eq!(warm["result"]["installation_disposition"], "installed");
+    assert_eq!(warm["result"]["process_status"], "launch_pid_observed");
+    assert_eq!(f.spawns(), spawns);
+
+    let receipt = warm["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["kind"] == "build_product_receipt")
+        .unwrap();
+    let receipt_path = report_path(receipt, "path");
+    let mut wrong_target: Value = crate::operation::read_receipt(receipt_path).unwrap();
+    wrong_target["target"] = json!("Different Target");
+    crate::operation::save_receipt(receipt_path, &wrong_target).unwrap();
+    let (result, unmatched) = invoke();
+    result.unwrap();
+    assert_eq!(unmatched["result"]["source_reuse"], "product_unverified");
+    assert_eq!(f.spawns(), spawns + 2);
+
+    write(&reuse_race, "");
+    let (result, repaired) = invoke();
+    result.unwrap();
+    assert_eq!(
+        repaired["result"]["source_reuse"],
+        "inputs_changed_during_reuse"
+    );
+    assert_eq!(f.spawns(), spawns + 4);
+    let spawns = f.spawns();
+
+    write(&source, "let revision = 2");
+    let (result, dirty) = invoke();
+    result.unwrap();
+    assert_eq!(dirty["result"]["source_reuse"], "inputs_changed");
+    assert_eq!(f.spawns(), spawns + 2);
+
+    let version = f.developer.parent().unwrap().join("version.plist");
+    write(&version, "changed toolchain version");
+    let (result, updated) = invoke();
+    result.unwrap();
+    assert_eq!(updated["result"]["source_reuse"], "inputs_changed");
+    assert_eq!(f.spawns(), spawns + 4);
+
+    let mut newer_runtime = active;
+    newer_runtime["runtimes"][0]["buildversion"] = json!("27-fixture-b");
+    write(&state, newer_runtime.to_string());
+    let (result, updated) = invoke();
+    result.unwrap();
+    assert_eq!(updated["result"]["source_reuse"], "inputs_changed");
+    assert_eq!(f.spawns(), spawns + 6);
+
+    // Move the compile input while Xcode is running. A successful native exit
+    // does not authorize launch or a stale receipt.
+    let native = String::from_utf8(runnable).unwrap();
+    write(
+        &f.executable(),
+        native.replacen(
+            "  build)\n",
+            &format!(
+                "  build)\n    printf '%s' 'let revision = 3' > {}\n",
+                shell_path(&source)
+            ),
+            1,
+        ),
+    );
+    let launch_count = fs::read_to_string(&ledger)
+        .unwrap()
+        .lines()
+        .filter(|s| *s == "launch")
+        .count();
+    let (result, raced) = invoke();
+    assert_eq!(result.unwrap_err().code, "development_inputs_changed");
+    assert_eq!(raced["result"]["launched"], false);
+    assert_eq!(
+        fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .filter(|s| *s == "launch")
+            .count(),
+        launch_count
+    );
+
+    // Linked input makes freshness unprovable instead of turning a prior
+    // verified artifact into a source-aware hit.
+    write(&f.executable(), native);
+    symlink(f.base.join("Linked.swift"), f.root.join("Linked.swift")).unwrap();
+    let (result, linked) = invoke();
+    result.unwrap();
+    assert_eq!(linked["result"]["build_disposition"], "incremental_build");
+    assert_eq!(
+        linked["result"]["source_reuse"],
+        "development_inputs_unverified"
+    );
+}
+
+#[test]
+fn foreground_watch_refuses_other_sessions_and_cancels_native_work() {
+    use crate::{
+        operation::{Common, Deadline, Report, Role},
+        runtime::Runtime,
+        watch,
+    };
+    if !isolated_runtime_fixture("foreground_watch_refuses_other_sessions_and_cancels_native_work")
+    {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    f.closed_development_project();
+    // Watch is read-only during selection, unlike the initial build.
+    write(&f.root.join("biner.toml"), "[integrations]\n");
+    let host = f.host();
+    let args = watch::Args {
+        common: Common {
+            project: Some(f.root.clone()),
+            json: true,
+            timeout: 10,
+        },
+        simulator: Role::Primary,
+        launch_arg: Vec::new(),
+        debounce_ms: 100,
+        once: true,
+        max_builds: 1,
+    };
+    let invoke = || {
+        watch::execute(
+            &host,
+            &args,
+            Deadline(Instant::now() + Duration::from_secs(10)),
+            &mut Report::new("watch"),
+            &mut watch::Summary::default(),
+        )
+    };
+    // Runtime commands use the isolated build home, not the probe environment.
+    let set_inventory = |state| {
+        let data = inventory(vec![device(PRIMARY, state)], vec![runtime("27.0", "arm64")]);
+        script(
+            &f.tools.join("xcrun"),
+            &format!(
+                r#"case "$1:$2:$3" in
+ simctl:list:--json) printf '%s' {} ;;
+ simctl:bootstatus:{PRIMARY}) exit 0 ;;
+ *) exit 91 ;;
+esac"#,
+                shell_quote(&data.to_string()),
+            ),
+        );
+    };
+    set_inventory("Shutdown");
+    assert_eq!(invoke().unwrap_err().code, "simulator_not_active");
+    assert_eq!(f.spawns(), 0);
+
+    set_inventory("Booted");
+    let mut other = Report::<()>::new("run");
+    let mut lease = || {
+        Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            false,
+            &mut other,
+            Deadline(Instant::now() + Duration::from_secs(10)),
+        )
+        .unwrap()
+    };
+    let locked = lease();
+    assert_eq!(invoke().unwrap_err().code, "cache_busy");
+    assert_eq!(f.spawns(), 0);
+    drop(locked);
+
+    f.native("kill -TERM \"$PPID\"\n/bin/sleep 30");
+    assert_eq!(invoke().unwrap_err().code, "cancelled");
+    assert_eq!(f.spawns(), 1);
+    // The cancelled watch releases its simulator lease and build slot.
+    let unlocked = lease();
+    assert!(unlocked.cache().is_ok());
+}
+
+#[test]
+fn affected_tests_use_exact_verified_target_selectors_and_fall_back_for_app_changes() {
+    use crate::{
+        config::TestKind,
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        testing,
+    };
+    if !isolated_runtime_fixture(
+        "affected_tests_use_exact_verified_target_selectors_and_fall_back_for_app_changes",
+    ) {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    f.closed_development_project();
+    let pbx_path = f.bundle.join("project.pbxproj");
+    let mut pbx = fs::read_to_string(&pbx_path).unwrap().replace(
+        &format!("targets = ({APP_ID})"),
+        &format!("targets = ({APP_ID}, {LIBRARY_ID}, {SECOND_APP_ID})"),
+    );
+    let mut tests = String::new();
+    for (name, id) in [("UnitA", LIBRARY_ID), ("UnitB", SECOND_APP_ID)] {
+        write(&f.root.join(format!("{name}.swift")), "let fixture = 1");
+        pbx = pbx.replace(
+            "    PROJECT = ",
+            &format!(
+                r#"    {id} = {{ isa = PBXNativeTarget; name = {name}; productType = "com.apple.product-type.bundle.unit-test"; buildPhases = ({name}_PHASE); buildConfigurationList = TARGET_CONFIGS; }};
+    {name}_PHASE = {{ isa = PBXSourcesBuildPhase; files = ({name}_BUILD); }};
+    {name}_BUILD = {{ isa = PBXBuildFile; fileRef = {name}_REF; }};
+    {name}_REF = {{ isa = PBXFileReference; path = {name}.swift; sourceTree = SOURCE_ROOT; }};
+    PROJECT = "#
+            ),
+        );
+        tests.push_str(&format!(r#"<TestableReference skipped="NO"><BuildableReference BlueprintIdentifier="{id}" BlueprintName="{name}" ReferencedContainer="container:{BUNDLE}"/></TestableReference>"#));
+    }
+    write(&pbx_path, pbx);
+    let scheme_path = f.bundle.join(SHARED);
+    let scheme = fs::read_to_string(&scheme_path).unwrap().replace(
+        "</Scheme>",
+        &format!("<TestAction buildConfiguration=\"Debug\"><Testables>{tests}</Testables></TestAction></Scheme>"),
+    );
+    write(&scheme_path, scheme);
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let device = json!({"deviceId": PRIMARY});
+    let settings = json!({"configurationId":"one","configurationName":"Default"});
+    for (scope, targets) in [("all", &["UnitA", "UnitB"][..]), ("narrow", &["UnitA"][..])] {
+        let count = targets.len();
+        let summary = json!({
+            "result":"Passed","totalTestCount":count,"passedTests":count,"failedTests":0,"skippedTests":0,"expectedFailures":0,
+            "devicesAndConfigurations":[{"device":device,"testPlanConfiguration":settings,"passedTests":count,"failedTests":0,"skippedTests":0,"expectedFailures":0}],"testFailures":[]
+        });
+        let test_nodes: Vec<_> = targets.iter().map(|name| json!({
+            "nodeType":"Unit test bundle","name":name,"children":[{"nodeType":"Test Case","name":"testFixture","nodeIdentifier":"Suite/testFixture()","result":"Passed"}]
+        })).collect();
+        let tree =
+            json!({"devices":[device],"testPlanConfigurations":[settings],"testNodes":test_nodes});
+        write(
+            &f.base.join(format!("{scope}-summary")),
+            summary.to_string(),
+        );
+        write(&f.base.join(format!("{scope}-tests")), tree.to_string());
+    }
+    let marker = f.base.join("test-mode");
+    f.native(&format!(
+        r#"
+[ "${{17}}" = -resultBundlePath ] || exit 91
+case "${{19}}:$#" in
+ test:19) printf all > {marker} ;;
+ -only-testing:UnitA:20) [ "${{20}}" = test ] && printf narrow > {marker} ;;
+ *) exit 92 ;;
+esac
+/bin/mkdir "${{18}}""#,
+        marker = shell_path(&marker),
+    ));
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {inventory} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ xcresulttool:get) /bin/cat {base}/"$(/bin/cat {marker})-$4" ;;
+ *) exit 91 ;;
+esac"#,
+            inventory = shell_quote(&active.to_string()),
+            base = shell_path(&f.base),
+            marker = shell_path(&marker),
+        ),
+    );
+    let host = f.host();
+    let invoke = || {
+        let mut report = Report::new("test");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+        let plan = config::resolve_tests(&rt.root, &rt.selected, |path| host.plist(path)).unwrap();
+        testing::fixture_affected(
+            &rt,
+            &rt.cache().unwrap(),
+            &plan,
+            TestKind::All,
+            Some(&f.root),
+            &mut report,
+        )
+        .unwrap();
+        serde_json::to_value(report).unwrap()
+    };
+    let full = invoke();
+    assert_eq!(
+        full["result"]["affected"]["rationale"],
+        "full_baseline_missing"
+    );
+    assert_eq!(full["result"]["affected"]["baseline_saved"], true);
+    write(&f.root.join("UnitA.swift"), "let fixture = 2");
+    let narrow = invoke();
+    assert_eq!(
+        narrow["result"]["affected"]["selected_targets"],
+        json!(["UnitA"])
+    );
+    assert_eq!(
+        narrow["result"]["affected"]["excluded_targets"],
+        json!(["UnitB"])
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "narrow");
+    write(&f.root.join("App.swift"), "let revision = 2");
+    let full = invoke();
+    assert_eq!(
+        full["result"]["affected"]["rationale"],
+        "shared_or_unmapped_inputs_changed"
+    );
+    assert_eq!(
+        full["result"]["affected"]["selected_targets"],
+        json!(["UnitA", "UnitB"])
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "all");
 }
 
 #[test]
@@ -787,6 +1159,47 @@ shared_env_file = "{PRIVATE}.envrc"
         );
     }
 
+    fn closed_development_project(&self) {
+        write(&self.root.join("App.swift"), "let revision = 1");
+        for path in [
+            self.developer.parent().unwrap().join("version.plist"),
+            self.sdks().join("iPhoneSimulator.sdk/SDKSettings.json"),
+            self.developer
+                .join("Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"),
+        ] {
+            write(&path, "toolchain fixture");
+        }
+        write(
+            &self.bundle.join("project.pbxproj"),
+            format!(
+                r#"// !$*UTF8*$!
+{{
+  archiveVersion = 1; classes = {{}}; objectVersion = 56;
+  rootObject = PROJECT;
+  objects = {{
+    PROJECT = {{ isa = PBXProject; targets = ({APP_ID}); buildConfigurationList = PROJECT_CONFIGS; mainGroup = ROOT_GROUP; }};
+    ROOT_GROUP = {{ isa = PBXGroup; sourceTree = "<group>"; children = (SOURCE); }};
+    SOURCE = {{ isa = PBXFileReference; path = App.swift; sourceTree = "<group>"; }};
+    SOURCES = {{ isa = PBXSourcesBuildPhase; files = (SOURCE_FILE); }};
+    SOURCE_FILE = {{ isa = PBXBuildFile; fileRef = SOURCE; }};
+    {APP_ID} = {{ isa = PBXNativeTarget; name = "{TARGET}"; productType = "com.apple.product-type.application"; buildPhases = (SOURCES); buildConfigurationList = TARGET_CONFIGS; }};
+    PROJECT_CONFIGS = {{ isa = XCConfigurationList; buildConfigurations = (PROJECT_DEBUG); }};
+    TARGET_CONFIGS = {{ isa = XCConfigurationList; buildConfigurations = (TARGET_DEBUG); }};
+    PROJECT_DEBUG = {{ isa = XCBuildConfiguration; name = Debug; buildSettings = {{ {PROJECT_SETTINGS} }}; }};
+    TARGET_DEBUG = {{ isa = XCBuildConfiguration; name = Debug; buildSettings = {{ {TARGET_SETTINGS} }}; }};
+  }};
+}}"#
+            ),
+        );
+        write(
+            &self.bundle.join(SHARED),
+            format!(
+                "<Scheme><BuildAction><BuildActionEntries>{}</BuildActionEntries></BuildAction></Scheme>",
+                running_entry(BUNDLE, APP_ID, TARGET),
+            ),
+        );
+    }
+
     fn scheme(&self, owner: &Path, entries: &[&str]) {
         write(
             &owner.join(SHARED),
@@ -1054,7 +1467,7 @@ fn inventory(devices: Vec<Value>, runtimes: Vec<Value>) -> Value {
 }
 
 fn runtime(version: &str, arch: &str) -> Value {
-    json!({"identifier": RUNTIME, "version": version, "platform": "iOS", "isAvailable": true, "supportedArchitectures": [arch]})
+    json!({"identifier": RUNTIME, "version": version, "buildversion": "27-fixture-a", "platform": "iOS", "isAvailable": true, "supportedArchitectures": [arch]})
 }
 
 fn device(udid: &str, state: &str) -> Value {

@@ -53,7 +53,7 @@ fn checked(meta: &Metadata, directory: bool) -> Local<()> {
     Ok(())
 }
 
-fn open(root: &Path, relative: &Path, directory: bool) -> Local<(File, Metadata)> {
+pub(super) fn open(root: &Path, relative: &Path, directory: bool) -> Local<(File, Metadata)> {
     let mut parts = relative.components().peekable();
     if parts.peek().is_none()
         || parts
@@ -84,7 +84,7 @@ fn open(root: &Path, relative: &Path, directory: bool) -> Local<(File, Metadata)
     Ok((file, meta))
 }
 
-fn stamp(meta: &Metadata) -> (u64, u64, i64, i64, i64, i64) {
+pub(super) fn stamp(meta: &Metadata) -> (u64, u64, i64, i64, i64, i64) {
     (
         meta.ino(),
         meta.size(),

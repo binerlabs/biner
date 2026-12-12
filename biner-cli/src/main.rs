@@ -1,13 +1,18 @@
 mod archive;
 mod archive_fs;
 mod aso;
+mod assets;
 mod build;
 mod build_process;
 mod build_report;
 mod clean;
+mod compact;
 mod config;
 mod deploy;
 mod doctor;
+mod git;
+mod guide;
+mod identity;
 mod init;
 mod lineage;
 mod localization;
@@ -17,6 +22,7 @@ mod metrics;
 mod operation;
 mod plan;
 mod process;
+mod profile;
 mod providers;
 mod qa;
 mod release;
@@ -31,9 +37,11 @@ mod ship;
 mod simulator;
 mod status;
 mod testing;
+mod update;
 mod version;
+mod watch;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{io, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -44,12 +52,42 @@ use std::{io, path::PathBuf, process::ExitCode};
     arg_required_else_help = true
 )]
 struct Cli {
+    /// Save bounded private counters and phase timings; no telemetry.
+    #[arg(long, global = true)]
+    profile: bool,
+    /// Decision-only --json projection for supported commands (see capabilities).
+    #[arg(long, global = true)]
+    compact: bool,
+    /// With --compact --json, also save the original JSON to a new private file.
+    #[arg(
+        long,
+        global = true,
+        requires = "compact",
+        value_name = "ABSOLUTE_PATH"
+    )]
+    full_report: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Show compiled build identity and command contracts, without probing accounts.
+    Capabilities(identity::Args),
+    /// Locate the applicable rules and step in this project's own workflow.
+    Guide(guide::Args),
+    /// Read or compare retained local execution profiles.
+    Profile(profile::Args),
+    /// Explain a bounded build, run, test, QA or logs JSON report locally.
+    Diagnose(compact::Args),
+    /// Watch development inputs and serialize relaunches on the active pin.
+    Watch(watch::Args),
+    /// Inspect the Biner repository, check a trusted commit or plan a PR or CLI release.
+    Git(git::Args),
+    /// Check, stage or explicitly replace/roll back a trusted manual installation.
+    Update(update::Args),
+    /// Audit or package approved local assets without uploading.
+    Assets(assets::Args),
     /// Plan or create missing local app declarations and workflow directories.
     Init(init::Args),
     /// Plan or create a local SwiftUI/XcodeGen foundation with approved workflow inputs.
@@ -147,6 +185,9 @@ enum Action {
     Logs {
         #[command(flatten)]
         common: operation::Common,
+        /// Stream redacted app events as NDJSON until limit, timeout or cancellation.
+        #[arg(long, conflicts_with_all = ["json", "since", "compact"])]
+        follow: bool,
         /// Recent time window: 1m to 24h, with an m, h or d suffix.
         #[arg(long, default_value = "10m", value_parser = logs::parse_since)]
         since: u32,
@@ -164,6 +205,9 @@ enum Action {
         /// Select enabled unit targets, UI targets, or both.
         #[arg(long, value_enum, default_value = "all")]
         kind: config::TestKind,
+        /// Narrow development tests only when changes map unambiguously to test targets.
+        #[arg(long, conflicts_with = "only")]
+        affected: bool,
         /// Select one configured target, suite or test identifier.
         #[arg(long, value_name = "TEST-ID")]
         only: Option<String>,
@@ -176,6 +220,9 @@ enum Action {
     Run {
         #[command(flatten)]
         common: operation::Common,
+        /// Reuse only when the Debug product and its current inputs can both be verified.
+        #[arg(long, conflicts_with = "no_build")]
+        if_changed: bool,
         /// Reuse a verified prior run, not a separate build. Does not check source freshness.
         #[arg(long)]
         no_build: bool,
@@ -197,7 +244,57 @@ fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) 
 }
 
 fn main() -> ExitCode {
-    let code = match Cli::parse().command {
+    let mut matches = Cli::command().get_matches();
+    let command = matches
+        .subcommand_name()
+        .expect("required subcommand")
+        .to_owned();
+    let mut leaf = &matches;
+    while let Some((_, next)) = leaf.subcommand() {
+        leaf = next;
+    }
+    let json = leaf.try_get_one::<bool>("json").ok().flatten() == Some(&true);
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    if cli.compact
+        && (command != "guide" && (!json || !compact::COMMANDS.contains(&command.as_str())))
+    {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--compact requires a supported --json operation or guide; see capabilities",
+            )
+            .exit();
+    }
+    if let Some(path) = cli.full_report
+        && (command == "guide" || compact::prepare(path).is_err())
+    {
+        eprintln!(
+            "--full-report needs a supported compact operation and a new absolute file in a private, canonical, owned local directory."
+        );
+        return ExitCode::from(2);
+    }
+    let _session = if matches!(&cli.command, Action::Capabilities(_) | Action::Update(_)) {
+        None
+    } else {
+        match update::session_guard() {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("{}: {}", e.code, e.message);
+                return ExitCode::from(3);
+            }
+        }
+    };
+    profile::start(&command, cli.profile, cli.compact);
+    let phase = profile::phase("command");
+    let code = match cli.command {
+        Action::Capabilities(args) => identity::run(args),
+        Action::Profile(args) => profile::run(args),
+        Action::Guide(args) => guide::run(args, cli.compact),
+        Action::Diagnose(args) => compact::diagnose(args),
+        Action::Watch(args) => watch::run(args),
+        Action::Git(args) => git::run(args),
+        Action::Update(args) => update::run(args),
+        Action::Assets(args) => assets::run(args),
         Action::Init(args) => init::run(args),
         Action::Scaffold(args) => scaffold::run(args),
         Action::Config(args) => config::command::run(args),
@@ -237,13 +334,21 @@ fn main() -> ExitCode {
             since,
             limit,
             simulator,
-        } => logs::run(common, simulator, since, limit),
+            follow,
+        } => {
+            if follow {
+                logs::follow(common, simulator, limit)
+            } else {
+                logs::run(common, simulator, since, limit)
+            }
+        }
         Action::Test {
             common,
             kind,
             only,
             simulator,
-        } => testing::run(common, simulator, kind, only.as_deref()),
+            affected,
+        } => testing::run(common, simulator, kind, only.as_deref(), affected),
         Action::Doctor {
             json,
             auth,
@@ -269,8 +374,11 @@ fn main() -> ExitCode {
             no_build,
             launch_arg,
             simulator,
-        } => run::run(common, simulator, no_build, &launch_arg),
+            if_changed,
+        } => run::run(common, simulator, no_build, &launch_arg, if_changed),
     };
+    drop(phase);
+    profile::finish(code);
     ExitCode::from(code)
 }
 

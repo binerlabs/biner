@@ -503,13 +503,19 @@ pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> 
     })
 }
 
-fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<String> {
+fn create(
+    target: &Target<'_>,
+    action: &Change,
+    call: &mut Call<'_>,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<String> {
     let current = discover(target, call, |_| false)?;
     if current.changes.as_slice() != std::slice::from_ref(action) {
         return Err(plan::stale());
     }
     let team = target.team.ok_or_else(mismatch)?;
     let scope = target.scope();
+    before_write()?;
     let created = call(&[
         "project",
         "create",
@@ -530,10 +536,20 @@ fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<
     Ok(id(project)?.to_owned())
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
+pub(crate) fn apply(
+    p: &AutomationProject,
+    action: &Change,
+    d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<String> {
     let target = Target::from(p)?;
     let cli = Cli::new(&p.root, d)?;
-    create(&target, action, &mut |args| cli.call(&target, args, d))
+    create(
+        &target,
+        action,
+        &mut |args| cli.call(&target, args, d),
+        before_write,
+    )
 }
 
 pub(crate) fn read(
@@ -974,7 +990,7 @@ fi
                 created = true;
                 Ok(json!({"orgSlug":"studio","teamSlug":"ios","project":{"id":"30","platform":"apple-ios","slug":"reader"}}))
             } else { response(args, false) }
-        }).unwrap();
+        }, || Ok(())).unwrap();
         let mut observed = discover(&scope, &mut |a| response(a, created), |_| true).unwrap();
         assert!(observed.changes.is_empty() && !observed.blockers.is_empty());
         assert!(super::observed(&action, &observed, Some(&receipt)));
@@ -986,9 +1002,11 @@ fi
             "30"
         );
         assert_eq!(
-            create(&scope, &action, &mut |a| response(a, true))
-                .unwrap_err()
-                .code,
+            create(&scope, &action, &mut |a| response(a, true), || panic!(
+                "prewrite must not run for stale state"
+            ))
+            .unwrap_err()
+            .code,
             "stale_plan"
         );
         scope.project_id = Some("30".into());
@@ -1061,13 +1079,23 @@ fi
             .changes
             .remove(0);
         let mut writes = 0;
-        let result = create(&target(), &action, &mut |args| {
-            if args.starts_with(&["project", "create"]) {
-                writes += 1;
-                return Err(Failed::new("timeout", "No result"));
-            }
-            response(args, false)
-        });
+        let authorized = std::cell::Cell::new(false);
+        let result = create(
+            &target(),
+            &action,
+            &mut |args| {
+                if args.starts_with(&["project", "create"]) {
+                    assert!(authorized.get());
+                    writes += 1;
+                    return Err(Failed::new("timeout", "No result"));
+                }
+                response(args, false)
+            },
+            || {
+                authorized.set(true);
+                Ok(())
+            },
+        );
         assert!(result.is_err());
         assert_eq!(writes, 1);
         assert!(

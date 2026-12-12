@@ -1,5 +1,7 @@
 #[path = "history_tests.rs"]
 mod history_tests;
+#[path = "intelligence_tests.rs"]
+mod intelligence_tests;
 
 use super::*;
 use clap::Parser;
@@ -42,6 +44,20 @@ fn tracking_is_a_separate_action_and_inputs_are_bounded() {
         &["--history", "--track", "--plan"],
         &["--history", "--track", "--auth"],
         &["--history", "--track", "--execute", "--approve", "x"],
+        &["--opportunities", "--track"],
+        &["--competitors", "123456789", "--track", "--execute"],
+        &["--compare-storefronts", "US,GB", "--storefront", "US"],
+        &["--history", "--compare-storefronts", "US,GB"],
+        &["--history", "--opportunities"],
+        &["--metadata-audit", "en-US"],
+        &["--metadata-audit", "en-US", "--storefront", "US", "--track"],
+        &[
+            "--metadata-audit",
+            "en-US",
+            "--storefront",
+            "US",
+            "--rankings",
+        ],
     ] {
         assert!(
             Command::try_parse_from(std::iter::once("aso").chain(flags.iter().copied())).is_err()
@@ -82,7 +98,8 @@ fn catalog() -> Value {
         {"name":"get_keyword_ranking","annotations":research,"inputSchema":{"type":"object","properties":{
             "term":term,"country":cc,"limit":{"type":"integer","minimum":1,"maximum":250,"default":25}},"required":["term"]}},
         {"name":"add_keywords","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true},
-         "inputSchema":{"type":"object","properties":{"app":app,"country":cc,"terms":{"type":"array","minItems":1,"maxItems":100,"items":term}},"required":["app","terms"]}}
+         "inputSchema":{"type":"object","properties":{"app":app,"country":cc,"terms":{"type":"array","minItems":1,"maxItems":100,"items":term}},"required":["app","terms"]}},
+        {"name":"get_app","annotations":research,"inputSchema":{"type":"object","properties":{"app":app,"country":cc},"required":["app"]}}
     ]})
 }
 

@@ -3,6 +3,7 @@ use crate::{
     build_report::{BuildReport, Evidence},
     config::{self, TestKind, TestSelection},
     operation::{self, Common, Failed, Outcome, Report, Role},
+    run::{self, inputs},
     runtime::{self, Runtime},
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,11 @@ use std::{
 const EVIDENCE: &str = "Xcode did not produce complete test evidence for the selected tests and simulator. Inspect the private result bundle and log.";
 const MAX_CASES: usize = 200;
 const MAX_FAILURES: usize = 40;
+
+#[path = "testing/affected.rs"]
+mod affected;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use affected::run as fixture_affected;
 
 #[derive(Default, Serialize)]
 pub(crate) struct ResultFields {
@@ -29,6 +35,8 @@ pub(crate) struct ResultFields {
     cases: Vec<Case>,
     failures: Vec<TestFailure>,
     app_specific_qa: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    affected: Option<affected::Decision>,
 }
 
 /// Unredacted identifiers are kept private and evaluated before the report's display cap.
@@ -71,6 +79,10 @@ pub(crate) enum Selection<'a> {
         ids: &'a [&'a str],
         run_id: &'a str,
         phase: &'a str,
+    },
+    Affected {
+        kind: TestKind,
+        targets: BTreeSet<&'a str>,
     },
 }
 
@@ -189,7 +201,13 @@ struct TestFailure {
     attachments: Vec<String>,
 }
 
-pub(crate) fn run(common: Common, role: Role, kind: TestKind, only: Option<&str>) -> u8 {
+pub(crate) fn run(
+    common: Common,
+    role: Role,
+    kind: TestKind,
+    only: Option<&str>,
+    affected: bool,
+) -> u8 {
     Report::<ResultFields>::perform("test", &common, |report, deadline| {
         report.result.simulator_role = role;
         report.result.kind = kind;
@@ -206,13 +224,17 @@ pub(crate) fn run(common: Common, role: Role, kind: TestKind, only: Option<&str>
         let plan = config::resolve_tests(&rt.root, &rt.selected, |p| host.plist(p))
             .map_err(|reason| Failed::blocked("test_action_unverified", reason))?;
         let cache = rt.cache()?;
-        execute(
-            &rt,
-            &cache,
-            &plan,
-            Selection::Standard { kind, only },
-            report,
-        )
+        if affected {
+            affected::run(&rt, &cache, &plan, kind, common.project.as_deref(), report)
+        } else {
+            execute(
+                &rt,
+                &cache,
+                &plan,
+                Selection::Standard { kind, only },
+                report,
+            )
+        }
     })
 }
 
@@ -224,12 +246,23 @@ pub(crate) fn execute(
     report: &mut Report<ResultFields>,
 ) -> Outcome {
     let deadline = rt.deadline;
-    let (targets, only, kind) = match &selection {
-        Selection::Standard { kind, only } => (selected_targets(plan, *kind, *only)?, *only, *kind),
-        Selection::Batch { ids, .. } => {
+    let (targets, only, filter_targets, batch) = match selection {
+        Selection::Standard { kind, only } => (
+            selected_targets(plan, kind, only)?,
+            only,
+            kind != TestKind::All,
+            None,
+        ),
+        Selection::Affected { kind, targets } => {
+            if targets.is_empty() || !targets.is_subset(&selected_targets(plan, kind, None)?) {
+                return Err(evidence_error());
+            }
+            (targets, None, true, None)
+        }
+        Selection::Batch { ids, run_id, phase } => {
             let mut exact = Exact::default();
             let mut targets = BTreeSet::new();
-            for id in *ids {
+            for id in ids {
                 validate_case(plan, id)?;
                 if !exact.required.insert(case_id(id).into()) {
                     return Err(evidence_error());
@@ -240,7 +273,7 @@ pub(crate) fn execute(
                 return Err(evidence_error());
             }
             report.result.exact = Some(exact);
-            (targets, None, TestKind::All)
+            (targets, None, false, Some((ids, run_id, phase)))
         }
     };
     report.result.simulator_role = rt.role;
@@ -274,7 +307,7 @@ pub(crate) fn execute(
     if let Some(name) = &plan.plan {
         cmd.args(["-testPlan", name]);
     }
-    if let Selection::Batch { ids, run_id, phase } = selection {
+    if let Some((ids, run_id, phase)) = batch {
         cmd.env("TEST_RUNNER_BINER_QA_RUN_ID", run_id)
             .env("TEST_RUNNER_BINER_QA_PHASE", phase)
             .args(
@@ -283,7 +316,7 @@ pub(crate) fn execute(
             );
     } else if let Some(id) = only {
         cmd.arg(format!("-only-testing:{id}"));
-    } else if kind != TestKind::All {
+    } else if filter_targets {
         cmd.args(targets.iter().map(|name| format!("-only-testing:{name}")));
     }
     cmd.arg("test");
@@ -293,7 +326,10 @@ pub(crate) fn execute(
         &rt.selected.app_project,
         &cache.derived,
     );
-    let native = build_process::execute(cmd, deadline.left()?, log, &mut evidence);
+    let native = {
+        let _phase = crate::profile::phase("simulator_tests");
+        build_process::execute(cmd, deadline.left()?, log, &mut evidence)
+    };
     let mut built = BuildReport::new();
     built.record(evidence);
     built.redact_destination(&rt.selected.primary_udid);

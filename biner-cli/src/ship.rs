@@ -417,6 +417,7 @@ impl Operations for Native<'_> {
     }
 
     fn setup(&mut self, remote: &Remote, report: &mut Report<setup::ResultFields>) -> Outcome {
+        let _phase = crate::profile::phase("ship.setup");
         setup::perform(self.host, self.project, self.deadline, remote, None, report)
     }
 
@@ -427,6 +428,7 @@ impl Operations for Native<'_> {
         candidate: Option<&Path>,
         visual: Option<&Path>,
     ) -> Outcome {
+        let _phase = crate::profile::phase("ship.qa");
         qa::perform(
             self.host,
             self.project,
@@ -439,6 +441,7 @@ impl Operations for Native<'_> {
     }
 
     fn deploy(&mut self, remote: &Remote, report: &mut Report<deploy::ResultFields>) -> Outcome {
+        let _phase = crate::profile::phase("ship.deploy");
         deploy::perform(
             self.host,
             self.project,
@@ -454,6 +457,7 @@ impl Operations for Native<'_> {
         remote: &Remote,
         report: &mut Report<metadata::ResultFields>,
     ) -> Outcome {
+        let _phase = crate::profile::phase("ship.metadata");
         metadata::perform(self.host, self.project, self.deadline, remote, report, None)
     }
 
@@ -462,6 +466,7 @@ impl Operations for Native<'_> {
         existing: Option<&Path>,
         selected: &Selection,
     ) -> Outcome<(PathBuf, String)> {
+        let _phase = crate::profile::phase("ship.archive");
         let mut child = Report::new("archive");
         let project = Some(self.path());
         let path = match existing {
@@ -485,6 +490,7 @@ impl Operations for Native<'_> {
 
     fn bind(&mut self, candidate: &Path, archive: &Path, fingerprint: &str) -> Outcome {
         let mut child = Report::new("qa");
+        let _phase = crate::profile::phase("ship.bind");
         let bound = qa::bind(
             self.host,
             self.project,
@@ -508,6 +514,7 @@ impl Operations for Native<'_> {
         approval: release::ShipApproval<'_>,
         report: &mut Report<release::ResultFields>,
     ) -> Outcome {
+        let _phase = crate::profile::phase("ship.release");
         let proof = release::ShipEvidence {
             bound: self.bound.as_ref().ok_or_else(plan::stale)?,
             approval,

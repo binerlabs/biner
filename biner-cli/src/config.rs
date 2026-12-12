@@ -1995,13 +1995,17 @@ fn inspect_documents(
             }),
             &mut invalid,
         );
-        indicators(
-            &mut ent_paths,
-            static_field(&target.settings, |s| {
-                literal_settings(s.code_sign_entitlements.clone())
-            }),
-            &mut invalid,
-        );
+        let paths = target
+            .settings
+            .iter()
+            .filter_map(|s| literal_settings(s.code_sign_entitlements.clone()));
+        let before = ent_paths.len();
+        ent_paths.extend(paths);
+        if ent_paths.len() != before + target.settings.len() {
+            // Partial settings cannot establish a binding; keep conflicts visible.
+            invalid |= reconcile(ent_paths[before..].iter()).is_err();
+            ent_paths.truncate(before);
+        }
     }
     if studio.migrated {
         invalid |= teams.iter().any(|id| !manifest::team_id(id)) || reconcile(teams).is_err();
@@ -2103,27 +2107,30 @@ fn inspect_documents(
         .as_mut()
         .map(|t| std::mem::take(&mut t.entitlements))
         .unwrap_or_default();
-    if (entitlements.services.is_empty() || entitlements.containers.is_empty())
-        && let Some(path) = chosen(ent_paths, &mut invalid)
-    {
-        if let Ok(p) = declared(root, &path)
-            && p.is_file()
-        {
-            if let Some(e) =
-                plist(&p).and_then(|value| serde_json::from_value::<Entitlements>(value).ok())
-            {
-                if entitlements.services.is_empty() {
-                    entitlements.services = e.services;
-                }
-                if entitlements.containers.is_empty() {
-                    entitlements.containers = e.containers;
-                }
-            } else {
-                invalid = true;
-            }
-        } else {
+    // Debug and Release may name different files (Development vs Production).
+    // Reconcile service and container identity, not just the filenames.
+    ent_paths.sort_unstable();
+    ent_paths.dedup();
+    let mut observed = false;
+    for path in ent_paths {
+        let Some(e) = declared(root, &path)
+            .ok()
+            .filter(|p| p.is_file())
+            .and_then(|p| plist(&p))
+            .and_then(|value| serde_json::from_value::<Entitlements>(value).ok())
+        else {
             invalid = true;
+            break;
+        };
+        if (observed || !entitlements.services.is_empty()) && entitlements.services != e.services
+            || (observed || !entitlements.containers.is_empty())
+                && entitlements.containers != e.containers
+        {
+            invalid = true;
+            break;
         }
+        entitlements = e;
+        observed = true;
     }
     let has_package = |names: &[&str]| {
         generated

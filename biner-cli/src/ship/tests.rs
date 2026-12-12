@@ -176,6 +176,10 @@ impl Operations for Fixture {
         report.result.services.push(setup::Observation {
             stage: "asc",
             status: if pending { "BLOCKED" } else { "PASS" },
+            freshness: "fresh",
+            failure_category: pending.then_some("approval_required"),
+            later_checks: &[],
+            reconciled_actions: vec![],
             disposition: if remote.apply.execute {
                 "executed"
             } else {

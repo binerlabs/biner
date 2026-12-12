@@ -1,7 +1,11 @@
 //! ASC 7.16.0 (4ec961f), internal/cli/analytics and internal/asc report results.
 //! Apple Analytics Reports: App Store Downloads and Data completeness and
 //! corrections. A newer processing date replaces the whole event-date batch.
-use super::{Amount, Collection, Metric, Window, empty, invalid, scope};
+use super::{
+    Amount, Collection, DAY, Metric, Window, date, empty,
+    intelligence::{Day, State},
+    invalid, scope,
+};
 use crate::{
     config::AutomationProject,
     operation::{self, Deadline, Failed, Outcome},
@@ -239,7 +243,7 @@ fn ios(device: &str) -> bool {
     matches!(device, "iPhone" | "iPad" | "iPod touch")
 }
 
-type Counts = [i64; TYPES.len()];
+type Counts = [Option<i64>; TYPES.len()];
 type Batch = BTreeMap<String, Option<Counts>>;
 
 fn segment(file: &Path, app: &str, w: &Window, batch: &mut Batch, d: Deadline) -> Outcome {
@@ -272,7 +276,7 @@ fn segment(file: &Path, app: &str, w: &Window, batch: &mut Batch, d: Deadline) -
             let bucket = batch
                 .get_mut(day)
                 .ok_or_else(invalid)?
-                .get_or_insert([0; TYPES.len()]);
+                .get_or_insert([None; TYPES.len()]);
             let index = TYPES
                 .iter()
                 .position(|(_, label)| *label == kind)
@@ -282,7 +286,12 @@ fn segment(file: &Path, app: &str, w: &Window, batch: &mut Batch, d: Deadline) -
                 .ok()
                 .filter(|&n| n >= 0)
                 .ok_or_else(invalid)?;
-            bucket[index] = bucket[index].checked_add(n).ok_or_else(invalid)?;
+            bucket[index] = Some(
+                bucket[index]
+                    .unwrap_or_default()
+                    .checked_add(n)
+                    .ok_or_else(invalid)?,
+            );
             Ok(())
         },
     )
@@ -302,6 +311,7 @@ fn batches<'a>(
     let mut files = BTreeSet::new();
     let mut instances = BTreeSet::new();
     let mut budget = MAX_BYTES;
+    let today = date(w.as_of_unix)?;
     for instance in meta["instances"].as_array().ok_or_else(invalid)? {
         let processed = instance["processingDate"].as_str().ok_or_else(invalid)?;
         let iid = instance["instanceId"]
@@ -310,10 +320,9 @@ fn batches<'a>(
             .ok_or_else(invalid)?;
         if !instances.insert(iid)
             || instances.len() > 366
-            || (processed != w.end_exclusive
-                && w.dates
-                    .binary_search_by(|s| s.as_str().cmp(processed))
-                    .is_err())
+            || !super::intelligence::day_label(processed)
+            || processed < w.start.as_str()
+            || processed > today.as_str()
         {
             return Err(invalid());
         }
@@ -427,19 +436,7 @@ fn downloads(cli: &mut Cli, app: &str, w: &Window, d: Deadline) -> Outcome<Vec<M
     }
     operation::owned_path(&dir, &output, true)?;
     let latest = batches(&meta, &output, app, w, d)?;
-    let mut total = [0_i64; TYPES.len()];
-    let mut dates = vec![];
-    let mut processing = vec![];
-    for (day, (vintage, values)) in latest {
-        if let Some(values) = values {
-            for (dst, v) in total.iter_mut().zip(values) {
-                *dst = dst.checked_add(v).ok_or_else(invalid)?;
-            }
-            dates.push(day);
-            processing.push(vintage.to_owned());
-        }
-    }
-    if dates.is_empty() {
+    if latest.values().all(|(_, values)| values.is_none()) && !w.details {
         return Err(empty());
     }
     let freshness = if target.access == "ONGOING" {
@@ -447,18 +444,44 @@ fn downloads(cli: &mut Cli, app: &str, w: &Window, d: Deadline) -> Outcome<Vec<M
     } else {
         "Historical one-time Apple snapshot, not live. Last two days may still be incomplete."
     };
-    Ok(TYPES
+    TYPES
         .into_iter()
-        .zip(total)
-        .map(|((key, label), n)| {
+        .enumerate()
+        .map(|(metric_index, (key, label))| {
             let mut m = Metric::new(key, label, "iOS device events", freshness);
-            m.available_dates.clone_from(&dates);
-            if key == "first_time_downloads" {
-                m.processing_dates = std::mem::take(&mut processing);
+            m.snapshot_series = target.access != "ONGOING";
+            let mut total = 0_i64;
+            for (i, day) in w.dates.iter().enumerate() {
+                let (vintage, values) = latest.get(day).copied().unzip();
+                let count = values.flatten().and_then(|values| values[metric_index]);
+                if let Some((n, vintage)) = count.zip(vintage) {
+                    total = total.checked_add(n).ok_or_else(invalid)?;
+                    m.available_dates.push(day.clone());
+                    m.processing_dates.push(vintage.into());
+                }
+                let provisional =
+                    w.first_unix + i as u64 * DAY >= w.as_of_unix.saturating_sub(2 * DAY);
+                if count.is_some() && provisional {
+                    m.provisional_dates.push(day.clone());
+                }
+                if w.details {
+                    let state = if count.is_none() {
+                        State::MissingOrSuppressed
+                    } else if provisional {
+                        State::Provisional
+                    } else {
+                        State::Observed
+                    };
+                    m.daily
+                        .push(Day::new(day, state, count.map(Amount::Count), vintage));
+                }
             }
-            m.finish(Ok(Amount::Count(n)))
+            let amount = (!m.available_dates.is_empty())
+                .then_some(Amount::Count(total))
+                .ok_or_else(empty);
+            Ok(m.finish(amount))
         })
-        .collect())
+        .collect()
 }
 
 fn units(file: &Path, app: &str, sku: &str, day: &str, d: Deadline) -> Outcome<Option<i64>> {
@@ -573,12 +596,28 @@ fn sales(
             return Err(scope());
         }
         if meta["available"] == false {
+            if w.details {
+                m.daily.push(Day::new(day, State::Unavailable, None, None));
+            }
             continue;
         }
         let file = checked_file(&dir, &meta, &mut budget)?;
-        if let Some(n) = units(file, app, sku, day, d)? {
+        let value = units(file, app, sku, day, d)?;
+        if let Some(n) = value {
             sum = sum.checked_add(n).ok_or_else(invalid)?;
             m.available_dates.push(day.clone());
+        }
+        if w.details {
+            m.daily.push(Day::new(
+                day,
+                if value.is_some() {
+                    State::Observed
+                } else {
+                    State::MissingOrSuppressed
+                },
+                value.map(Amount::Count),
+                None,
+            ));
         }
     }
     if m.available_dates.is_empty() {
@@ -613,7 +652,7 @@ pub(super) fn collect(
         ]
     });
     // Portfolio reads app-scoped downloads, not vendor-wide Sales and Trends.
-    if collection == Collection::Portfolio {
+    if collection != Collection::App {
         return Ok(metrics);
     }
     let mut m = Metric::new(
@@ -740,8 +779,14 @@ mod tests {
                 part(&old,"a1","2024-02-28\t11\tiPhone\tRedownload\t9\n")]}
         ]});
         let days = batches(&meta, root, "11", &w, deadline()).unwrap();
-        assert_eq!(days["2024-02-28"], ("2024-03-01", Some([4, 0, 0, 0, 0])));
-        assert_eq!(days["2024-02-29"], ("2024-03-01", Some([0, 0, 0, 0, 4])));
+        assert_eq!(
+            days["2024-02-28"],
+            ("2024-03-01", Some([Some(4), None, None, None, None]))
+        );
+        assert_eq!(
+            days["2024-02-29"],
+            ("2024-03-01", Some([None, None, None, None, Some(4)]))
+        );
         assert!(batches(&meta, root, "12", &w, deadline()).is_err());
     }
 

@@ -8,7 +8,7 @@ use crate::{
     plan,
     release_asc::identifier,
 };
-use image::{ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,71 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn image_reader<'a>(
+    bytes: &'a [u8],
+    path: &Path,
+    max_axis: u32,
+) -> Option<ImageReader<Cursor<&'a [u8]>>> {
+    let format = ImageFormat::from_extension(path.extension()?)?;
+    let complete = match format {
+        ImageFormat::Png => still_png(bytes),
+        ImageFormat::Jpeg => bytes.ends_with(b"\xff\xd9"),
+        _ => false,
+    };
+    if !complete || image::guess_format(bytes).ok()? != format {
+        return None;
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_axis);
+    limits.max_image_height = Some(max_axis);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader)
+}
+
+pub(super) fn decode_image(bytes: &[u8], path: &Path, max_axis: u32) -> Option<DynamicImage> {
+    image_reader(bytes, path, max_axis)?.decode().ok()
+}
+
+fn still_png(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut chunks = &bytes[8..];
+    while let Some(header) = chunks.get(..8) {
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        let Some(end) = size.checked_add(12) else {
+            return false;
+        };
+        match &header[4..8] {
+            b"acTL" | b"fcTL" | b"fdAT" => return false,
+            b"IEND" => return chunks == b"\0\0\0\0IEND\xae\x42\x60\x82",
+            _ => (),
+        }
+        let Some(rest) = chunks.get(end..) else {
+            return false;
+        };
+        chunks = rest;
+    }
+    false
+}
+
+pub(super) fn placeholder_filename(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|name| {
+            let words = name.to_ascii_lowercase().replace(['_', '-', '.'], " ");
+            let words = words.split_ascii_whitespace().collect::<Vec<_>>();
+            words.contains(&"placeholder")
+                || words
+                    .windows(3)
+                    .any(|w| w == ["awaiting", "real", "capture"])
+                || words.windows(3).any(|w| w == ["not", "for", "upload"])
+        })
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,23 +223,12 @@ impl Image {
         {
             return Err(bad());
         }
-        let format = ImageFormat::from_extension(self.extension()).ok_or_else(bad)?;
-        // Reject truncated images even if a decoder can recover the last scanline.
-        let complete = match format {
-            ImageFormat::Png => bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82"),
-            ImageFormat::Jpeg => bytes.ends_with(b"\xff\xd9"),
-            _ => false,
-        };
-        if !complete || image::guess_format(&bytes).ok() != Some(format) {
-            return Err(bad());
+        if placeholder_filename(&self.path) {
+            return Err(invalid(
+                "Remove placeholder or not-for-upload creative from production inputs.",
+            ));
         }
-        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(96 * 1024 * 1024);
-        reader.limits(limits);
-        let decoded = reader.decode().map_err(|_| bad())?;
+        let decoded = decode_image(&bytes, &self.path, 4096).ok_or_else(bad)?;
         if decoded.width() != self.width
             || decoded.height() != self.height
             || decoded.color().has_alpha()
@@ -413,22 +466,25 @@ impl Manifest {
     }
 }
 
+pub(super) fn creative_size(kind: &str, w: u32, h: u32) -> bool {
+    match kind {
+        "EVENT_CARD_ASSET" => {
+            (1920..=3840).contains(&w) && (1080..=2160).contains(&h) && 9 * w == 16 * h
+        }
+        "EVENT_DETAILS_PAGE_ASSET" => {
+            (1920..=3840).contains(&h) && (1080..=2160).contains(&w) && 9 * h == 16 * w
+        }
+        "PRODUCT_PAGE_HEADER_ASSET" => (w, h) == (3840, 1646),
+        "APP_STORE_SEARCH_RESULTS_ASSET" => (w, h) == (3840, 2560),
+        "SEARCH_RESULTS_MOCKUP" | "PROMOTION_MOCKUP" => w > 0 && h > 0,
+        _ => false,
+    }
+}
+
 impl Creative {
     fn image(self, locale: &str, event: bool) -> Outcome<Image> {
         let (w, h) = (self.width, self.height);
-        let valid = match (event, self.kind.as_str()) {
-            (true, "EVENT_CARD_ASSET") => {
-                (1920..=3840).contains(&w) && (1080..=2160).contains(&h) && 9 * w == 16 * h
-            }
-            (true, "EVENT_DETAILS_PAGE_ASSET") => {
-                (1920..=3840).contains(&h) && (1080..=2160).contains(&w) && 9 * h == 16 * w
-            }
-            (false, "PRODUCT_PAGE_HEADER_ASSET") => (w, h) == (3840, 1646),
-            (false, "APP_STORE_SEARCH_RESULTS_ASSET") => (w, h) == (3840, 2560),
-            (false, "SEARCH_RESULTS_MOCKUP" | "PROMOTION_MOCKUP") => w > 0 && h > 0,
-            _ => false,
-        };
-        if !valid {
+        if event != self.kind.starts_with("EVENT_") || !creative_size(&self.kind, w, h) {
             return Err(invalid(
                 "Unsupported creative type or dimensions for this placement or event.",
             ));

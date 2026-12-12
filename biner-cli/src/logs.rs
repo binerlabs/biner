@@ -4,6 +4,8 @@ use crate::{
     runtime::{self, Runtime},
     simulator::udid,
 };
+mod follow;
+pub(crate) use follow::follow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{

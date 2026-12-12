@@ -6,7 +6,7 @@ use crate::{operation, plan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Write},
     os::unix::fs::MetadataExt,
@@ -14,7 +14,9 @@ use std::{
 };
 
 const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
-const DAY: u64 = 86_400;
+pub(super) const DAY: u64 = 86_400;
+const MAX_CATALOG_TERMS: usize = 500;
+const INTELLIGENCE_BATCH: usize = 10;
 const MAX_TIME: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 pub(super) const DEPTH: u32 = 25;
 const ORIGIN_PREFIX: &str = "OpenASO ";
@@ -24,7 +26,7 @@ const ORIGIN_SUFFIX: &str = " MCP / Apple public search (24h provider cache); po
 #[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
     schema_version: u8,
-    origin: String,
+    pub(super) origin: String,
     pub(super) observed_at: u64,
     pub(super) storefront: String,
     pub(super) app_id: Option<String>,
@@ -49,20 +51,20 @@ pub(super) struct Keyword {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) data_at_ms: Option<u64>,
     pub(super) fresh_at_observation: Option<bool>,
-    popularity: Option<u8>,
-    difficulty: Option<u8>,
+    pub(super) popularity: Option<u8>,
+    pub(super) difficulty: Option<u8>,
     pub(super) results: Option<u32>,
     pub(super) snapshot_position: Option<u32>,
-    top_apps: Vec<String>,
+    pub(super) top_apps: Vec<String>,
     pub(super) rankings: Option<Vec<Competitor>>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Competitor {
-    position: u32,
+    pub(super) position: u32,
     pub(super) id: String,
-    name: String,
+    pub(super) name: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,12 +74,320 @@ struct Index {
     snapshot_sha256: String,
 }
 
+#[derive(Clone, Copy)]
 struct Query<'a> {
     country: &'a str,
     app: Option<&'a str>,
     bundle: Option<&'a str>,
     terms: &'a [String],
     rankings: bool,
+}
+
+fn query<'a>(
+    ctx: &'a Context<'_>,
+    country: &'a str,
+    app: Option<&'a str>,
+    terms: &'a [String],
+    rankings: bool,
+) -> Query<'a> {
+    Query {
+        country,
+        app,
+        bundle: ctx
+            .p
+            .app
+            .bundle_id
+            .as_deref()
+            .filter(|id| rankings && app.is_some_and(live_id) && bundle_id(id)),
+        terms,
+        rankings,
+    }
+}
+
+fn query_key(ctx: &Context<'_>, q: Query<'_>) -> Outcome<String> {
+    plan::digest(&(
+        1,
+        mcp::VERSION,
+        ctx.port,
+        &ctx.p.app.slug,
+        &ctx.p.app.bundle_id,
+        q.app,
+        q.country,
+        q.terms,
+        q.rankings,
+    ))
+}
+
+impl Keyword {
+    pub(super) fn fresh(&self, observed_at: u64, now: u64) -> bool {
+        fresh(observed_at, now)
+            && self.fresh_at_observation == Some(true)
+            && self.data_at.is_some_and(|t| fresh(t, now))
+    }
+
+    pub(super) fn complete_top(&self, top: u32) -> bool {
+        self.rankings.as_ref().is_some_and(|apps| {
+            apps.len() >= top as usize || self.results == Some(apps.len() as u32)
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    scope: String,
+    terms: BTreeMap<String, String>,
+}
+
+pub(super) struct Observation {
+    pub(super) keyword: Keyword,
+    pub(super) observed_at: u64,
+    pub(super) snapshot_sha256: String,
+    pub(super) reused: bool,
+}
+
+pub(super) struct Observations {
+    pub(super) rows: BTreeMap<String, Observation>,
+    pub(super) errors: Vec<Failed>,
+}
+
+impl Observations {
+    fn merge(&mut self, snapshot: Snapshot, hash: &str, requested: &[String], reused: bool) {
+        for k in snapshot.keywords {
+            if requested.binary_search(&k.term).is_err() {
+                continue;
+            }
+            let order = |k: &Keyword, at| (k.data_at_ms.or(k.data_at.map(|s| s * 1_000)), at);
+            if self.rows.get(&k.term).is_none_or(|old| {
+                order(&old.keyword, old.observed_at) <= order(&k, snapshot.observed_at)
+            }) {
+                self.rows.insert(
+                    k.term.clone(),
+                    Observation {
+                        keyword: k,
+                        observed_at: snapshot.observed_at,
+                        snapshot_sha256: hash.to_owned(),
+                        reused,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn read_catalog(ctx: &Context<'_>, dir: &File, q: Query<'_>) -> Outcome<(String, Catalog)> {
+    let scope = query_key(ctx, Query { terms: &[], ..q })?;
+    let name = format!("intelligence-v1-{scope}.json");
+    let catalog = match evidence::read_private(dir, &name, 256 * 1024) {
+        Ok(bytes) => {
+            let catalog: Catalog = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if catalog.scope != scope
+                || catalog.terms.len() > MAX_CATALOG_TERMS
+                || catalog.terms.values().any(|hash| !evidence::sha256(hash))
+            {
+                return Err(invalid());
+            }
+            catalog
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Catalog {
+            scope,
+            terms: BTreeMap::new(),
+        },
+        Err(e) => return Err(e.into()),
+    };
+    Ok((name, catalog))
+}
+
+fn merge_catalog(
+    dir: &File,
+    q: Query<'_>,
+    catalog: &Catalog,
+    observations: &mut Observations,
+    d: crate::operation::Deadline,
+) -> Outcome {
+    let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for term in q.terms {
+        if let Some(hash) = catalog.terms.get(term)
+            && observations
+                .rows
+                .get(term)
+                .is_none_or(|row| row.snapshot_sha256 != *hash)
+        {
+            groups.entry(hash).or_default().push(term.clone());
+        }
+    }
+    for (hash, requested) in groups {
+        d.left()?;
+        let data = read_snapshot(dir, hash, mcp::VERSION)?;
+        let mut terms: Vec<_> = data
+            .keywords
+            .iter()
+            .map(|k| k.term.clone())
+            .chain(data.failed.iter().cloned())
+            .collect();
+        terms.sort_unstable();
+        check_scope(&data, &Query { terms: &terms, ..q })?;
+        if requested
+            .iter()
+            .any(|term| !data.keywords.iter().any(|k| k.term == *term))
+        {
+            return Err(invalid());
+        }
+        observations.merge(data, hash, &requested, true);
+    }
+    Ok(())
+}
+
+fn indexed_snapshot(ctx: &Context<'_>, q: Query<'_>) -> Outcome<Option<(Snapshot, String)>> {
+    let key = query_key(ctx, q)?;
+    let index = ctx.dir.join(format!("index-{key}.json"));
+    cached_snapshot(&index, &key, &q)?
+        .map(|(data, path)| {
+            let hash = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("snapshot-"))
+                .ok_or_else(invalid)?;
+            Ok((data, hash.to_owned()))
+        })
+        .transpose()
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    client: Option<Client>,
+    halted: Option<Failed>,
+}
+
+impl Session {
+    pub(super) fn fetch<T>(
+        &mut self,
+        ctx: &Context<'_>,
+        request: impl FnOnce(&mut Client) -> Outcome<T>,
+    ) -> Outcome<T> {
+        if let Some(error) = &self.halted {
+            return Err(error.clone());
+        }
+        if self.client.is_none() {
+            match Client::connect(ctx.port, ctx.dir, ctx.d) {
+                Ok(client) => self.client = Some(client),
+                Err(error) => {
+                    self.halted = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+        let result = request(self.client.as_mut().ok_or_else(invalid)?);
+        if let Err(error) = &result
+            && error.code != "unsupported_capability"
+        {
+            // The installed MCP contract does not classify per-tool Apple
+            // outages/rate limits. Do not fan out after a rejected read.
+            self.halted = Some(error.clone());
+        }
+        result
+    }
+}
+
+/// Resolve one scoped lookup from private evidence first. Resume with only
+/// unresolved terms; each committed snapshot reflects an actual observation.
+pub(super) fn observations(
+    ctx: &Context<'_>,
+    country: &str,
+    terms: &[String],
+    ranked: bool,
+    client: &mut Session,
+    now: impl Fn() -> u64,
+) -> Outcome<Observations> {
+    let asc = ctx.p.asc_id();
+    let q = query(ctx, country, asc.as_deref(), terms, ranked);
+    let mut result = Observations {
+        rows: BTreeMap::new(),
+        errors: Vec::new(),
+    };
+    let stamp = now();
+    let (index, mut catalog, missing) = {
+        let _phase = crate::profile::phase("aso.intelligence_cache");
+        let dir = evidence::open_dir(ctx.dir, 0o077)?;
+        let (index, catalog) = read_catalog(ctx, &dir, q)?;
+        if let Some((snapshot, hash)) = indexed_snapshot(ctx, q)? {
+            result.merge(snapshot, &hash, terms, true);
+        }
+        merge_catalog(&dir, q, &catalog, &mut result, ctx.d)?;
+        // Rankings contain the same core query plus a deeper ordered window.
+        // A plain snapshot can never stand in for a ranking snapshot.
+        if !ranked
+            && terms.iter().any(|term| {
+                !result
+                    .rows
+                    .get(term)
+                    .is_some_and(|o| o.keyword.fresh(o.observed_at, stamp))
+            })
+        {
+            let ranked_query = query(ctx, country, asc.as_deref(), terms, true);
+            if let Some((snapshot, hash)) = indexed_snapshot(ctx, ranked_query)? {
+                result.merge(snapshot, &hash, terms, true);
+            }
+            let (_, ranked_catalog) = read_catalog(ctx, &dir, ranked_query)?;
+            merge_catalog(&dir, ranked_query, &ranked_catalog, &mut result, ctx.d)?;
+        }
+        let mut missing = Vec::new();
+        for term in terms {
+            let hit = result
+                .rows
+                .get(term)
+                .is_some_and(|o| o.keyword.fresh(o.observed_at, stamp));
+            crate::profile::cache(hit);
+            if !hit {
+                missing.push(term.clone());
+            }
+        }
+        (index, catalog, missing)
+    };
+    let _phase = crate::profile::phase("aso.keyword_reads");
+    for chunk in missing.chunks(INTELLIGENCE_BATCH) {
+        let q = Query { terms: chunk, ..q };
+        let data = match client.fetch(ctx, |c| explore(c, &q, &now, INTELLIGENCE_BATCH, true)) {
+            Ok(data) => data,
+            Err(error) => {
+                result.errors.push(error);
+                break;
+            }
+        };
+        data.validate(q.rankings, q.terms)?;
+        let key = query_key(ctx, q)?;
+        let query_index = ctx.dir.join(format!("index-{key}.json"));
+        let path = store(&query_index, key, &data)?;
+        let hash = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_prefix("snapshot-"))
+            .ok_or_else(invalid)?;
+        for keyword in &data.keywords {
+            if keyword.fresh(data.observed_at, data.observed_at) {
+                catalog.terms.insert(keyword.term.clone(), hash.to_owned());
+            }
+        }
+        while catalog.terms.len() > MAX_CATALOG_TERMS {
+            let obsolete = catalog
+                .terms
+                .keys()
+                .find(|term| terms.binary_search(term).is_err())
+                .cloned()
+                .ok_or_else(invalid)?;
+            catalog.terms.remove(&obsolete);
+        }
+        operation::save_receipt(&ctx.dir.join(&index), &catalog)?;
+        let stop = data.keywords.is_empty();
+        if !data.failed.is_empty() {
+            result.errors.push(partial());
+        }
+        result.merge(data, hash, terms, false);
+        if stop {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn collect(ctx: &Context<'_>, args: &Args, r: &mut AsoReport) -> Outcome {
@@ -94,42 +404,33 @@ pub(super) fn collect_with_clock(
     let export = args
         .export
         .as_deref()
-        .map(|p| destination(&ctx.host.cwd, p))
+        .map(|p| destination(&ctx.host.cwd, p, false))
         .transpose()?;
     let asc = ctx.p.asc_id();
-    let query = Query {
-        country: &r.result.storefront,
-        app: asc.as_deref(),
-        bundle: ctx
-            .p
-            .app
-            .bundle_id
-            .as_deref()
-            .filter(|id| args.rankings && asc.as_deref().is_some_and(live_id) && bundle_id(id)),
-        terms: &r.result.requested,
-        rankings: args.rankings,
-    };
-    let key = plan::digest(&(
-        1,
-        mcp::VERSION,
-        ctx.port,
-        &ctx.p.app.slug,
-        &ctx.p.app.bundle_id,
-        query.app,
-        query.country,
-        query.terms,
-        query.rankings,
-    ))?;
+    let query = query(
+        ctx,
+        &r.result.storefront,
+        asc.as_deref(),
+        &r.result.requested,
+        args.rankings,
+    );
+    let key = query_key(ctx, query)?;
     let index = ctx.dir.join(format!("index-{key}.json"));
     r.stage = "research_cache";
-    let (data, path) = if let Some(cached) = cached(&index, &key, &query, now())? {
+    let reused = {
+        let _phase = crate::profile::phase("aso.research_cache");
+        cached(&index, &key, &query, now())?
+    };
+    crate::profile::cache(reused.is_some());
+    let (data, path) = if let Some(cached) = reused {
         r.result.reused = true;
         cached
     } else {
         r.stage = "openaso_discovery";
         let mut client = Client::connect(ctx.port, ctx.dir, ctx.d)?;
         r.stage = "explore_keywords";
-        let data = explore(&mut client, &query, now)?;
+        let _phase = crate::profile::phase("aso.keyword_reads");
+        let data = explore(&mut client, &query, now, 50, query.bundle.is_some())?;
         data.validate(query.rankings, query.terms)?;
         let path = store(&index, key, &data)?;
         (data, path)
@@ -137,7 +438,9 @@ pub(super) fn collect_with_clock(
     r.artifact("aso_snapshot", &path);
     if let Some(path) = export {
         r.stage = "research_export";
-        export_new(&path, &data)?;
+        export_new(&path, |file| {
+            serde_json::to_writer(file, &data).map_err(|_| invalid())
+        })?;
         r.artifact("aso_export", &path);
     }
     r.stage = "research";
@@ -188,13 +491,19 @@ fn partial() -> Failed {
     )
 }
 
-fn explore(client: &mut Client, q: &Query<'_>, now: impl FnOnce() -> u64) -> Outcome<Snapshot> {
+fn explore(
+    client: &mut Client,
+    q: &Query<'_>,
+    now: impl FnOnce() -> u64,
+    batch: usize,
+    allow_ranking_rejection: bool,
+) -> Outcome<Snapshot> {
     if q.rankings {
         client.require(Tool::Ranking)?;
     }
     let mut keywords = Vec::with_capacity(q.terms.len());
     let mut failed = Vec::new();
-    for chunk in q.terms.chunks(50) {
+    for chunk in q.terms.chunks(batch) {
         let mut args = json!({"country":q.country,"terms":chunk,"refresh":false});
         if let Some(id) = q.app {
             args["app"] = json!(id);
@@ -223,7 +532,7 @@ fn explore(client: &mut Client, q: &Query<'_>, now: impl FnOnce() -> u64) -> Out
                     Ok(response) => response,
                     // An explicit per-term rejection is missing evidence, not a
                     // reason to discard the other independently verified terms.
-                    Err(e) if q.bundle.is_some() && e.code == "openaso_tool" => {
+                    Err(e) if allow_ranking_rejection && e.code == "openaso_tool" => {
                         failed.push(keyword.term);
                         continue;
                     }
@@ -299,7 +608,7 @@ fn keyword(row: &Value, q: &Query<'_>) -> Outcome<Keyword> {
     Ok(Keyword {
         term: row["term"].as_str().ok_or_else(invalid)?.to_owned(),
         data_at: data_at_ms.map(|t| t / 1_000),
-        data_at_ms: if q.bundle.is_some() { data_at_ms } else { None },
+        data_at_ms,
         fresh_at_observation: None,
         popularity,
         difficulty,
@@ -310,7 +619,7 @@ fn keyword(row: &Value, q: &Query<'_>) -> Outcome<Keyword> {
     })
 }
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
 }
 
@@ -368,12 +677,16 @@ fn valid_rankings(apps: &[Competitor], k: &Keyword, app: Option<&str>) -> bool {
         })
 }
 
-fn fresh(t: u64, now: u64) -> bool {
+pub(super) fn fresh(t: u64, now: u64) -> bool {
     now.checked_sub(t).is_some_and(|age| age < DAY)
 }
 
 fn data_time(row: &Value) -> Outcome<Option<u64>> {
-    match row.get("updated") {
+    timestamp(row, "updated")
+}
+
+pub(super) fn timestamp(row: &Value, key: &str) -> Outcome<Option<u64>> {
+    match row.get(key) {
         Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => utc(s).map(Some).ok_or_else(invalid),
         _ => Err(invalid()),
@@ -415,6 +728,18 @@ fn utc(s: &str) -> Option<u64> {
 }
 
 fn cached(path: &Path, key: &str, q: &Query<'_>, now: u64) -> Outcome<Option<(Snapshot, PathBuf)>> {
+    let data = cached_snapshot(path, key, q)?;
+    Ok(data.filter(|(snapshot, _)| {
+        snapshot.failed.is_empty()
+            && fresh(snapshot.observed_at, now)
+            && snapshot
+                .keywords
+                .iter()
+                .all(|k| k.fresh(snapshot.observed_at, now))
+    }))
+}
+
+fn cached_snapshot(path: &Path, key: &str, q: &Query<'_>) -> Outcome<Option<(Snapshot, PathBuf)>> {
     let dir = evidence::open_dir(path.parent().ok_or_else(invalid)?, 0o077)?;
     let name = path
         .file_name()
@@ -430,6 +755,14 @@ fn cached(path: &Path, key: &str, q: &Query<'_>, now: u64) -> Outcome<Option<(Sn
         return Err(invalid());
     }
     let data = read_snapshot(&dir, &index.snapshot_sha256, mcp::VERSION)?;
+    check_scope(&data, q)?;
+    Ok(Some((
+        data,
+        path.with_file_name(snapshot_name(&index.snapshot_sha256)),
+    )))
+}
+
+fn check_scope(data: &Snapshot, q: &Query<'_>) -> Outcome {
     if data.storefront != q.country
         || data.app_id.as_deref() != q.app
         || data
@@ -439,19 +772,7 @@ fn cached(path: &Path, key: &str, q: &Query<'_>, now: u64) -> Outcome<Option<(Sn
     {
         return Err(invalid());
     }
-    data.validate(q.rankings, q.terms)?;
-    if !data.failed.is_empty()
-        || !fresh(data.observed_at, now)
-        || data.keywords.iter().any(|k| {
-            k.fresh_at_observation != Some(true) || k.data_at.is_none_or(|t| !fresh(t, now))
-        })
-    {
-        return Ok(None);
-    }
-    Ok(Some((
-        data,
-        path.with_file_name(snapshot_name(&index.snapshot_sha256)),
-    )))
+    data.validate(q.rankings, q.terms)
 }
 
 fn snapshot_name(hash: &str) -> String {
@@ -515,7 +836,7 @@ impl Snapshot {
         for k in &self.keywords {
             if !pending.remove(k.term.as_str())
                 || k.data_at.is_some_and(|t| t > MAX_TIME)
-                || k.data_at_ms.map(|t| t / 1_000) != if bound { k.data_at } else { None }
+                || (bound || k.data_at_ms.is_some()) && k.data_at_ms.map(|t| t / 1_000) != k.data_at
                 || match k.fresh_at_observation {
                     None => k.data_at.is_some(),
                     Some(true) => k.data_at.is_none_or(|t| !fresh(t, self.observed_at)),
@@ -575,11 +896,15 @@ fn store(index: &Path, key: String, data: &Snapshot) -> Outcome<PathBuf> {
     Ok(path)
 }
 
-fn destination(cwd: &Path, path: &Path) -> Outcome<PathBuf> {
+pub(super) fn destination(cwd: &Path, path: &Path, markdown: bool) -> Outcome<PathBuf> {
     let bad = || {
         Failed::new(
             "openaso_export",
-            "Choose a new .json path with an existing, owned, non-shared parent; avoid symlinks and traversal.",
+            if markdown {
+                "Choose a new .json or .md path with an existing, owned, non-shared parent; avoid symlinks and traversal."
+            } else {
+                "Choose a new .json path with an existing, owned, non-shared parent; avoid symlinks and traversal."
+            },
         )
     };
     let path = cwd.join(path);
@@ -590,7 +915,9 @@ fn destination(cwd: &Path, path: &Path) -> Outcome<PathBuf> {
         || meta.mode() & 0o022 != 0
         || path.components().any(|c| matches!(c, Component::ParentDir))
         || parent.canonicalize()? != parent
-        || path.extension().is_none_or(|s| s != "json")
+        || path
+            .extension()
+            .is_none_or(|s| !(s == "json" || markdown && s == "md"))
         || !matches!(path.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
     {
         return Err(bad());
@@ -598,10 +925,10 @@ fn destination(cwd: &Path, path: &Path) -> Outcome<PathBuf> {
     Ok(path)
 }
 
-fn export_new(path: &Path, data: &Snapshot) -> Outcome {
+pub(super) fn export_new(path: &Path, write: impl FnOnce(&mut File) -> Outcome) -> Outcome {
     let parent = path.parent().ok_or_else(invalid)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(tmp.as_file_mut(), data).map_err(|_| invalid())?;
+    write(tmp.as_file_mut())?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
@@ -718,7 +1045,7 @@ mod tests {
     fn export_is_private_noclobber_and_does_not_follow_links() {
         let base = tempfile::tempdir().unwrap();
         let root = base.path().canonicalize().unwrap();
-        let dest = destination(&root, Path::new("result.json")).unwrap();
+        let dest = destination(&root, Path::new("result.json"), false).unwrap();
         let data = Snapshot {
             schema_version: 1,
             origin: format!("{ORIGIN_PREFIX}{}{ORIGIN_SUFFIX}", mcp::VERSION),
@@ -729,12 +1056,13 @@ mod tests {
             keywords: vec![],
             failed: vec!["term".into()],
         };
-        export_new(&dest, &data).unwrap();
+        let write = |file: &mut File| serde_json::to_writer(file, &data).map_err(|_| invalid());
+        export_new(&dest, write).unwrap();
         assert_eq!(dest.metadata().unwrap().mode() & 0o777, 0o600);
-        assert!(export_new(&dest, &data).is_err());
-        assert!(destination(&root, &dest).is_err());
+        assert!(export_new(&dest, write).is_err());
+        assert!(destination(&root, &dest, false).is_err());
         std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
-        assert!(destination(&root, Path::new("link/other.json")).is_err());
-        assert!(destination(&root, Path::new("../other.json")).is_err());
+        assert!(destination(&root, Path::new("link/other.json"), false).is_err());
+        assert!(destination(&root, Path::new("../other.json"), false).is_err());
     }
 }

@@ -8,7 +8,7 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Mutex, MutexGuard,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -20,48 +20,60 @@ mod tests;
 
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-static SIGNAL_SCOPE: Mutex<()> = Mutex::new(());
+// Signal dispositions are process-wide. Concurrent readers share one installation
+// and one cancellation epoch; never hold this mutex while waiting for a child.
+static SIGNAL_SCOPE: Mutex<(usize, Vec<libc::sigaction>)> = Mutex::new((0, Vec::new()));
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn cancel(_: libc::c_int) {
     CANCELLED.store(true, Ordering::Relaxed);
 }
 
-struct Signals {
-    old: [libc::sigaction; SIGNALS.len()],
-    installed: usize,
-    _scope: MutexGuard<'static, ()>,
+pub(crate) struct Signals;
+
+pub(crate) fn cancelled() -> bool {
+    CANCELLED.load(Ordering::Relaxed)
+}
+
+fn restore(old: &mut Vec<libc::sigaction>) {
+    for (sig, action) in SIGNALS.into_iter().zip(old.drain(..)).rev() {
+        unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) };
+    }
 }
 
 impl Signals {
-    fn install() -> io::Result<Self> {
-        let scope = SIGNAL_SCOPE
+    pub(crate) fn install() -> io::Result<Self> {
+        let mut scope = SIGNAL_SCOPE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        CANCELLED.store(false, Ordering::Relaxed);
-        // All fields in sigaction are integral or fixed C signal-mask storage.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = cancel as *const () as libc::sighandler_t;
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        let mut signals = Self {
-            old: [action; SIGNALS.len()],
-            installed: 0,
-            _scope: scope,
-        };
-        for (index, sig) in SIGNALS.into_iter().enumerate() {
-            if unsafe { libc::sigaction(sig, &action, &mut signals.old[index]) } < 0 {
-                return Err(io::Error::last_os_error());
+        if scope.0 == 0 {
+            CANCELLED.store(false, Ordering::Relaxed);
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = cancel as *const () as libc::sighandler_t;
+            unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            for sig in SIGNALS {
+                let mut old = action;
+                if unsafe { libc::sigaction(sig, &action, &mut old) } < 0 {
+                    let error = io::Error::last_os_error();
+                    restore(&mut scope.1);
+                    return Err(error);
+                }
+                scope.1.push(old);
             }
-            signals.installed += 1;
         }
-        Ok(signals)
+        scope.0 += 1;
+        Ok(Self)
     }
 }
 
 impl Drop for Signals {
     fn drop(&mut self) {
-        for (&sig, action) in SIGNALS.iter().zip(&self.old).take(self.installed).rev() {
-            unsafe { libc::sigaction(sig, action, std::ptr::null_mut()) };
+        let mut scope = SIGNAL_SCOPE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scope.0 -= 1;
+        if scope.0 == 0 {
+            restore(&mut scope.1);
         }
     }
 }
@@ -151,11 +163,24 @@ pub(crate) fn execute(
 }
 
 pub(crate) fn observe(
+    cmd: Command,
+    timeout: Duration,
+    log: impl Write,
+    log_truncated: &mut bool,
+    mut observe: impl FnMut(Stream, Option<&[u8]>),
+) -> Execution {
+    observe_until(cmd, timeout, log, log_truncated, |stream, bytes| {
+        observe(stream, bytes);
+        false
+    })
+}
+
+pub(crate) fn observe_until(
     mut cmd: Command,
     timeout: Duration,
     mut log: impl Write,
     log_truncated: &mut bool,
-    mut observe: impl FnMut(Stream, Option<&[u8]>),
+    mut observe: impl FnMut(Stream, Option<&[u8]>) -> bool,
 ) -> Execution {
     let not_started = |code| Execution {
         status: None,
@@ -175,6 +200,7 @@ pub(crate) fn observe(
     let Ok(child) = cmd.spawn() else {
         return not_started(FailureCode::SpawnError);
     };
+    crate::profile::subprocess();
     let mut guard = ChildGuard(Some(child));
     let child = guard.0.as_mut().unwrap();
     let mut stdout = child.stdout.take();
@@ -214,7 +240,7 @@ fn receive(
     deadline: Instant,
     log: &mut impl Write,
     log_truncated: &mut bool,
-    observe: &mut impl FnMut(Stream, Option<&[u8]>),
+    observe: &mut impl FnMut(Stream, Option<&[u8]>) -> bool,
 ) -> Result<(), FailureCode> {
     let mut log_left = LOG_LIMIT;
     let mut buf = [0; 16 * 1024];
@@ -262,7 +288,9 @@ fn receive(
             match reader.read(&mut buf) {
                 Ok(0) => {
                     *pipe = None;
-                    observe(stream, None);
+                    if observe(stream, None) {
+                        return Ok(());
+                    }
                 }
                 Ok(n) => {
                     let saved = n.min(log_left);
@@ -272,7 +300,9 @@ fn receive(
                             .map_err(|_| FailureCode::IoError)?;
                         log_left -= saved;
                     }
-                    observe(stream, Some(&buf[..n]));
+                    if observe(stream, Some(&buf[..n])) {
+                        return Ok(());
+                    }
                 }
                 Err(e)
                     if matches!(

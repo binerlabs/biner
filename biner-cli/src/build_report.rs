@@ -27,6 +27,22 @@ pub(crate) enum FailureCode {
     XcodebuildFailed,
 }
 
+impl FailureCode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::InvalidProject => "invalid_project",
+            Self::XcodeUnavailable => "xcode_unavailable",
+            Self::DestinationUnavailable => "destination_unavailable",
+            Self::CacheBusy => "cache_busy",
+            Self::SpawnError => "spawn_error",
+            Self::IoError => "io_error",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::XcodebuildFailed => "xcodebuild_failed",
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Failure {
     code: FailureCode,
@@ -120,9 +136,21 @@ impl BuildReport {
     }
 
     pub(crate) fn write(&self, writer: impl Write, json: bool) -> io::Result<()> {
+        crate::profile::outcome(
+            if self.exit_code() == 0 {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            self.failure.as_ref().map(|f| f.code.label()),
+        );
         let mut writer = io::BufWriter::new(writer);
         if json {
-            serde_json::to_writer(&mut writer, self)?;
+            if crate::profile::compact() {
+                crate::compact::write(&mut writer, self, self.exit_code())?;
+            } else {
+                serde_json::to_writer(&mut writer, self)?;
+            }
             writeln!(writer)?;
         } else {
             let status = match self.status {

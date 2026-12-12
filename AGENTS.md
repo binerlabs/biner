@@ -53,6 +53,12 @@ Use `.omp/skills/biner-improve/SKILL.md` when the owner explicitly requests an e
 - Treat the iOS master templates as internal studio documents unless the owner explicitly approves their publication. Verify repository visibility and tracking/ignore status before staging, pushing, packaging or releasing them; an ignore rule does not protect an already tracked file. If public or unknown visibility, keep unapproved internal masters local and excluded from publication (use an appropriate local ignore mechanism for untracked files). Do not delete, untrack, rewrite history, relocate or publish existing private material without authorization. If a master is already tracked in a public repository, report the exposure and avoid further publication pending the owner's decision. Local maintenance remains possible when safe. Never make private templates required inputs to a public CLI build or package unless an approved public-safe distribution contract exists.
 - Do not add a new private repository, synchronization service, backend, or automatic distribution mechanism without explicit scope and authorization.
 
+## CLI versioning
+
+- Always bump the package version for every distinct CLI update, including local and unreleased builds. Do it once per change set before final verification or installation, not per edit, test or rebuild. Never ship or install changed CLI behavior under the previous version. Documentation-, test- or template-only edits do not change the CLI version.
+- Use semantic versioning: patch for compatible fixes or internal improvements, minor for compatible new commands or features, major for breaking changes. Use the highest applicable increment. Check the starting package version and existing tags/releases to avoid reuse. When replacing an installation, the new version must also exceed the installed version unless the owner explicitly authorized a rollback or downgrade.
+- Update `biner-cli/Cargo.toml`, the `biner` package entry in `biner-cli/Cargo.lock` and current-version references together. Preserve historical evidence and compatibility baselines. Build with `cargo build --locked --release` in `biner-cli/`; verify `--version` and `capabilities --json` agree with the package, then verify the PATH-resolved binary again after an authorized install. Report the old and new versions. A version bump alone does not authorize installation, tagging or publication.
+
 ## Releases
 
 - A merge into `main` is not a release. Do not create a tag or GitHub Release just because a PR was merged.

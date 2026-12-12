@@ -1,7 +1,11 @@
 //! rc v1.0.1 internal/{cli,api}/charts.go passes each --filter key=value as a
 //! query parameter (first '=' only). The REST v2 charts-and-metrics schema
 //! defines `filters` as JSON; using --filter app=... alone is not equivalent.
-use super::{Amount, Collection, DAY, Metric, Window, empty, invalid, scope};
+use super::{
+    Amount, Collection, DAY, Metric, Window, empty,
+    intelligence::{Day, State},
+    invalid, scope,
+};
 use crate::{
     config::AutomationProject,
     operation::{self, Deadline, Failed, Outcome},
@@ -47,7 +51,7 @@ fn read_charts(
     mut read: impl FnMut(&[&str]) -> Outcome<Value>,
 ) -> Vec<Metric> {
     let charts = match collection {
-        Collection::App => &CHARTS,
+        Collection::App | Collection::PortfolioAnalysis => &CHARTS,
         Collection::Portfolio => PORTFOLIO_CHARTS,
     };
     let mut metrics = vec![];
@@ -215,7 +219,7 @@ pub(super) fn decimal(total: i128) -> String {
 
 struct Series<'a> {
     measures: &'a [Value],
-    rows: BTreeMap<(u64, usize), Option<&'a Value>>,
+    rows: BTreeMap<(u64, usize), (State, Option<&'a Value>)>,
     computed: Option<u64>,
     computed_at_unix_ms: Option<u64>,
 }
@@ -246,11 +250,15 @@ impl<'a> Series<'a> {
                 continue;
             }
             let incomplete = point["incomplete"].as_bool().ok_or_else(invalid)?;
-            let value = (!incomplete
-                && !point["value"].is_null()
-                && computed.is_none_or(|at| at >= t + DAY))
-            .then_some(&point["value"]);
-            if rows.insert((t, index), value).is_some() {
+            let state = if incomplete || computed.is_some_and(|at| at < t + DAY) {
+                State::Provisional
+            } else if point["value"].is_null() {
+                State::Null
+            } else {
+                State::Observed
+            };
+            let value = (state == State::Observed).then_some(&point["value"]);
+            if rows.insert((t, index), (state, value)).is_some() {
                 return Err(invalid());
             }
         }
@@ -276,6 +284,13 @@ impl<'a> Series<'a> {
         Ok(i)
     }
 
+    fn point(&self, t: u64, index: usize) -> (State, Option<&'a Value>) {
+        self.rows
+            .get(&(t, index))
+            .copied()
+            .unwrap_or((State::Unavailable, None))
+    }
+
     fn total(
         &self,
         w: &Window,
@@ -293,15 +308,23 @@ impl<'a> Series<'a> {
         let mut n = 0;
         for (i, day) in w.dates.iter().enumerate() {
             let t = w.first_unix + i as u64 * DAY;
-            let Some(Some(value)) = self.rows.get(&(t, index)) else {
+            let (state, value) = self.point(t, index);
+            let Some(value) = value else {
+                if w.details {
+                    m.daily.push(Day::new(day, state, None, None));
+                }
                 continue;
             };
             let amount = fixed(value)?;
             if !money && (amount < 0 || amount % SCALE != 0) {
                 return Err(invalid());
             }
-            if let Some(base) = base {
-                let Some(Some(den)) = self.rows.get(&(t, base)) else {
+            let daily_amount = if let Some(base) = base {
+                let (state, den) = self.point(t, base);
+                let Some(den) = den else {
+                    if w.details {
+                        m.daily.push(Day::new(day, state, None, None));
+                    }
                     continue;
                 };
                 let count = fixed(den)?;
@@ -309,11 +332,44 @@ impl<'a> Series<'a> {
                     return Err(invalid());
                 }
                 if m.metric == "conversion_to_paying"
-                    && t + 8 * DAY > self.computed.unwrap_or(w.end_unix).min(w.end_unix)
+                    && t + 8 * DAY > self.computed.unwrap_or(w.as_of_unix).min(w.as_of_unix)
                 {
+                    if w.details {
+                        m.daily.push(Day::new(day, State::Provisional, None, None));
+                    }
                     continue;
                 }
-                n += count / SCALE;
+                let denominator = count / SCALE;
+                n += denominator;
+                if w.details && denominator != 0 {
+                    let numerator = (amount / SCALE) as u64;
+                    let denominator = denominator as u64;
+                    Some(Amount::Conversion {
+                        numerator,
+                        denominator,
+                        ratio: numerator as f64 / denominator as f64,
+                    })
+                } else {
+                    None
+                }
+            } else if !w.details {
+                None
+            } else if money {
+                Some(Amount::Decimal(decimal(amount)))
+            } else {
+                Some(Amount::Count((amount / SCALE) as i64))
+            };
+            if w.details {
+                m.daily.push(Day::new(
+                    day,
+                    if daily_amount.is_some() {
+                        State::Observed
+                    } else {
+                        State::Null
+                    },
+                    daily_amount,
+                    None,
+                ));
             }
             sum = if snapshot { amount } else { sum + amount };
             m.available_dates.push(day.clone());

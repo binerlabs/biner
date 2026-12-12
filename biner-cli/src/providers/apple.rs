@@ -1,7 +1,6 @@
 //! ASC CLI 7.16.0 (4ec961f). Only a complete scoped collection can prove absence.
 use super::{Change, Discovery};
 use crate::{
-    archive::{Identity, Platform},
     config::{self, AutomationProject},
     operation::{self, Deadline, Failed, Outcome},
     plan, process,
@@ -14,7 +13,7 @@ use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -72,8 +71,8 @@ fn retry_read(
             && v["error"]["exit_code"] == reply.code
             && matches!(v["error"]["http_status"].as_u64(), Some(500 | 502 | 504))
             && d.left()? > Duration::from_secs(1)
+            && super::retry_after(Duration::from_millis(200), d)?
         {
-            std::thread::sleep(Duration::from_millis(200));
             return checked(perform()?);
         }
     }
@@ -150,21 +149,109 @@ fn scope(p: &AutomationProject) -> Outcome<(&str, &str)> {
     Ok((team, bundle))
 }
 
-// bind_app consults only the bundle. An intended build/version is not a prerequisite
-// for registering a bundle, mapping a store product or enabling CloudKit.
-fn app_scope(bundle: &str) -> Identity {
-    Identity {
-        bundle_id: bundle.into(),
-        version: String::new(),
-        build_number: String::new(),
-        platform: Platform::Ios,
-    }
-}
-
+#[derive(Clone)]
 struct Registration {
     id: String,
     app: Option<String>,
     name: String,
+    app_linked: bool,
+}
+
+// One discovery phase, one exact app. No credentials, failures, or post-write
+// observations are reused. All read lanes that may reach this account are serial.
+#[derive(Default)]
+pub(crate) struct ReadContext {
+    scope: Option<(PathBuf, ConfigStamp)>,
+    client: Option<Asc<Cli>>,
+    registration: Option<Option<Registration>>,
+    inventory: Option<Inventory>,
+}
+
+type ConfigStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn config_stamp(root: &Path) -> Outcome<ConfigStamp> {
+    let path = config::asc_config(root);
+    if config::secret(&path) != config::Secret::Safe {
+        return Err(Failed::blocked(
+            "asc_credentials_unavailable",
+            "Configure the project's owner-only .asc/config.json. Global accounts and Keychain are not used.",
+        ));
+    }
+    let m = operation::owned_path(root, &path, false)?;
+    Ok((
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
+impl ReadContext {
+    fn client(&mut self, p: &AutomationProject, d: Deadline) -> Outcome<&mut Asc<Cli>> {
+        let stamp = config_stamp(&p.root)?;
+        if let Some((root, previous)) = &self.scope {
+            if root != &p.root || *previous != stamp {
+                return Err(stale());
+            }
+        } else {
+            let cli = Cli::verify_root(&p.root, d)?;
+            if config_stamp(&p.root)? != stamp {
+                return Err(stale());
+            }
+            self.client = Some(Asc(cli));
+            self.scope = Some((p.root.clone(), stamp));
+        }
+        self.client.as_mut().ok_or_else(stale)
+    }
+
+    fn registration(
+        &mut self,
+        p: &AutomationProject,
+        d: Deadline,
+    ) -> Outcome<Option<Registration>> {
+        let (team, bundle) = scope(p)?;
+        self.client(p, d)?;
+        if let Some(saved) = &self.registration {
+            crate::profile::cache(true);
+            return Ok(saved.clone());
+        }
+        crate::profile::cache(false);
+        let cli = self.client.as_mut().ok_or_else(stale)?;
+        let registration = registration(&mut cli.0, team, bundle, d)?;
+        if let Some(reg) = &registration
+            && let Some(app) = &reg.app
+        {
+            if p.asc_id().as_deref().is_some_and(|id| id != app)
+                || !reg.app_linked && p.asc_id().as_deref() != Some(app.as_str())
+            {
+                return Err(scope_error());
+            }
+            // Match the exact scoped app even when the registration links it.
+            verify_app(&mut cli.0, p, bundle, app, d)?;
+        } else if p.asc_id().is_some() {
+            return Err(scope_error());
+        }
+        self.registration = Some(registration.clone());
+        Ok(registration)
+    }
+
+    fn inventory(&mut self, p: &AutomationProject, app: &str, d: Deadline) -> Outcome {
+        self.client(p, d)?;
+        if self.inventory.is_some() {
+            crate::profile::cache(true);
+        } else {
+            crate::profile::cache(false);
+            self.inventory = Some(inventory(
+                &mut self.client.as_mut().ok_or_else(stale)?.0,
+                app,
+                d,
+            )?);
+        }
+        Ok(())
+    }
 }
 
 // bundleIds normally omits app, and requesting include=app returns HTTP 400.
@@ -229,6 +316,7 @@ fn registration(
         id: id(row, "bundleIds")?.into(),
         app,
         name: text(attrs, "name")?.into(),
+        app_linked: row["relationships"].get("app").is_some(),
     }))
 }
 
@@ -302,9 +390,6 @@ fn verify_app(
     app: &str,
     d: Deadline,
 ) -> Outcome {
-    if p.app.sku.is_none() && p.app.primary_locale.is_none() {
-        return Ok(());
-    }
     let rows = list(
         t,
         &["apps", "list", "--bundle-id", bundle, "--paginate"],
@@ -507,38 +592,53 @@ fn write_resource(t: &mut impl Transport, action: &Change, d: Deadline) -> Outco
     Ok(id(&reply["data"], kind)?.to_owned())
 }
 
-pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
-    discover(p, d).map(|(result, _, _)| result)
+pub(crate) fn inspect(
+    p: &AutomationProject,
+    d: Deadline,
+    context: &mut ReadContext,
+) -> Outcome<Discovery> {
+    discover(p, d, context).map(|(result, _)| result)
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
-    let (result, mut cli, files) = discover(p, d)?;
+pub(crate) fn apply(
+    p: &AutomationProject,
+    action: &Change,
+    d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<String> {
+    let mut context = ReadContext::default();
+    let (result, files) = discover(p, d, &mut context)?;
     if result.changes.as_slice() != std::slice::from_ref(action) {
         return Err(stale());
     }
+    let cli = &mut context.client(p, d)?.0;
+    before_write()?;
     if let Some(files) = files {
-        files.apply(&cli, action, d)
+        files.apply(cli, action, d)
     } else {
-        write_resource(&mut cli, action, d)
+        write_resource(cli, action, d)
     }
 }
 
-fn discover(p: &AutomationProject, d: Deadline) -> Outcome<(Discovery, Cli, Option<Files>)> {
+fn discover(
+    p: &AutomationProject,
+    d: Deadline,
+    context: &mut ReadContext,
+) -> Outcome<(Discovery, Option<Files>)> {
     let (team, bundle) = scope(p)?;
-    let mut asc = Asc(Cli::verify_root(&p.root, d)?);
     let mut result = Discovery {
         evidence: json!({"team":team,"bundle":bundle}),
         ..Discovery::default()
     };
     let mut files = None;
-    match registration(&mut asc.0, team, bundle, d)? {
+    match context.registration(p, d)? {
         None => {
             if p.asc_id().is_some() {
                 return Err(scope_error());
             }
             if p.spec.setup.register_bundle {
                 result.changes.push(registration_change(
-                    &mut asc.0,
+                    &mut context.client(p, d)?.0,
                     team,
                     bundle,
                     p.app.name.as_deref().unwrap_or_default(),
@@ -560,20 +660,20 @@ fn discover(p: &AutomationProject, d: Deadline) -> Outcome<(Discovery, Cli, Opti
                 }
                 result.blockers.push("unsupported_capability: ASC API cannot create an app record. Verify visibility or create one ASC app on the selected team with this registered bundle, approved SKU and primary locale, then bind app.asc_app_id.".into());
             } else {
-                let app = asc.bind_app(&app_scope(bundle), p.asc_id().as_deref(), team, d)?;
-                if reg.app.as_ref() != Some(&app) {
-                    return Err(scope_error());
-                }
-                verify_app(&mut asc.0, p, bundle, &app, d)?;
+                let app = reg.app.as_deref().ok_or_else(scope_error)?;
                 result.evidence["app_id"] = json!(app);
-                version(&mut asc, p, &app, &mut result, d)?;
-                if result.changes.is_empty() && result.blockers.is_empty() {
-                    files = catalog(&mut asc.0, p, &app, &mut result, d)?;
-                }
+                let downstream = (|| {
+                    version(context.client(p, d)?, p, app, &mut result, d)?;
+                    if result.changes.is_empty() && result.blockers.is_empty() {
+                        files = catalog(context, p, app, &mut result, d)?;
+                    }
+                    Ok(())
+                })();
+                super::with_evidence(downstream, &result.evidence)?;
             }
         }
     }
-    Ok((result, asc.0, files))
+    Ok((result, files))
 }
 
 #[derive(Serialize)]
@@ -678,16 +778,20 @@ fn inventory(t: &mut impl Transport, app: &str, d: Deadline) -> Outcome<Inventor
 pub(crate) fn store_products(
     p: &AutomationProject,
     d: Deadline,
+    context: &mut ReadContext,
 ) -> Outcome<BTreeMap<String, String>> {
-    let (team, bundle) = scope(p)?;
-    let mut asc = Asc(Cli::verify_root(&p.root, d)?);
-    let app = asc.bind_app(&app_scope(bundle), p.asc_id().as_deref(), team, d)?;
-    verify_app(&mut asc.0, p, bundle, &app, d)?;
-    let inv = inventory(&mut asc.0, &app, d)?;
-    Ok(inv
+    let app = context
+        .registration(p, d)?
+        .and_then(|reg| reg.app)
+        .ok_or_else(scope_error)?;
+    context.inventory(p, &app, d)?;
+    Ok(context
+        .inventory
+        .as_ref()
+        .ok_or_else(stale)?
         .products
-        .into_iter()
-        .map(|(store, product)| (store, product.kind))
+        .iter()
+        .map(|(store, product)| (store.clone(), product.kind.clone()))
         .collect())
 }
 
@@ -1189,7 +1293,7 @@ fn plan_catalog(
 }
 
 fn catalog(
-    cli: &mut Cli,
+    context: &mut ReadContext,
     p: &AutomationProject,
     app: &str,
     result: &mut Discovery,
@@ -1205,7 +1309,9 @@ fn catalog(
     if p.spec.setup.catalog.is_none() && stores.is_empty() && iaps.is_empty() && groups.is_empty() {
         return Ok(None);
     }
-    let inv = inventory(cli, app, d)?;
+    context.inventory(p, app, d)?;
+    let inv = context.inventory.as_ref().ok_or_else(stale)?;
+    let cli = &mut context.client.as_mut().ok_or_else(stale)?.0;
     if groups.iter().any(|id| !inv.groups.contains_key(id))
         || iaps.iter().any(|id| {
             !inv.products
@@ -1342,12 +1448,11 @@ pub(crate) fn observed(action: &Change, observed: &Discovery, receipt: Option<&s
     }
 }
 
-pub(crate) fn local(p: &AutomationProject, service: config::Service, d: Deadline) -> Outcome {
-    let (team, bundle) = scope(p)?;
+pub(crate) fn local(p: &AutomationProject, service: config::Service) -> Outcome {
+    scope(p)?;
     match service {
         config::Service::CloudKit => {
-            let (container, _) = cloud_scope(p)?;
-            local_cloud(p, team, bundle, container, d)?;
+            cloud_scope(p)?;
             if let Some(path) = p.spec.setup.cloudkit_schema.as_deref() {
                 input(&p.root, &local_path(&p.root, path, "ckdb")?)?;
             }
@@ -1433,6 +1538,11 @@ fn has_container(ent: &Value, container: &str) -> bool {
         && ent[SERVICES]
             .as_array()
             .is_some_and(|values| values.iter().any(|v| v == "CloudKit"))
+}
+
+pub(crate) fn entitlement_hash(p: &AutomationProject, d: Deadline) -> Outcome<String> {
+    let (team, bundle) = scope(p)?;
+    local_cloud(p, team, bundle, cloud_container(p)?, d)
 }
 
 fn local_cloud(
@@ -1713,24 +1823,6 @@ fn cloud_scope(p: &AutomationProject) -> Outcome<(&str, &str)> {
     Ok((container, environment))
 }
 
-fn cloud_registration(
-    p: &AutomationProject,
-    team: &str,
-    bundle: &str,
-    d: Deadline,
-) -> Outcome<(Cli, Registration)> {
-    let mut asc = Asc(Cli::verify_root(&p.root, d)?);
-    let reg = registration(&mut asc.0, team, bundle, d)?.ok_or_else(scope_error)?;
-    if reg.app.is_some() || p.asc_id().is_some() {
-        let app = asc.bind_app(&app_scope(bundle), p.asc_id().as_deref(), team, d)?;
-        if reg.app.as_ref() != Some(&app) {
-            return Err(scope_error());
-        }
-        verify_app(&mut asc.0, p, bundle, &app, d)?;
-    }
-    Ok((asc.0, reg))
-}
-
 fn association_error() -> Failed {
     Failed::blocked(
         "cloudkit_association_unverified",
@@ -1810,7 +1902,9 @@ pub(crate) fn cloudkit_association(p: &AutomationProject, d: Deadline) -> Outcom
     let (team, bundle) = scope(p)?;
     let container = cloud_container(p)?;
     let entitlements = local_cloud(p, team, bundle, container, d)?;
-    let (_, reg) = cloud_registration(p, team, bundle, d)?;
+    let reg = ReadContext::default()
+        .registration(p, d)?
+        .ok_or_else(scope_error)?;
     let session = super::session::Session::apple(&p.root, d)?;
     let inventory = session.json(&[
         "web",
@@ -1842,18 +1936,26 @@ pub(crate) fn cloudkit_association(p: &AutomationProject, d: Deadline) -> Outcom
     })
 }
 
-pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+pub(crate) fn inspect_cloudkit(
+    p: &AutomationProject,
+    d: Deadline,
+    context: &mut ReadContext,
+) -> Outcome<Discovery> {
     let (team, bundle) = scope(p)?;
     let (container, environment) = cloud_scope(p)?;
     let setup = &p.spec.setup;
     let entitlements = local_cloud(p, team, bundle, container, d)?;
-    let (mut cli, reg) = cloud_registration(p, team, bundle, d)?;
+    let reg = context.registration(p, d)?.ok_or_else(scope_error)?;
+    let cli = &mut context.client(p, d)?.0;
     let files = Files::new()?;
-    let cap = cloud_access(&mut cli, &files, &reg.id, team, container, d)?;
+    let cap = cloud_access(cli, &files, &reg.id, team, container, d)?;
     let mut result = Discovery {
         evidence: json!({"team":team,"bundle":bundle,"registration_id":reg.id,"container":container,
         "app_id":reg.app,"entitlements_sha256":entitlements,
-        "environment":environment,"capability_id":cap,"entitlements":"PASS","profile_link":"NOT_TESTED","sync_qa":"NOT_TESTED"}),
+        "environment":environment,"capability_id":cap,"icloud_enabled":cap.is_some(),
+        "entitlements":"PASS","registration":"PASS","container_access":"PASS",
+        "container_association":"NOT_TESTED","profile_link":"NOT_TESTED",
+        "schema":"NOT_TESTED","sync_qa":"NOT_TESTED"}),
         ..Discovery::default()
     };
     if cap.is_none() {
@@ -1865,7 +1967,10 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
         }
         return Ok(result);
     }
-    if profile_link(&mut cli, &reg, team, bundle, container, environment, d)? {
+    if super::with_evidence(
+        profile_link(cli, &reg, team, bundle, container, environment, d),
+        &result.evidence,
+    )? {
         result.evidence["profile_link"] = "PASS".into();
     } else {
         result.evidence["profile_link"] = "BLOCKED".into();
@@ -1873,7 +1978,10 @@ pub(crate) fn inspect_cloudkit(p: &AutomationProject, d: Deadline) -> Outcome<Di
     }
     if let Some(path) = setup.cloudkit_schema.as_deref() {
         let raw = input(&p.root, &local_path(&p.root, path, "ckdb")?)?;
-        let proof = schema_evidence(&files, &cli, team, container, environment, &raw, d)?;
+        let proof = super::with_evidence(
+            schema_evidence(&files, cli, team, container, environment, &raw, d),
+            &result.evidence,
+        )?;
         if proof["matches"] != true {
             result.blockers.push("The exported CloudKit schema differs from the approved .ckdb. Reconcile the named environment; setup never imports or deploys a schema.".into());
         }
@@ -1912,8 +2020,9 @@ fn cloud_access(
             let enabled = icloud_capability(cli, registration, d)?.is_some();
             error.partial_evidence = Some(Box::new(json!({
                 "entitlements":"PASS", "registration":"PASS", "icloud_enabled":enabled,
-                "container_access":"NOT_TESTED", "profile_link":"NOT_TESTED",
-                "schema":"NOT_TESTED", "sync_qa":"NOT_TESTED"
+                "container_access":"NOT_TESTED", "container_association":"NOT_TESTED", "profile_link":"NOT_TESTED",
+                "schema":"NOT_TESTED", "sync_qa":"NOT_TESTED",
+                "management_evidence_gate":"when_cloudkit_management_or_schema_is_required"
             })));
             error.message = format!(
                 "Release entitlements and ASC registration match; ICLOUD is {}. For the link only, use status --auth --cli-session --check cloudkit-association with an authorized ASC web session. CLOUDKIT_MANAGEMENT_TOKEN is for management checks. Biner cannot write the association.",
@@ -1954,12 +2063,16 @@ pub(crate) fn apply_cloudkit(
     p: &AutomationProject,
     action: &Change,
     d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
 ) -> Outcome<String> {
-    let fresh = inspect_cloudkit(p, d)?;
+    let mut context = ReadContext::default();
+    let fresh = inspect_cloudkit(p, d, &mut context)?;
     if fresh.changes.as_slice() != std::slice::from_ref(action) {
         return Err(stale());
     }
-    write_resource(&mut Cli::verify_root(&p.root, d)?, action, d)
+    let cli = &mut context.client(p, d)?.0;
+    before_write()?;
+    write_resource(cli, action, d)
 }
 
 #[cfg(test)]

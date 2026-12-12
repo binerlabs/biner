@@ -66,20 +66,7 @@ impl Failed {
 
 impl From<(FailureCode, String)> for Failed {
     fn from((code, message): (FailureCode, String)) -> Self {
-        Self::new(
-            match code {
-                FailureCode::InvalidProject => "invalid_project",
-                FailureCode::XcodeUnavailable => "xcode_unavailable",
-                FailureCode::DestinationUnavailable => "destination_unavailable",
-                FailureCode::CacheBusy => "cache_busy",
-                FailureCode::SpawnError => "spawn_error",
-                FailureCode::IoError => "io_error",
-                FailureCode::Timeout => "timeout",
-                FailureCode::Cancelled => "cancelled",
-                FailureCode::XcodebuildFailed => "xcodebuild_failed",
-            },
-            message,
-        )
+        Self::new(code.label(), message)
     }
 }
 
@@ -136,6 +123,7 @@ pub(crate) struct Report<T> {
 
 impl<T: Serialize + Default> Report<T> {
     pub fn artifact(&mut self, kind: &'static str, path: &Path) {
+        crate::profile::evidence(kind);
         self.artifacts.push(Artifact {
             kind,
             path: build::path_text(path),
@@ -166,6 +154,7 @@ impl<T: Serialize + Default> Report<T> {
             None => 0,
         };
         report.duration_ms = start.elapsed().as_millis();
+        crate::profile::outcome(report.status, report.failure.as_ref().map(|f| f.code));
         if report.write(io::stdout().lock(), common.json).is_err() {
             eprintln!("Could not write the operation report.");
             return 1;
@@ -195,7 +184,15 @@ impl<T: Serialize + Default> Report<T> {
     fn write(&self, writer: impl Write, json: bool) -> io::Result<()> {
         let mut writer = io::BufWriter::new(writer);
         if json {
-            serde_json::to_writer(&mut writer, self)?;
+            if crate::profile::compact() {
+                let code = self
+                    .failure
+                    .as_ref()
+                    .map_or(0, |f| if f.blocked { 3 } else { 1 });
+                crate::compact::write(&mut writer, self, code)?;
+            } else {
+                serde_json::to_writer(&mut writer, self)?;
+            }
             writeln!(writer)?;
         } else {
             writeln!(

@@ -6,8 +6,8 @@ use crate::{
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path},
 };
 
@@ -74,6 +74,26 @@ fn write_new(path: &Path, contents: &str) -> Outcome {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
+pub(crate) fn matches_file(path: &Path, expected: &[u8]) -> Outcome<bool> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0u8; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        let read = &mut buffer[..chunk.len()];
+        file.read_exact(read)?;
+        if &*read != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 pub(crate) const PATHS: [&str; 8] = [
     "biner.toml",
     "PROJECT_CONTEXT.yaml",
