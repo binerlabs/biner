@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+mod audit;
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
@@ -27,6 +29,9 @@ pub(crate) struct Args {
     /// Resolve the QA contract without building, booting, running tests or creating evidence.
     #[arg(long, conflicts_with = "candidate")]
     plan: bool,
+    /// Audit local production inputs without building or creating QA evidence.
+    #[arg(long, conflicts_with_all = ["plan", "candidate", "visual_report", "bind_archive"])]
+    audit: bool,
     /// Revalidate a private candidate.json from an earlier QA run, without using a simulator.
     #[arg(long, value_name = "PATH")]
     candidate: Option<PathBuf>,
@@ -55,6 +60,8 @@ pub(crate) struct Config {
     cloudkit_return: Vec<String>,
     optional: Vec<String>,
     screens: Vec<Screen>,
+    #[serde(default, skip_serializing)]
+    audit: Option<audit::Config>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +95,8 @@ pub(crate) struct ResultFields {
     checks: Vec<Check>,
     logs: Option<logs::Coverage>,
     bound: Option<Bound>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    production_audit: Option<audit::ResultFields>,
 }
 
 #[derive(Serialize)]
@@ -137,8 +146,17 @@ impl ResultFields {
 
 pub(crate) fn run(args: Args) -> u8 {
     Report::<ResultFields>::perform("qa", &args.common, |report, d| {
+        if args.audit {
+            report.stage = "production_audit";
+        }
         let host = plan::host()?;
+        if args.audit {
+            config::check_project_input(args.common.project.as_deref(), &host)?;
+        }
         let p = config::automation(args.common.project.as_deref(), &host)?;
+        if args.audit {
+            return audit::run(&host, &p, d, report);
+        }
         report.project_path = Some(build::path_text(&p.root));
         let _lock = (!args.plan)
             .then(|| plan::lock(&host, &p.root))
@@ -230,6 +248,14 @@ fn entitlement(
         .unwrap_or(file);
     let path = local_file(&p.root, Path::new(tail)).map_err(|_| cloud_missing())?;
     let data = host.plist(&path).ok_or_else(cloud_missing)?;
+    cloud_entitlement(p, &data, debug)
+}
+
+fn cloud_entitlement(
+    p: &AutomationProject,
+    data: &serde_json::Value,
+    debug: bool,
+) -> Outcome<bool> {
     let services = &data["com.apple.developer.icloud-services"];
     let ids = &data["com.apple.developer.icloud-container-identifiers"];
     if services.is_null() && ids.is_null() {
@@ -1697,6 +1723,23 @@ pub(crate) fn bind(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn production_audit_policy_is_excluded_from_candidate_fingerprints() {
+        let spec = |tail| {
+            plan::Spec::parse(&format!(
+                "schema_version = 1\nscope = 'app'\n[qa]\njourney = [\"Example/testLaunch()\"]\n{tail}"
+            ))
+            .unwrap()
+        };
+        let baseline = spec("");
+        let audited = spec("[qa.audit]\nfiles = [\"Extra.swift\"]\n");
+        assert!(audited.qa.audit.is_some());
+        assert_eq!(
+            plan::digest(&baseline.qa).unwrap(),
+            plan::digest(&audited.qa).unwrap(),
+        );
+    }
 
     #[test]
     fn refuses_wrong_case_configuration_device_and_duplicate_attachments() {

@@ -24,7 +24,7 @@ fn unknown() -> Failed {
         "Use a committed Git checkout with local, owned native inputs, locked dependencies, no submodules, dynamic build phases or linked external sources.",
     )
 }
-fn revision(root: &Path, d: Deadline) -> Outcome<String> {
+fn git(root: &Path) -> Command {
     let mut command = Command::new("/usr/bin/git");
     command
         .env_clear()
@@ -33,16 +33,30 @@ fn revision(root: &Path, d: Deadline) -> Outcome<String> {
             ("HOME", process::EMPTY),
             ("PATH", process::SYSTEM_PATH),
             ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+            ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_TERMINAL_PROMPT", "0"),
         ])
         .args([
             "--no-replace-objects",
-            "rev-parse",
-            "--show-toplevel",
-            "--verify",
-            "HEAD^{commit}",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.filemode=true",
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "core.trustctime=true",
         ]);
+    command
+}
+
+fn revision(root: &Path, d: Deadline) -> Outcome<String> {
+    let mut command = git(root);
+    command.args(["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"]);
     let out = operation::capture(command, d, 8192)?;
     if !out.status.success() || out.truncated {
         return Err(unknown());
@@ -61,6 +75,94 @@ fn revision(root: &Path, d: Deadline) -> Outcome<String> {
     }
     Ok(rev.to_owned())
 }
+pub(crate) fn clean(root: &Path, targets: &[&Path], d: Deadline) -> Outcome<Lineage> {
+    let dirty = || {
+        Failed::blocked(
+            "version_git_dirty",
+            "Use a clean committed app checkout with both edit targets tracked and no assume-unchanged or skip-worktree entries.",
+        )
+    };
+    // Status may consult Git clean filters. Refuse configured filters rather than
+    // invoking arbitrary tools (including tools configured outside this project).
+    let mut command = git(root);
+    command.args(["config", "--null", "--name-only", "--list"]);
+    let config = operation::capture(command, d, 64 * 1024)?;
+    if !config.status.success()
+        || config.truncated
+        || config
+            .stdout
+            .split(|b| *b == 0)
+            .any(|key| key.starts_with(b"filter.") || key.starts_with(b"submodule."))
+    {
+        return Err(unknown());
+    }
+    let lineage = fingerprint(root, d)?;
+    let mut command = git(root);
+    command.args(["ls-files", "--stage", "-v", "-z"]);
+    let tracked = operation::capture(command, d, 8 * 1024 * 1024)?;
+    if !tracked.status.success() || tracked.truncated {
+        return Err(unknown());
+    }
+    let mut found = 0;
+    for entry in tracked.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            return Err(unknown());
+        };
+        let (mode, path) = (&entry[..tab], &entry[tab + 1..]);
+        if !(mode.starts_with(b"H 100644 ") || mode.starts_with(b"H 100755 "))
+            || !mode.ends_with(b" 0")
+        {
+            return Err(dirty());
+        }
+        found += targets
+            .iter()
+            .filter(|target| target.as_os_str().as_bytes() == path)
+            .count();
+    }
+    let mut command = git(root);
+    command.args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ]);
+    let changes = operation::capture(command, d, 64 * 1024)?;
+    if !changes.status.success() || !changes.stderr.is_empty() {
+        return Err(unknown());
+    }
+    if changes.truncated || !changes.stdout.is_empty() || found != targets.len() {
+        return Err(dirty());
+    }
+    if revision(root, d)? != lineage.revision {
+        return Err(unknown());
+    }
+    Ok(lineage)
+}
+
+pub(crate) fn require_untagged(root: &Path, reference: &str, d: Deadline) -> Outcome {
+    let mut command = git(root);
+    command.args(["check-ref-format", reference]);
+    let refname = operation::capture(command, d, 8192)?;
+    if !refname.status.success() || refname.truncated {
+        return Err(Failed::new(
+            "version_tag_invalid",
+            "Use a valid preferred app release tag prefix in the studio policy.",
+        ));
+    }
+    let mut command = git(root);
+    command.args(["show-ref", "--verify", "--quiet", "--", reference]);
+    let presence = operation::capture(command, d, 8192)?;
+    match presence.status.code() {
+        Some(1) if !presence.truncated && presence.stderr.is_empty() => Ok(()),
+        Some(0) if !presence.truncated => Err(Failed::blocked(
+            "version_tag_exists",
+            "The requested version already has an exact local tag under studio policy. Do not move or replace it.",
+        )),
+        _ => Err(unknown()),
+    }
+}
+
 struct Walk<'a> {
     root: &'a Path,
     d: Deadline,

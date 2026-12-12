@@ -15,6 +15,18 @@ use std::{
 pub(crate) struct Args {
     #[command(flatten)]
     common: Common,
+    #[command(flatten)]
+    identity: IdentityArgs,
+    /// Show missing paths only (default).
+    #[arg(long, conflicts_with = "execute")]
+    plan: bool,
+    /// Create only missing files and directories, never replace an existing manifest.
+    #[arg(long)]
+    execute: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct IdentityArgs {
     /// Local app name; required for a new app.
     #[arg(long)]
     pub name: Option<String>,
@@ -27,12 +39,6 @@ pub(crate) struct Args {
     /// Enable an integration without inventing remote identifiers; repeat as needed.
     #[arg(long, value_enum)]
     pub integration: Vec<Service>,
-    /// Show missing paths only (default).
-    #[arg(long, conflicts_with = "execute")]
-    plan: bool,
-    /// Create only missing files and directories, never replace an existing manifest.
-    #[arg(long)]
-    execute: bool,
 }
 #[derive(Default, Serialize)]
 struct ResultFields {
@@ -41,13 +47,13 @@ struct ResultFields {
     created: Vec<&'static str>,
     next_action: &'static str,
 }
-fn unsafe_path() -> Failed {
+pub(crate) fn unsafe_path() -> Failed {
     Failed::new(
         "unsafe_path",
         "Use an owned canonical directory, no traversal, links, collisions, or group/world-writable paths.",
     )
 }
-fn safe_dir(path: &Path) -> Outcome {
+pub(crate) fn safe_dir(path: &Path) -> Outcome {
     let m = path.symlink_metadata()?;
     if !m.is_dir()
         || m.uid() != unsafe { libc::geteuid() }
@@ -68,7 +74,7 @@ fn write_new(path: &Path, contents: &str) -> Outcome {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
-const PATHS: [&str; 8] = [
+pub(crate) const PATHS: [&str; 8] = [
     "biner.toml",
     "PROJECT_CONTEXT.yaml",
     "docs",
@@ -78,69 +84,102 @@ const PATHS: [&str; 8] = [
     "app-store/metadata",
     "app-store/promotions",
 ];
+pub(crate) fn resolve(
+    common: &Common,
+    host: &crate::build::BuildHost,
+) -> Outcome<std::path::PathBuf> {
+    Ok(match common.project.as_deref() {
+        Some(path) => {
+            if path.components().any(|c| matches!(c, Component::ParentDir))
+                || path.as_os_str().is_empty()
+            {
+                return Err(unsafe_path());
+            }
+            let absolute = host.cwd.join(path);
+            if matches!(
+                absolute.extension().and_then(|s| s.to_str()),
+                Some("xcodeproj" | "xcworkspace")
+            ) {
+                safe_dir(&absolute)?;
+                config::build_scope(Some(&absolute), &host.cwd, &host.home)
+                    .map_err(|msg| Failed::new("invalid_project", msg))?
+                    .0
+            } else {
+                absolute
+            }
+        }
+        None => {
+            config::build_scope(None, &host.cwd, &host.home)
+                .map_err(|_| {
+                    Failed::blocked(
+                        "project_required",
+                        "Supply --project for a new directory under the studio.",
+                    )
+                })?
+                .0
+        }
+    })
+}
+
+pub(crate) fn preflight(root: &Path) -> Outcome<Vec<&'static str>> {
+    let mut missing = Vec::new();
+    let new = match root.symlink_metadata() {
+        Ok(_) => {
+            safe_dir(root)?;
+            false
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            safe_dir(root.parent().ok_or_else(unsafe_path)?)?;
+            true
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if new {
+        missing.push(".")
+    }
+    for (index, name) in PATHS.into_iter().enumerate() {
+        let path = root.join(name);
+        match path.symlink_metadata() {
+            Ok(_) => {
+                operation::owned_path(root, &path, index >= 2).map_err(|_| unsafe_path())?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(name),
+            Err(_) => return Err(unsafe_path()),
+        }
+    }
+    Ok(missing)
+}
+
+pub(crate) fn declarations(
+    root: &Path,
+    host: &crate::build::BuildHost,
+    args: &IdentityArgs,
+) -> Outcome<(InitialApp, Option<String>, String)> {
+    let (app, manifest) = config::initial_app(root, host, args)?;
+    let context = serde_yaml_ng::to_string(&serde_json::json!({
+        "project":app.name,"slug":app.slug,"bundle_id":app.bundle_id,"verification":{}
+    }))
+    .map_err(|_| unsafe_path())?;
+    Ok((app, manifest, context))
+}
+
+pub(crate) fn create(path: &Path, contents: Option<&str>) -> Outcome {
+    safe_dir(path.parent().ok_or_else(unsafe_path)?)?;
+    if let Some(text) = contents {
+        write_new(path, text)?;
+    } else {
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(args: Args) -> u8 {
     Report::<ResultFields>::perform("init", &args.common, |r, d| {
         let host = plan::host()?;
-        let root = match args.common.project.as_deref() {
-            Some(path) => {
-                if path.components().any(|c| matches!(c, Component::ParentDir))
-                    || path.as_os_str().is_empty()
-                {
-                    return Err(unsafe_path());
-                }
-                let absolute = host.cwd.join(path);
-                if absolute.is_dir()
-                    && matches!(
-                        absolute.extension().and_then(|s| s.to_str()),
-                        Some("xcodeproj" | "xcworkspace")
-                    )
-                {
-                    safe_dir(&absolute)?;
-                    config::build_scope(Some(&absolute), &host.cwd, &host.home)
-                        .map_err(|msg| Failed::new("invalid_project", msg))?
-                        .0
-                } else {
-                    absolute
-                }
-            }
-            None => {
-                config::build_scope(None, &host.cwd, &host.home)
-                    .map_err(|_| {
-                        Failed::blocked(
-                            "project_required",
-                            "Supply --project for a new directory under the studio.",
-                        )
-                    })?
-                    .0
-            }
-        };
+        let root = resolve(&args.common, &host)?;
         r.project_path = Some(crate::build::path_text(&root));
-        let new = match root.symlink_metadata() {
-            Ok(_) => {
-                safe_dir(&root)?;
-                false
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                safe_dir(root.parent().ok_or_else(unsafe_path)?)?;
-                true
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if new {
-            r.result.missing.push(".")
-        }
-        for (index, name) in PATHS.into_iter().enumerate() {
-            let path = root.join(name);
-            match path.symlink_metadata() {
-                Ok(_) => {
-                    operation::owned_path(&root, &path, index >= 2).map_err(|_| unsafe_path())?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => r.result.missing.push(name),
-                Err(_) => return Err(unsafe_path()),
-            }
-        }
-        let (app, manifest) = config::initial_app(&root, &host, &args)?;
-        let context=serde_yaml_ng::to_string(&serde_json::json!({"project":app.name,"slug":app.slug,"bundle_id":app.bundle_id,"verification":{}})).map_err(|_|unsafe_path())?;
+        r.result.missing = preflight(&root)?;
+        let (app, manifest, context) = declarations(&root, &host, &args.identity)?;
         r.result.planned_identity = Some(app);
         r.result.next_action =
             "Use OMP for native app code and verify provider bindings separately.";
@@ -158,12 +197,14 @@ pub(crate) fn run(args: Args) -> u8 {
                 } else {
                     root.join(name)
                 };
-                safe_dir(path.parent().ok_or_else(unsafe_path)?)?;
-                match name {
-                    "biner.toml" => write_new(&path, manifest.as_deref().ok_or_else(unsafe_path)?)?,
-                    "PROJECT_CONTEXT.yaml" => write_new(&path, &context)?,
-                    _ => fs::DirBuilder::new().mode(0o700).create(&path)?,
-                }
+                create(
+                    &path,
+                    match name {
+                        "biner.toml" => Some(manifest.as_deref().ok_or_else(unsafe_path)?),
+                        "PROJECT_CONTEXT.yaml" => Some(&context),
+                        _ => None,
+                    },
+                )?;
                 r.result.created.push(name);
                 r.result.missing.remove(0);
             }

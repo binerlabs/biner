@@ -129,6 +129,11 @@ pub(super) enum FileRole {
     App,
 }
 
+pub(super) fn typed_app(table: Table) -> Option<App> {
+    let file: AppFile = table.try_into().ok()?;
+    (file.schema_version == 1 && validate_app(&file.app)).then_some(file.app)
+}
+
 fn role(table: &Table) -> FileRole {
     match table.get("scope").and_then(Toml::as_str) {
         Some("studio") => FileRole::Studio,
@@ -217,6 +222,15 @@ pub(super) fn validate_table(
     home: Option<&Path>,
     table: Table,
 ) -> Result<(Pins, Toggles), &'static str> {
+    validate_proposal(root, home, table, &[])
+}
+
+pub(super) fn validate_proposal(
+    root: &Path,
+    home: Option<&Path>,
+    table: Table,
+    proposed_rules: &[&str],
+) -> Result<(Pins, Toggles), &'static str> {
     if !table.contains_key("schema_version") && !table.contains_key("scope") {
         let legacy: LegacyFile = table.try_into().map_err(|_| APP_INVALID)?;
         let pins = legacy_rules(root, "AGENTS.md")?
@@ -230,18 +244,7 @@ pub(super) fn validate_table(
     }
     let base = studio_root(root, home)
         .ok_or("App biner.toml requires an ancestor with a versioned studio biner.toml.")?;
-    let studio_table: Table =
-        toml::from_str(&read(&base.join(BINER_TOML)).map_err(|_| STUDIO_INVALID)?)
-            .map_err(|_| STUDIO_INVALID)?;
-    let local_text = match read_config(&base.join(LOCAL), true) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(
-                "Studio biner.local.toml is missing; restore the owner-private machine manifest.",
-            );
-        }
-        result => result.map_err(|_| LOCAL_INVALID)?,
-    };
-    let local_table: Table = toml::from_str(&local_text).map_err(|_| LOCAL_INVALID)?;
+    let (studio_table, local_table) = studio_tables(base)?;
     let rules = studio_table
         .get("studio")
         .and_then(Toml::as_table)
@@ -256,21 +259,17 @@ pub(super) fn validate_table(
             compare_legacy(&pins, &studio_table, &local_table, &table)?;
         }
     }
-    let studio: StudioFile = studio_table.try_into().map_err(|_| STUDIO_INVALID)?;
-    let local: LocalFile = local_table.try_into().map_err(|_| LOCAL_INVALID)?;
+    for text in proposed_rules {
+        if let Some(pins) = agents(text).ok_or(MARKDOWN_INVALID)? {
+            compare_legacy(&pins, &studio_table, &local_table, &table)?;
+        }
+    }
     let app: AppFile = table.try_into().map_err(|_| APP_INVALID)?;
-    let (StudioScope::Studio, LocalScope::Local, AppScope::App) =
-        (studio.scope, local.scope, app.scope);
+    let AppScope::App = app.scope;
     if app.schema_version != 1 || !validate_app(&app.app) {
         return Err(APP_INVALID);
     }
-    if studio.schema_version != 1 || !validate_policy(&studio.studio, root) {
-        return Err(STUDIO_INVALID);
-    }
-    if local.schema_version != 1 {
-        return Err(LOCAL_INVALID);
-    }
-    let studio = machine_config(studio.studio, local.machine, base, home)?;
+    let studio = decode_studio(base, home, Some(root), studio_table, local_table)?;
     Ok((
         Pins {
             studio,
@@ -280,13 +279,57 @@ pub(super) fn validate_table(
     ))
 }
 
-fn rules_path(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let path = Path::new(name);
-    if !relative(path)
-        || !path
+fn studio_tables(base: &Path) -> Result<(Table, Table), &'static str> {
+    let studio = toml::from_str(&read(&base.join(BINER_TOML)).map_err(|_| STUDIO_INVALID)?)
+        .map_err(|_| STUDIO_INVALID)?;
+    let local_text = match read_config(&base.join(LOCAL), true) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(
+                "Studio biner.local.toml is missing; restore the owner-private machine manifest.",
+            );
+        }
+        result => result.map_err(|_| LOCAL_INVALID)?,
+    };
+    let local = toml::from_str(&local_text).map_err(|_| LOCAL_INVALID)?;
+    Ok((studio, local))
+}
+
+fn decode_studio(
+    base: &Path,
+    home: Option<&Path>,
+    app: Option<&Path>,
+    studio: Table,
+    local: Table,
+) -> Result<Studio, &'static str> {
+    let studio: StudioFile = studio.try_into().map_err(|_| STUDIO_INVALID)?;
+    let local: LocalFile = local.try_into().map_err(|_| LOCAL_INVALID)?;
+    let (StudioScope::Studio, LocalScope::Local) = (studio.scope, local.scope);
+    if studio.schema_version != 1 || !validate_policy(&studio.studio, app) {
+        return Err(STUDIO_INVALID);
+    }
+    if local.schema_version != 1 {
+        return Err(LOCAL_INVALID);
+    }
+    machine_config(studio.studio, local.machine, base, home)
+}
+
+// Studio-only checks must not read a synthetic app or reconcile app-specific
+// YAML pins with an empty manifest. The actual app is validated separately.
+pub(super) fn studio_config(base: &Path, home: &Path) -> Result<Studio, &'static str> {
+    let (studio, local) = studio_tables(base)?;
+    decode_studio(base, Some(home), None, studio, local)
+}
+
+fn rules_name(path: &Path) -> bool {
+    relative(path)
+        && path
             .components()
             .any(|part| matches!(part, Component::Normal(_)))
-    {
+}
+
+fn rules_path(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = Path::new(name);
+    if !rules_name(path) {
         return Err(io::Error::other("invalid rules or workflow path"));
     }
     let mut path_from_root = root.to_owned();
@@ -389,7 +432,7 @@ fn optional(value: &Option<String>, check: impl Fn(&str) -> bool) -> bool {
     value.as_deref().is_none_or(check)
 }
 
-fn validate_policy(policy: &StudioPolicy, root: &Path) -> bool {
+fn validate_policy(policy: &StudioPolicy, root: Option<&Path>) -> bool {
     let StudioPolicy {
         rules_file,
         workflow_file,
@@ -418,12 +461,14 @@ fn validate_policy(policy: &StudioPolicy, root: &Path) -> bool {
         preferred_release_branch,
         preferred_release_tag_prefix,
     } = policy;
-    [rules_file, workflow_file]
+    [rules_file, workflow_file].into_iter().all(|p| {
+        optional(p, |s| match root {
+            Some(root) => rules_path(root, s).is_ok(),
+            None => rules_name(Path::new(s)),
+        })
+    }) && [domain, bundle_id_prefix, cloudflare_zone]
         .into_iter()
-        .all(|p| optional(p, |s| rules_path(root, s).is_ok()))
-        && [domain, bundle_id_prefix, cloudflare_zone]
-            .into_iter()
-            .all(|p| optional(p, bundle_id))
+        .all(|p| optional(p, bundle_id))
         && optional(apple_development_team, team_id)
         && optional(primary_research_storefront, |s| {
             s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase())
@@ -500,6 +545,8 @@ fn machine_config(
     }
     resolved(machine.app_secrets_backup_root)?;
     Ok(Studio {
+        rules_file: policy.rules_file,
+        preferred_release_tag_prefix: policy.preferred_release_tag_prefix,
         workflow_file: policy.workflow_file,
         domain: policy.domain,
         cloudflare_zone: policy.cloudflare_zone,

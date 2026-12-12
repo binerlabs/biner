@@ -1,4 +1,4 @@
-use super::{ResultFields, invalid, media};
+use super::{LocalError, ResultFields, invalid, local::entries, media, read_local};
 use crate::{
     config::{AutomationProject, Service},
     operation::{self, Deadline, Failed, Outcome},
@@ -18,8 +18,12 @@ use std::{
 // ASC 7.16.0 internal/cli/shared/app_store_localizations.go. The version-specific
 // supported-locales response is checked independently during discovery.
 const LOCALES: &str = "ar-SA bn-BD ca cs da de-DE el en-AU en-CA en-GB en-US es-ES es-MX fi fr-CA fr-FR gu-IN he hi hr hu id it ja kn-IN ko ml-IN mr-IN ms nl-NL no or-IN pa-IN pl pt-BR pt-PT ro ru sk sl-SI sv ta-IN te-IN th tr uk ur-PK vi zh-Hans zh-Hant";
-const STANDARD_EULA: &str = "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/";
-const DOCUMENT_LIMIT: u64 = 1024 * 1024;
+const LOCALE_ADVICE: &str = "Use a canonical ASC metadata locale (for example en-US, id or ja).";
+pub(super) const STANDARD_EULA: &str =
+    "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/";
+pub(super) const DOCUMENT_LIMIT: u64 = 1024 * 1024;
+pub(super) const INFO_DIR: &str = "app-store/metadata/app-info";
+pub(super) const VERSION_DIR: &str = "app-store/metadata/version";
 
 #[derive(Default, Serialize)]
 pub(super) struct Inventory {
@@ -135,9 +139,19 @@ pub(super) fn read(root: &Path, relative: &Path, limit: u64) -> Outcome<Vec<u8>>
     {
         return Err(invalid("Use a project-relative path without traversal."));
     }
-    let path = root.join(relative);
-    let meta = operation::owned_path(root, &path, false)?;
-    read_checked(&path, &meta, limit)
+    read_local(root, relative, limit).map_err(metadata_read_error)
+}
+
+fn metadata_read_error(error: LocalError) -> Failed {
+    match error {
+        LocalError::Limit => invalid("A metadata input exceeds its byte limit."),
+        LocalError::Changed => super::stale(),
+        LocalError::Timeout => Failed::new("timeout", "The operation deadline expired."),
+        LocalError::Missing | LocalError::Unavailable | LocalError::Unsafe => Failed::new(
+            "artifact_io",
+            "Check local artifact paths, ownership, permissions and free space.",
+        ),
+    }
 }
 
 fn read_checked(path: &Path, meta: &fs::Metadata, limit: u64) -> Outcome<Vec<u8>> {
@@ -203,48 +217,68 @@ impl Documents<'_> {
         {
             return Err(invalid("Metadata documents must be project-relative."));
         }
-        if matches!(self.root.join(relative).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        {
-            if required {
-                self.blockers
-                    .push(format!("Provide {}.", relative.display()));
+        let bytes = match read_local(self.root, relative, DOCUMENT_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(LocalError::Missing) => {
+                if required {
+                    self.blockers
+                        .push(format!("Provide {}.", relative.display()));
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        let bytes = read(self.root, relative, DOCUMENT_LIMIT)?;
+            Err(error) => return Err(metadata_read_error(error)),
+        };
         self.hashes.insert(relative.to_owned(), plan::hash(&bytes));
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| invalid(format!("Check the JSON fields in {}.", relative.display())))
     }
 
-    fn locales(&self, dir: &str) -> Outcome<BTreeSet<String>> {
-        let path = self.root.join(dir);
-        let mut result = BTreeSet::new();
-        if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(result);
+    fn locales(&self, dir: &str, deadline: Deadline) -> Outcome<BTreeSet<String>> {
+        let (locales, invalid_names) =
+            locale_files(self.root, dir, deadline).map_err(metadata_read_error)?;
+        if invalid_names {
+            return Err(invalid(LOCALE_ADVICE));
         }
-        operation::owned_path(self.root, &path, true)?;
-        for entry in fs::read_dir(path)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|s| s == "json") {
-                let locale = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                check_locale(locale)?;
-                result.insert(locale.to_string());
-            }
-        }
-        Ok(result)
+        Ok(locales)
     }
 }
 
-fn check_locale(locale: &str) -> Outcome {
+pub(super) fn locale_files(
+    root: &Path,
+    dir: &str,
+    deadline: Deadline,
+) -> Result<(BTreeSet<String>, bool), LocalError> {
+    let mut locales = BTreeSet::new();
+    let mut invalid = false;
+    let entries = match entries(root, Path::new(dir), deadline) {
+        Ok(entries) => entries,
+        Err(LocalError::Missing) => return Ok((locales, invalid)),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let name = Path::new(&entry.name);
+        if name
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            if let Some(locale) = name
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|locale| check_locale(locale).is_ok())
+            {
+                locales.insert(locale.to_owned());
+            } else {
+                invalid = true;
+            }
+        }
+    }
+    Ok((locales, invalid))
+}
+
+pub(super) fn check_locale(locale: &str) -> Outcome {
     if !LOCALES.split_ascii_whitespace().any(|s| s == locale) {
-        return Err(invalid(
-            "Use a canonical ASC metadata locale (for example en-US, id or ja).",
-        ));
+        return Err(invalid(LOCALE_ADVICE));
     }
     Ok(())
 }
@@ -332,12 +366,15 @@ fn fields(values: &Fields, required: &[&str], optional: &[&str]) -> Outcome {
     Ok(())
 }
 
-pub(super) fn localization(info: &Fields, version: &Fields, eula: &str) -> Outcome {
+pub(super) fn app_info(info: &Fields) -> Outcome {
     fields(
         info,
         &["name", "subtitle", "privacyPolicyUrl"],
         &["privacyChoicesUrl"],
-    )?;
+    )
+}
+
+pub(super) fn version_copy(version: &Fields, eula: &str) -> Outcome {
     fields(
         version,
         &[
@@ -354,7 +391,13 @@ pub(super) fn localization(info: &Fields, version: &Fields, eula: &str) -> Outco
             .as_str()
             .unwrap_or_default()
             .split_whitespace()
-            .any(|word| word.trim_matches(['(', ')', '.', ',', ';']) == eula)
+            .any(|word| {
+                word.trim_start_matches(['(', ')', '.', ',', ';'])
+                    .strip_prefix(eula)
+                    .is_some_and(|trailing| {
+                        trailing.trim_matches(['(', ')', '.', ',', ';']).is_empty()
+                    })
+            })
     {
         return Err(Failed::blocked(
             "metadata_eula_missing",
@@ -362,6 +405,36 @@ pub(super) fn localization(info: &Fields, version: &Fields, eula: &str) -> Outco
         ));
     }
     Ok(())
+}
+
+pub(super) fn localization(info: &Fields, version: &Fields, eula: &str) -> Outcome {
+    app_info(info)?;
+    version_copy(version, eula)
+}
+
+pub(super) fn select_locales(
+    declared: &[String],
+    info: &BTreeSet<String>,
+    versions: &BTreeSet<String>,
+) -> Outcome<BTreeSet<String>> {
+    let mut locales: BTreeSet<_> = declared.iter().cloned().collect();
+    if declared.len() != locales.len() {
+        return Err(invalid("Duplicate metadata locales."));
+    }
+    if locales.is_empty() {
+        locales.extend(info.union(versions).cloned());
+    }
+    for locale in &locales {
+        check_locale(locale)?;
+    }
+    Ok(locales)
+}
+
+pub(super) fn localization_paths(version: &str, locale: &str) -> [PathBuf; 2] {
+    [
+        PathBuf::from(format!("{INFO_DIR}/{locale}.json")),
+        PathBuf::from(format!("{VERSION_DIR}/{version}/{locale}.json")),
+    ]
 }
 
 fn review(bytes: &[u8]) -> Outcome<Fields> {
@@ -487,7 +560,7 @@ pub(super) fn collect(
             .push("Set release.version and release.build_number to the approved target.".into());
     }
     if selected_version.is_none() {
-        let versions = p.root.join("app-store/metadata/version");
+        let versions = p.root.join(VERSION_DIR);
         if versions.try_exists()? {
             operation::owned_path(&p.root, &versions, true)?;
             let mut candidates = BTreeSet::new();
@@ -550,32 +623,23 @@ pub(super) fn collect(
             docs.blockers
                 .push("Set metadata.review_file to the owner-only review JSON outside Git.".into());
         }
-        let info_dir = "app-store/metadata/app-info";
-        let info = docs.locales(info_dir)?;
+        let info = docs.locales(INFO_DIR, d)?;
         if let Some(version) = &selected_version {
             if !identifier(version) {
                 return Err(invalid("Invalid release version path."));
             }
-            let version_dir = format!("app-store/metadata/version/{version}");
-            let versions = docs.locales(&version_dir)?;
-            let mut locales: BTreeSet<_> = config.locales.iter().cloned().collect();
-            if config.locales.len() != locales.len() {
-                return Err(invalid("Duplicate metadata locales."));
-            }
-            if locales.is_empty() {
-                locales.extend(info.union(&versions).cloned());
-            }
+            let version_dir = format!("{VERSION_DIR}/{version}");
+            let versions = docs.locales(&version_dir, d)?;
+            let locales = select_locales(&config.locales, &info, &versions)?;
             if locales.is_empty() || !locales.contains(&inputs.primary) {
                 docs.blockers
                     .push("Provide both localization files for the primary locale.".into());
             }
             for locale in locales {
                 d.left()?;
-                check_locale(&locale)?;
-                let info =
-                    docs.document::<Fields>(Path::new(&format!("{info_dir}/{locale}.json")), true)?;
-                let version = docs
-                    .document::<Fields>(Path::new(&format!("{version_dir}/{locale}.json")), true)?;
+                let [info_path, version_path] = localization_paths(version, &locale);
+                let info = docs.document::<Fields>(&info_path, true)?;
+                let version = docs.document::<Fields>(&version_path, true)?;
                 if let (Some(info), Some(version)) = (info, version) {
                     if let Err(error) = localization(
                         &info,

@@ -8,8 +8,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
-    io,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     thread,
     time::Duration,
@@ -480,7 +481,7 @@ pub(crate) fn version_lock(
     )?)
 }
 
-fn key(parts: &[&str]) -> String {
+pub(crate) fn key(parts: &[&str]) -> String {
     let mut sha = Sha256::new();
     for value in parts {
         sha.update(value.as_bytes());
@@ -539,6 +540,7 @@ fn version_policy(
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     schema_version: u8,
     app: String,
@@ -554,6 +556,312 @@ struct State {
     item_started: Option<u64>,
     submission_started: Option<u64>,
     publication_started: Option<u64>,
+}
+
+pub(crate) struct IndexedUpload {
+    pub app: String,
+    pub identity: Identity,
+    pub digest: String,
+    pub unresolved: bool,
+    upload_unresolved: bool,
+}
+
+impl IndexedUpload {
+    pub(crate) fn matches_key(&self, filename: &str, archive_sha256: &str) -> bool {
+        filename.strip_suffix(".json").is_some_and(|name| {
+            name == key(&[
+                &self.app,
+                &self.identity.version,
+                &self.identity.build_number,
+                archive_sha256,
+                &self.digest,
+            ])
+        })
+    }
+}
+
+fn evidence_unverified() -> Failed {
+    Failed::blocked(
+        "version_release_evidence_unverified",
+        "The private release index contains unsafe or unverified records. Inspect the original archive and upload journal before changing local versions.",
+    )
+}
+
+fn sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn indexed_upload(bytes: &[u8]) -> Outcome<IndexedUpload> {
+    let state: State = serde_json::from_slice(bytes).map_err(|_| evidence_unverified())?;
+    let number = |s: &str| archive::valid_number(s) && crate::config::version(s).is_some();
+    if state.schema_version != 1
+        || !release_asc::identifier(&state.app)
+        || !state.app.bytes().all(|b| b.is_ascii_digit())
+        || !release_asc::identifier(&state.version)
+        || !release_asc::identifier(&state.identity.bundle_id)
+        || !number(&state.identity.version)
+        || !number(&state.identity.build_number)
+        || !sha256(&state.digest)
+        || state.upload_started.is_none()
+        || [
+            state.upload_started,
+            state.attachment_started,
+            state.draft_started,
+            state.item_started,
+            state.submission_started,
+            state.publication_started,
+        ]
+        .contains(&Some(0))
+        || [&state.upload_id, &state.build_id, &state.draft_id]
+            .into_iter()
+            .flatten()
+            .any(|id| !release_asc::identifier(id))
+        || state.build_id.is_some() && state.upload_id.is_none()
+        || state.draft_id.is_none()
+            && (state.item_started.is_some() || state.submission_started.is_some())
+        || state.build_id.is_none()
+            && (state.attachment_started.is_some()
+                || state.draft_started.is_some()
+                || state.draft_id.is_some()
+                || state.item_started.is_some()
+                || state.submission_started.is_some()
+                || state.publication_started.is_some())
+    {
+        return Err(evidence_unverified());
+    }
+    let upload_unresolved = state.build_id.is_none();
+    Ok(IndexedUpload {
+        app: state.app,
+        identity: state.identity,
+        digest: state.digest,
+        unresolved: upload_unresolved || state.draft_started.is_some() && state.draft_id.is_none(),
+        upload_unresolved,
+    })
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+pub(crate) struct LocalVersionEvidence {
+    index_sha256: String,
+}
+
+impl LocalVersionEvidence {
+    fn from_entries(entries: &BTreeMap<String, String>) -> Outcome<Self> {
+        Ok(Self {
+            index_sha256: crate::plan::digest(entries)?,
+        })
+    }
+}
+
+fn evidence_dir(path: &Path, device: u64) -> Outcome<Option<fs::Metadata>> {
+    match build::checked_directory(path, 0o077) {
+        Ok(m) if m.dev() == device => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(evidence_unverified()),
+    }
+}
+
+fn evidence_stamp(m: &fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+    (
+        m.dev(),
+        m.ino(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+/// Observe only private, local receipts. Absence of local evidence never
+/// proves the requested build is unused on the server.
+pub(crate) fn local_version_evidence(
+    host: &build::BuildHost,
+    root: &Path,
+    asc: Option<&str>,
+    identity: &Identity,
+    d: Deadline,
+) -> Outcome<LocalVersionEvidence> {
+    let unverified = evidence_unverified;
+    let Some(cache) = build::existing_cache(&host.home, root).map_err(|_| unverified())? else {
+        return LocalVersionEvidence::from_entries(&BTreeMap::new());
+    };
+    let device = cache.symlink_metadata().map_err(|_| unverified())?.dev();
+    let base = cache.join(archive::RELEASE_CACHE);
+    let store = base.join("reconcile");
+    let Some(base_meta) = evidence_dir(&base, device)? else {
+        return LocalVersionEvidence::from_entries(&BTreeMap::new());
+    };
+    let Some(store_meta) = evidence_dir(&store, device)? else {
+        return LocalVersionEvidence::from_entries(&BTreeMap::new());
+    };
+    let version = crate::config::version(&identity.version);
+    let build = crate::config::version(&identity.build_number);
+    let mut entries = BTreeMap::new();
+    let mut hashes = BTreeMap::new();
+    for (i, item) in fs::read_dir(&store).map_err(|_| unverified())?.enumerate() {
+        d.left()?;
+        if i == 10_000 {
+            return Err(unverified());
+        }
+        let item = item.map_err(|_| unverified())?;
+        let filename = item.file_name().into_string().map_err(|_| unverified())?;
+        let Some((stem, extension)) = filename.rsplit_once('.') else {
+            // A concurrent atomic journal replacement may have a temporary
+            // unindexed file. Do not base approval on that incomplete store.
+            return Err(unverified());
+        };
+        if !sha256(stem) || !matches!(extension, "json" | "lock") {
+            return Err(unverified());
+        }
+        let m = operation::owned_path(&store, &item.path(), false).map_err(|_| unverified())?;
+        if m.dev() != device || m.mode() & 0o077 != 0 {
+            return Err(unverified());
+        }
+        if extension == "lock" {
+            continue;
+        }
+        let bytes = build::read_label(&item.path(), 64 * 1024).map_err(|_| unverified())?;
+        if evidence_stamp(&m)
+            != evidence_stamp(&item.path().symlink_metadata().map_err(|_| unverified())?)
+        {
+            return Err(unverified());
+        }
+        let upload = indexed_upload(&bytes)?;
+        hashes.insert(format!("reconcile/{filename}"), crate::plan::hash(&bytes));
+        entries.insert(filename, (m, upload));
+    }
+    if evidence_dir(&store, device)?
+        .is_none_or(|m| evidence_stamp(&m) != evidence_stamp(&store_meta))
+    {
+        return Err(unverified());
+    }
+    if entries.is_empty() {
+        return LocalVersionEvidence::from_entries(&BTreeMap::new());
+    }
+
+    // Reconstruct all keys from private archive receipts. Filtering unverified
+    // journal identities could hide a matching upload whose journal was edited.
+    let wanted: BTreeSet<_> = entries
+        .values()
+        .map(|(_, upload)| upload.digest.as_str())
+        .collect();
+    let mut receipts = BTreeMap::<String, Vec<_>>::new();
+    for (i, item) in fs::read_dir(&base).map_err(|_| unverified())?.enumerate() {
+        d.left()?;
+        if i == 10_000 {
+            return Err(unverified());
+        }
+        let item = item.map_err(|_| unverified())?;
+        if !item.file_name().as_encoded_bytes().starts_with(b"attempt-") {
+            continue;
+        }
+        let attempt = item.path();
+        evidence_dir(&attempt, device)?.ok_or_else(unverified)?;
+        let path = attempt.join(archive::RECEIPT);
+        let m = match operation::owned_path(&attempt, &path, false) {
+            Ok(m) if m.dev() == device && m.mode() & 0o077 == 0 => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return Err(unverified()),
+        };
+        let bytes = build::read_label(&path, 64 * 1024).map_err(|_| unverified())?;
+        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_| unverified())?;
+        if evidence_stamp(&m) != evidence_stamp(&path.symlink_metadata().map_err(|_| unverified())?)
+        {
+            return Err(unverified());
+        }
+        let Some(ipa) = &receipt.ipa else {
+            continue;
+        };
+        if wanted.contains(ipa.sha256.as_str()) {
+            receipts.entry(ipa.sha256.clone()).or_default().push((
+                receipt,
+                path,
+                m,
+                crate::plan::hash(&bytes),
+            ));
+        }
+    }
+    let mut reused = false;
+    let mut unresolved = false;
+    let mut comparisons = 0;
+    for (filename, (journal_meta, upload)) in &entries {
+        d.left()?;
+        let mut binding = None;
+        for (receipt, path, meta, hash) in receipts.get(&upload.digest).into_iter().flatten() {
+            comparisons += 1;
+            if comparisons > 10_000 {
+                return Err(unverified());
+            }
+            if !upload.matches_key(filename, &receipt.archive_sha256) {
+                continue;
+            }
+            if !sha256(&receipt.archive_sha256)
+                || !receipt.matches_upload(&upload.identity, &upload.app)
+                || binding.is_some_and(|old| old != &receipt.binding)
+                || evidence_stamp(meta)
+                    != evidence_stamp(&path.symlink_metadata().map_err(|_| unverified())?)
+            {
+                return Err(unverified());
+            }
+            binding = Some(&receipt.binding);
+            let name = path
+                .strip_prefix(&base)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(unverified)?;
+            hashes.insert(name.to_owned(), hash.clone());
+        }
+        if binding.is_none()
+            || evidence_stamp(journal_meta)
+                != evidence_stamp(
+                    &store
+                        .join(filename)
+                        .symlink_metadata()
+                        .map_err(|_| unverified())?,
+                )
+        {
+            return Err(unverified());
+        }
+        let same_bundle = upload
+            .identity
+            .bundle_id
+            .eq_ignore_ascii_case(&identity.bundle_id);
+        let same_exact_pair = crate::config::version(&upload.identity.version) == version
+            && crate::config::version(&upload.identity.build_number) == build;
+        if asc.is_some_and(|id| id == upload.app) && upload.identity.bundle_id != identity.bundle_id
+            || same_bundle
+                && same_exact_pair
+                && (upload.identity.bundle_id != identity.bundle_id
+                    || asc.is_some_and(|id| id != upload.app))
+        {
+            return Err(unverified());
+        }
+        if same_bundle && same_exact_pair {
+            reused = true;
+            unresolved |= upload.upload_unresolved;
+        }
+    }
+    if evidence_dir(&base, device)?.is_none_or(|m| evidence_stamp(&m) != evidence_stamp(&base_meta))
+        || evidence_dir(&store, device)?
+            .is_none_or(|m| evidence_stamp(&m) != evidence_stamp(&store_meta))
+    {
+        return Err(unverified());
+    }
+    if !reused {
+        return LocalVersionEvidence::from_entries(&hashes);
+    }
+    Err(if unresolved {
+        Failed::blocked(
+            "version_upload_unresolved",
+            "An exact local upload intent has no verified ASC build. Reconcile the original upload before reusing this version and build.",
+        )
+    } else {
+        Failed::blocked(
+            "version_build_reused",
+            "The exact version and build already have verified local delivery evidence. Choose a different build.",
+        )
+    })
 }
 
 struct Journal {

@@ -1547,18 +1547,21 @@ case "$*" in
 esac
 "#).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let cli = Cli {
-            executable,
+        let cli = || Cli {
+            executable: executable.clone(),
             project: "projX",
             key: "sk_fixture".into(),
-            deadline: Deadline(Instant::now() + Duration::from_secs(5)),
+            deadline: Deadline(Instant::now() + Duration::from_secs(30)),
         };
-        assert_eq!(cli.get(&["projects", "list"]).unwrap(), json!({"items":[]}));
-        let denied = cli.get(&["apps", "list"]).unwrap_err();
+        assert_eq!(
+            cli().get(&["projects", "list"]).unwrap(),
+            json!({"items":[]})
+        );
+        let denied = cli().get(&["apps", "list"]).unwrap_err();
         assert_eq!(denied.code, "provider_access_denied");
         assert!(!denied.message.contains("sk_fixture"));
         assert_eq!(
-            cli.call(&["apps", "create"], true).unwrap_err().code,
+            cli().call(&["apps", "create"], true).unwrap_err().code,
             "revenuecat_rate_limited"
         );
         assert!(envelope(br#"{"schema_version":1,"data":{},"error":{}}"#).is_err());

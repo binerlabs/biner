@@ -866,12 +866,13 @@ fi
             executable,
             token: "secret-sentinel".into(),
         };
-        let d = Deadline(std::time::Instant::now() + Duration::from_secs(5));
+        // These independent process fixtures test scoping and redaction, not latency.
+        let deadline = || Deadline(std::time::Instant::now() + Duration::from_secs(30));
         let org = cli
             .call(
                 &target(),
                 &["org", "view", "studio", "--fresh", "--json"],
-                d,
+                deadline(),
             )
             .unwrap();
         assert_eq!(org["slug"], "studio");
@@ -879,7 +880,7 @@ fi
             .call(
                 &target(),
                 &["project", "view", "studio/reader", "--fresh", "--json"],
-                d,
+                deadline(),
             )
             .unwrap_err();
         assert_eq!(denied.code, "provider_access_denied");

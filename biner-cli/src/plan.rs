@@ -47,6 +47,8 @@ pub(crate) struct Spec {
     #[serde(default)]
     pub metadata: crate::metadata::Config,
     #[serde(default)]
+    pub localization: Option<crate::localization::Config>,
+    #[serde(default)]
     pub deploy: crate::deploy::Config,
     #[serde(default)]
     pub metrics: crate::metrics::Config,

@@ -143,6 +143,48 @@ fn automation_parser_rejects_invalid_scopes_before_effects() {
         &["status", "--service", "unknown"],
         &["qa", "--plan", "--candidate", "candidate.json"],
         &["init", "--timeout", "0"],
+        &["config", "migrate"],
+        &["config", "migrate", "--plan", "--execute"],
+        &["config", "validate", "--execute"],
+        &["version", "--show"],
+        &["version", "--project", ".", "--show", "--execute"],
+        &["version", "--project", ".", "--set", "1.2.0"],
+        &["version", "--project", ".", "--build", "42"],
+        &[
+            "version",
+            "--project",
+            ".",
+            "--set",
+            "1",
+            "--build",
+            "1",
+            "--show",
+        ],
+        &["localization", "audit", "--execute"],
+        &["qa", "--audit", "--plan"],
+        &["qa", "--audit", "--candidate", "candidate.json"],
+        &["aso", "--history", "--rankings"],
+        &["aso", "--history", "--track"],
+        &["aso", "--history", "--export", "example.json"],
+        &["aso", "--history", "--auth"],
+        &["clean", "--inventory", "--plan"],
+        &["clean", "--inventory", "--execute"],
+        &["clean", "--inventory", "--approve", "digest"],
+        &["clean", "--inventory", "--older-than-days", "30"],
+        &["portfolio", "--days", "91"],
+        &["portfolio", "--service", "cloudkit"],
+        &[
+            "scaffold",
+            "--template-version",
+            "1",
+            "--deployment-target",
+            "17",
+            "--marketing-version",
+            "1",
+            "--build",
+            "1",
+            "--no-integrations",
+        ],
         &["metadata", "--timeout", "3601"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_biner"))
@@ -183,8 +225,10 @@ fn studio() -> tempfile::TempDir {
     temp
 }
 fn run(root: &Path, cmd: &str, args: &[&str], code: i32) -> Value {
+    let (subcommand, flags) = args.split_at(usize::from(matches!(cmd, "config" | "localization")));
     let out = Command::new(env!("CARGO_BIN_EXE_biner"))
         .arg(cmd)
+        .args(subcommand)
         .arg("--project")
         .arg(root.canonicalize().unwrap_or_else(|_| {
             root.parent()
@@ -193,7 +237,7 @@ fn run(root: &Path, cmd: &str, args: &[&str], code: i32) -> Value {
                 .unwrap()
                 .join(root.file_name().unwrap())
         }))
-        .args(args)
+        .args(flags)
         .arg("--json")
         .output()
         .unwrap();
@@ -221,6 +265,457 @@ fn init(root: &Path, mode: &str, code: i32) -> Value {
         code,
     )
 }
+#[test]
+fn scaffold_resumes_exact_bytes_and_refuses_template_changes() {
+    let t = studio();
+    let root = t.path().join("App");
+    let invoke = |mode, code| {
+        run(
+            &root,
+            "scaffold",
+            &[
+                "--name",
+                "Paper Trail",
+                "--slug",
+                "paper-trail",
+                "--bundle-id",
+                "org.example.paper-trail",
+                "--template-version",
+                "1",
+                "--deployment-target",
+                "17.0",
+                "--marketing-version",
+                "1.1.0",
+                "--build",
+                "41",
+                "--integration",
+                "posthog",
+                "--astro",
+                mode,
+            ],
+            code,
+        )
+    };
+    assert_eq!(
+        invoke("--execute", 3)["failure"]["code"],
+        "workflow_source_missing"
+    );
+    assert!(!root.exists());
+    fs::write(
+        t.path().join("AGENTS.md"),
+        "```yaml\napp:\n  name: Wrong\n```\n",
+    )
+    .unwrap();
+    fs::write(t.path().join("indiehacker.md"), "Approved workflow\n").unwrap();
+    invoke("--execute", 1);
+    assert!(!root.exists());
+    fs::write(t.path().join("AGENTS.md"), "Approved rules\n").unwrap();
+    let planned = invoke("--plan", 0);
+    assert!(!root.exists());
+    let first = invoke("--execute", 0);
+    assert_eq!(first["result"]["sha256"], planned["result"]["sha256"]);
+    assert_eq!(first["result"]["created"][1], "biner.scaffold.json");
+    let protocol = root.join("Sources/Integrations/PostHogEventRecording.swift");
+    assert!(protocol.is_file());
+    assert!(
+        !root
+            .join("Sources/Integrations/SentryErrorRecording.swift")
+            .exists()
+    );
+    assert!(
+        !fs::read_to_string(root.join("biner.toml"))
+            .unwrap()
+            .contains("posthog_project_id")
+    );
+    assert!(!root.join("website/package-lock.json").exists());
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &fs::read_to_string(root.join("website/package.json")).unwrap()
+        )
+        .unwrap()["dependencies"]["astro"],
+        "7.5.0"
+    );
+    assert_eq!(
+        invoke("--execute", 0)["result"]["created"],
+        serde_json::json!([])
+    );
+    fs::remove_file(&protocol).unwrap();
+    let extra = root.join("Sources/App/Owner.swift");
+    fs::write(&extra, "struct Owner {}").unwrap();
+    invoke("--execute", 1);
+    assert!(!protocol.exists());
+    fs::remove_file(extra).unwrap();
+    assert_eq!(
+        invoke("--execute", 0)["result"]["created"],
+        serde_json::json!(["Sources/Integrations/PostHogEventRecording.swift"])
+    );
+    fs::remove_file(&protocol).unwrap();
+    fs::write(root.join("website/src/pages/index.astro"), "owner edit").unwrap();
+    invoke("--execute", 1);
+    assert!(!protocol.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("website/src/pages/index.astro")).unwrap(),
+        "owner edit"
+    );
+}
+
+#[test]
+fn scaffold_rejects_ambiguous_destinations_and_workflow_before_writing() {
+    let t = studio();
+    fs::write(t.path().join("AGENTS.md"), "Rules\n").unwrap();
+    fs::write(t.path().join("indiehacker.md"), "Workflow\n").unwrap();
+    let reject = |dir: &str| {
+        let root = t.path().join(dir);
+        run(
+            &root,
+            "scaffold",
+            &[
+                "--name",
+                "Paper Trail",
+                "--slug",
+                "paper-trail",
+                "--bundle-id",
+                "org.example.paper-trail",
+                "--template-version",
+                "1",
+                "--deployment-target",
+                "17.0",
+                "--marketing-version",
+                "1",
+                "--build",
+                "1",
+                "--no-integrations",
+                "--execute",
+            ],
+            1,
+        );
+        assert!(!root.exists());
+    };
+    for path in ["App.xcodeproj", "App.xcworkspace"] {
+        reject(path);
+        fs::create_dir(t.path().join(path)).unwrap();
+        reject(&format!("{path}/Nested"));
+    }
+    fs::create_dir(t.path().join("Sources")).unwrap();
+    fs::write(t.path().join("Sources/Rules.md"), "Private policy").unwrap();
+    fs::write(
+        t.path().join("biner.toml"),
+        format!("{STUDIO}rules_file='Sources/Rules.md'\n"),
+    )
+    .unwrap();
+    reject("App");
+    fs::write(
+        t.path().join("biner.toml"),
+        format!("{STUDIO}rules_file='Rules.md'\nworkflow_file='AGENTS.md'\n"),
+    )
+    .unwrap();
+    fs::write(t.path().join("Rules.md"), "Rules\n").unwrap();
+    fs::write(
+        t.path().join("AGENTS.md"),
+        "```yaml\napp:\n  name: Wrong\n```\n",
+    )
+    .unwrap();
+    reject("App");
+}
+
+#[test]
+fn scaffold_preflights_init_and_native_collisions() {
+    let t = studio();
+    fs::write(t.path().join("AGENTS.md"), "Rules\n").unwrap();
+    fs::write(t.path().join("indiehacker.md"), "Workflow\n").unwrap();
+    let root = t.path().join("App");
+    let invoke = |name, template, code| {
+        run(
+            &root,
+            "scaffold",
+            &[
+                "--name",
+                name,
+                "--slug",
+                "paper-trail",
+                "--bundle-id",
+                "org.example.paper-trail",
+                "--template-version",
+                template,
+                "--deployment-target",
+                "17.0",
+                "--marketing-version",
+                "1.1.0",
+                "--build",
+                "41",
+                "--integration",
+                "asc",
+                "--execute",
+            ],
+            code,
+        )
+    };
+    for name in ["$(INJECT)", "../App", ".App"] {
+        invoke(name, "1", 1);
+    }
+    invoke("Paper Trail", "2", 1);
+    assert!(!root.exists());
+    init(&root, "--execute", 0);
+    invoke("Other", "1", 3);
+    for path in ["Other.xcodeproj", "Sources", "Tests", "Config"] {
+        fs::create_dir(root.join(path)).unwrap();
+        invoke("Paper Trail", "1", 1);
+        fs::remove_dir(root.join(path)).unwrap();
+    }
+    symlink(t.path(), root.join("UITests")).unwrap();
+    invoke("Paper Trail", "1", 1);
+    fs::remove_file(root.join("UITests")).unwrap();
+    fs::hard_link(t.path().join("AGENTS.md"), root.join("AGENTS.md")).unwrap();
+    invoke("Paper Trail", "1", 3);
+    fs::remove_file(root.join("AGENTS.md")).unwrap();
+    assert!(!root.join("biner.scaffold.json").exists());
+    assert!(!root.join("project.yml").exists());
+    invoke("Paper Trail", "1", 0);
+    assert!(!root.join("website").exists());
+    assert!(!root.join("Sources/Integrations").exists());
+    fs::write(root.join("biner.scaffold.json"), "{}").unwrap();
+    invoke("Paper Trail", "1", 1);
+}
+
+#[test]
+fn scaffold_checks_inferred_integrations_before_creating_provenance() {
+    let t = studio();
+    fs::write(t.path().join("AGENTS.md"), "Approved rules\n").unwrap();
+    fs::write(t.path().join("indiehacker.md"), "Approved workflow\n").unwrap();
+    let root = t.path().join("app");
+    init(&root, "--execute", 0);
+    let path = root.join("biner.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        original.replace("[app]", "[app]\nposthog_project_id='22'"),
+    )
+    .unwrap();
+    run(
+        &root,
+        "scaffold",
+        &[
+            "--name",
+            "Paper Trail",
+            "--slug",
+            "paper-trail",
+            "--bundle-id",
+            "org.example.paper-trail",
+            "--template-version",
+            "1",
+            "--deployment-target",
+            "17.0",
+            "--marketing-version",
+            "1",
+            "--build",
+            "1",
+            "--integration",
+            "asc",
+            "--execute",
+        ],
+        1,
+    );
+    assert!(!root.join("biner.scaffold.json").exists());
+    assert!(!root.join("Sources").exists());
+}
+
+#[test]
+fn config_inspection_is_scoped_redacted_and_never_bootstraps() {
+    let t = studio();
+    let root = t.path().join("App");
+    let local = t.path().join("biner.local.toml");
+    fs::write(&local,"schema_version=1\nscope='local'\n[machine]\nprimary_simulator_udid='12345678-ABCD-4321-ABCD-123456781234'\nshared_env_file='PRIVATE_SENTINEL'\n").unwrap();
+    let policy = run(t.path(), "config", &["show"], 0);
+    assert!(
+        policy["result"]["scopes"]["machine"]["primary_simulator_present"]
+            .as_bool()
+            .unwrap()
+    );
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("PROJECT_CONTEXT.yaml"), "project: Paper Trail\n").unwrap();
+    run(&root, "config", &["validate"], 3);
+    assert!(!root.join("biner.toml").exists());
+    init(&root, "--execute", 0);
+    let file = root.join("biner.toml");
+    let mut original = fs::read_to_string(&file).unwrap();
+    original = original.replace(
+        "[app]",
+        "[app]\npublic_contact_email='PRIVATE_SENTINEL@example.org'",
+    );
+    fs::write(&file, &original).unwrap();
+    let shown = run(&root, "config", &["show"], 0);
+    assert_eq!(shown["result"]["scopes"]["app"]["name"], "Paper Trail");
+    let plan = run(&root, "config", &["migrate", "--plan"], 0);
+    assert_eq!(plan["result"]["changes"], serde_json::json!([]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let text = Command::new(env!("CARGO_BIN_EXE_biner"))
+        .args(["config", "show", "--project"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    for output in [
+        policy.to_string(),
+        shown.to_string(),
+        plan.to_string(),
+        String::from_utf8(text.stdout).unwrap(),
+    ] {
+        for private in ["PRIVATE_SENTINEL", "12345678-ABCD", root.to_str().unwrap()] {
+            assert!(!output.contains(private));
+        }
+    }
+    for invalid in [
+        "schema_version=2\nscope='app'",
+        "schema_version=1\nscope='app'\nscope='app'",
+        "scope='app'\nschema_version=1\n[app]\nunknown='PRIVATE_SENTINEL'",
+        "schema_version=1\nscope='app'\n[app]\nname='Wrong'",
+    ] {
+        fs::write(&file, invalid).unwrap();
+        assert!(
+            !run(&root, "config", &["validate"], 1)
+                .to_string()
+                .contains("PRIVATE_SENTINEL")
+        );
+    }
+    fs::write(&file, "schema_version=1\nscope='app'").unwrap();
+    let blocked = run(&root, "config", &["validate"], 3);
+    assert!(
+        blocked["result"]["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("app.bundle_id"))
+    );
+    fs::write(&file, &original).unwrap();
+    fs::remove_file(local).unwrap();
+    run(&root, "config", &["show"], 3);
+}
+
+#[test]
+fn config_checks_only_the_selected_studio_and_validates_context_identity() {
+    let t = studio();
+    let other = t.path().join(".biner-policy-check");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        other.join("AGENTS.md"),
+        "```yaml\napp:\n  name: Unrelated\n```\n",
+    )
+    .unwrap();
+    run(t.path(), "config", &["validate"], 0);
+    let app = t.path().join("App");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("biner.toml"), "schema_version=1\nscope='app'\n").unwrap();
+    fs::write(
+        app.join("PROJECT_CONTEXT.yaml"),
+        "project: Paper\nslug: /PRIVATE_SENTINEL\nbundle_id: org.example.paper\n",
+    )
+    .unwrap();
+    let output = run(&app, "config", &["show"], 1);
+    assert!(!output.to_string().contains("PRIVATE_SENTINEL"));
+}
+
+#[test]
+fn read_only_commands_reject_explicit_project_aliases() {
+    let t = studio();
+    let app = t.path().join("App");
+    init(&app, "--execute", 0);
+    let alias = t.path().join("Alias");
+    symlink(&app, &alias).unwrap();
+    for args in [
+        &["config", "validate"][..],
+        &["localization", "audit"],
+        &["qa", "--audit"],
+        &["version", "--show"],
+        &["clean", "--inventory"],
+        &["clean", "--plan"],
+        &["portfolio"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_biner"))
+            .args(args)
+            .arg("--project")
+            .arg(&alias)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{doc}");
+        assert_eq!(doc["failure"]["code"], "invalid_project", "{doc}");
+    }
+}
+
+#[test]
+fn studio_operations_refuse_shared_policy_inodes() {
+    let t = studio();
+    for file in ["biner.toml", "biner.local.toml"] {
+        let alias = t.path().join("other.toml");
+        fs::hard_link(t.path().join(file), &alias).unwrap();
+        let report = run(t.path(), "portfolio", &[], 1);
+        assert_eq!(report["failure"]["code"], "invalid_project");
+        fs::remove_file(alias).unwrap();
+    }
+}
+
+#[test]
+fn migration_blocks_native_conflicts_introduced_by_studio_policy() {
+    let t = studio();
+    fs::write(
+        t.path().join("biner.toml"),
+        format!("{STUDIO}apple_development_team='ABCDEFGHIJ'\n"),
+    )
+    .unwrap();
+    let root = t.path().join("App");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("biner.toml");
+    let original = "[integrations]\nsentry=false\n";
+    fs::write(&file, original).unwrap();
+    fs::write(root.join("project.yml"), "name: App\ntargets:\n  App:\n    type: application\n    platform: iOS\n    settings:\n      base:\n        DEVELOPMENT_TEAM: ZYXWVUTSRQ\n").unwrap();
+    let doc = run(&root, "config", &["migrate", "--plan"], 3);
+    assert_eq!(doc["failure"]["code"], "migration_conflict");
+    assert_eq!(doc["result"]["changes"], serde_json::json!([]));
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[test]
+fn config_migration_preserves_legacy_content_and_blocks_lost_pins() {
+    let t = studio();
+    let root = t.path().join("app");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("biner.toml");
+    fs::write(&file, "# no scope evidence\n").unwrap();
+    assert_eq!(
+        run(&root, "config", &["migrate", "--plan"], 3)["failure"]["code"],
+        "migration_scope_ambiguous"
+    );
+    let original = "# retain\n[integrations]\nsentry=false\n";
+    fs::write(&file, original).unwrap();
+    let plan = run(&root, "config", &["migrate", "--plan"], 0);
+    assert_eq!(plan["result"]["changes"][0]["after"], 1);
+    assert_eq!(plan["result"]["changes"][1]["after"], "app");
+    fs::write(
+        root.join("AGENTS.md"),
+        "```yaml\napp:\n  bundle_id: org.example.legacy\n```\n",
+    )
+    .unwrap();
+    run(&root, "config", &["migrate", "--plan"], 3);
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[test]
+fn independent_local_checks_do_not_materialize_missing_app_inputs() {
+    let t = studio();
+    let root = t.path().join("app");
+    init(&root, "--execute", 0);
+    let before = fs::read(root.join("biner.toml")).unwrap();
+    let audit = run(&root, "localization", &["audit"], 3);
+    assert_eq!(audit["failure"]["code"], "localization_missing");
+    let qa = run(&root, "qa", &["--audit"], 3);
+    assert_eq!(qa["failure"]["code"], "qa_audit_missing");
+    assert_eq!(qa["result"]["built"], false);
+    assert_eq!(fs::read(root.join("biner.toml")).unwrap(), before);
+    assert!(!root.join("biner.automation.toml").exists());
+    assert!(!root.join("project.yml").exists());
+    assert!(!root.join(".git").exists());
+}
+
 #[test]
 fn init_plans_without_writes_then_is_idempotent() {
     let t = studio();

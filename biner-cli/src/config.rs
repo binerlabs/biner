@@ -14,12 +14,15 @@ use std::{
 mod automation_config;
 #[path = "build_selection.rs"]
 mod build_selection;
+#[path = "config_command.rs"]
+pub(crate) mod command;
 #[path = "config_manifest.rs"]
 mod manifest;
 pub(crate) use automation_config::*;
 pub(crate) use build_selection::{
-    BuildSelection, BundleKind, DistributionSelection, TestKind, TestSelection, build_scope,
-    resolve_build, resolve_distribution, resolve_simulator, resolve_tests,
+    BuildSelection, BundleKind, DistributionSelection, PackageRequirement, ReleaseInputs,
+    ReleasePackage, TestKind, TestSelection, build_scope, release_inputs, resolve_build,
+    resolve_distribution, resolve_simulator, resolve_tests,
 };
 
 const LIMIT: u64 = 1024 * 1024;
@@ -87,7 +90,11 @@ struct Pins {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Studio {
-    workflow_file: Option<String>,
+    #[serde(skip)]
+    pub preferred_release_tag_prefix: Option<String>,
+    #[serde(skip)]
+    pub rules_file: Option<String>,
+    pub workflow_file: Option<String>,
     pub sentry_org: Option<String>,
     #[serde(skip)]
     pub domain: Option<String>,
@@ -530,7 +537,7 @@ fn declared(root: &Path, value: &str) -> io::Result<PathBuf> {
     within(root, &root.join(path))
 }
 
-fn read(path: &Path) -> io::Result<String> {
+pub(crate) fn read(path: &Path) -> io::Result<String> {
     read_config(path, false)
 }
 
@@ -709,7 +716,7 @@ fn selector(s: &str) -> bool {
     s.split_once('/')
         .is_some_and(|(a, b)| literal(a) && literal(b))
 }
-fn display_name(s: &str) -> bool {
+pub(crate) fn display_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 120
         && s.bytes()

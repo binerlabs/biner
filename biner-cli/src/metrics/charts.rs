@@ -1,7 +1,7 @@
 //! rc v1.0.1 internal/{cli,api}/charts.go passes each --filter key=value as a
 //! query parameter (first '=' only). The REST v2 charts-and-metrics schema
 //! defines `filters` as JSON; using --filter app=... alone is not equivalent.
-use super::{Amount, DAY, Metric, Window, empty, invalid, scope};
+use super::{Amount, Collection, DAY, Metric, Window, empty, invalid, scope};
 use crate::{
     config::AutomationProject,
     operation::{self, Deadline, Failed, Outcome},
@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(super) const PORTFOLIO_CHARTS: &[&str] = &["trials", "trials_new", "actives", "revenue"];
 const CHARTS: [&str; 7] = [
     "trials",
     "trials_new",
@@ -31,11 +32,27 @@ pub(super) fn collect(
     w: &Window,
     d: Deadline,
     cli_session: bool,
+    collection: Collection,
 ) -> Outcome<Vec<Metric>> {
     let bound = revenuecat::binding(p, d, cli_session)?;
+    Ok(read_charts(collection, bound.app, w, |args| {
+        bound.chart(args)
+    }))
+}
+
+fn read_charts(
+    collection: Collection,
+    app: &str,
+    w: &Window,
+    mut read: impl FnMut(&[&str]) -> Outcome<Value>,
+) -> Vec<Metric> {
+    let charts = match collection {
+        Collection::App => &CHARTS,
+        Collection::Portfolio => PORTFOLIO_CHARTS,
+    };
     let mut metrics = vec![];
-    for chart in CHARTS {
-        let result = query(chart, bound.app, w, |args| bound.chart(args));
+    for &chart in charts {
+        let result = query(chart, app, w, &mut read);
         match result {
             Ok(mut points) => metrics.append(&mut points),
             Err(e) => metrics.push(
@@ -53,7 +70,7 @@ pub(super) fn collect(
             ),
         }
     }
-    Ok(metrics)
+    metrics
 }
 
 fn unsupported() -> Failed {
@@ -155,11 +172,18 @@ fn query(
 const SCALE: i128 = 100_000_000;
 fn fixed(v: &Value) -> Outcome<i128> {
     let s = v.as_number().ok_or_else(invalid)?.to_string();
-    let unsigned = s.strip_prefix('-').unwrap_or(&s);
+    parse_fixed(&s, Some(15))
+}
+
+pub(super) fn parse_fixed(s: &str, max_digits: Option<usize>) -> Outcome<i128> {
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if fraction.len() > 8
-        || whole.len() + fraction.trim_end_matches('0').len() > 15
+        || max_digits.is_some_and(|max| whole.len() + fraction.trim_end_matches('0').len() > max)
+        || whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
         || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || unsigned.ends_with('.')
     {
         return Err(invalid());
     }
@@ -169,13 +193,21 @@ fn fixed(v: &Value) -> Outcome<i128> {
     } else {
         fraction.parse::<i128>().map_err(|_| invalid())? * 10_i128.pow(8 - fraction.len() as u32)
     };
-    Ok((major * SCALE + minor) * if s.starts_with('-') { -1 } else { 1 })
+    let total = if s.starts_with('-') {
+        (-major)
+            .checked_mul(SCALE)
+            .and_then(|v| v.checked_sub(minor))
+    } else {
+        major.checked_mul(SCALE).and_then(|v| v.checked_add(minor))
+    };
+    total.ok_or_else(invalid)
 }
 
-fn decimal(total: i128) -> String {
-    let abs = total.abs();
+pub(super) fn decimal(total: i128) -> String {
+    let abs = total.unsigned_abs();
+    let scale = SCALE as u128;
     let sign = if total < 0 { "-" } else { "" };
-    format!("{sign}{}.{:08}", abs / SCALE, abs % SCALE)
+    format!("{sign}{}.{:08}", abs / scale, abs % scale)
         .trim_end_matches('0')
         .trim_end_matches('.')
         .into()
@@ -185,15 +217,17 @@ struct Series<'a> {
     measures: &'a [Value],
     rows: BTreeMap<(u64, usize), Option<&'a Value>>,
     computed: Option<u64>,
+    computed_at_unix_ms: Option<u64>,
 }
 
 impl<'a> Series<'a> {
     fn read(data: &'a Value, w: &Window) -> Outcome<Self> {
         let measures = data["measures"].as_array().ok_or_else(unsupported)?;
-        let computed = match &data["last_computed_at"] {
+        let computed_at_unix_ms = match &data["last_computed_at"] {
             Value::Null => None,
-            v => Some(v.as_u64().ok_or_else(invalid)? / 1000),
+            v => Some(v.as_u64().ok_or_else(invalid)?),
         };
+        let computed = computed_at_unix_ms.map(|ms| ms / 1000);
         if computed.is_some_and(|t| t > operation::now().saturating_add(300)) {
             return Err(invalid());
         }
@@ -224,6 +258,7 @@ impl<'a> Series<'a> {
             measures,
             rows,
             computed,
+            computed_at_unix_ms,
         })
     }
 
@@ -321,6 +356,7 @@ fn parse(chart: &'static str, data: &Value, w: &Window) -> Outcome<Vec<Metric>> 
             };
             let mut metric = Metric::new(name, definition, unit, DELAY);
             metric.computed_at_unix = series.computed;
+            metric.computed_at_unix_ms = series.computed_at_unix_ms;
             metric.currency = currency;
             let result = series.total(w, &mut metric, labels, denominator);
             metrics.push(metric.finish(result));
@@ -413,6 +449,40 @@ mod tests {
 
     fn point(day: u64, measure: u32, value: u32) -> Value {
         json!({"cohort":day,"incomplete":false,"measure":measure,"value":value})
+    }
+
+    #[test]
+    fn portfolio_does_not_request_paid_start_or_cohort_charts() {
+        let w = Window::new(1_709_251_200, 1).unwrap();
+        for (collection, expected) in [
+            (
+                Collection::App,
+                &[
+                    "trials",
+                    "trials_new",
+                    "actives",
+                    "actives_new",
+                    "revenue",
+                    "trial_conversion_rate",
+                    "conversion_to_paying",
+                ][..],
+            ),
+            (
+                Collection::Portfolio,
+                &["trials", "trials_new", "actives", "revenue"][..],
+            ),
+        ] {
+            let mut requested = Vec::new();
+            read_charts(collection, "app_x", &w, |args| {
+                assert_eq!(args[..2], ["charts", "options"]);
+                requested.push(args[2].to_owned());
+                Err(Failed::blocked(
+                    "provider_access_denied",
+                    "Check chart access.",
+                ))
+            });
+            assert_eq!(requested, expected);
+        }
     }
 
     #[test]

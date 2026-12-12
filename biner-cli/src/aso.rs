@@ -1,4 +1,6 @@
-//! OpenASO research and separately approved, add-only tracking.
+//! OpenASO research, local ranking history and separately approved tracking.
+mod evidence;
+mod history;
 mod mcp;
 mod research;
 #[cfg(test)]
@@ -39,6 +41,9 @@ pub(crate) struct Args {
     /// Include up to 25 ranked apps per keyword, beyond the top-five preview.
     #[arg(long, conflicts_with = "track")]
     rankings: bool,
+    /// Compare saved ranking observations locally; never contact OpenASO.
+    #[arg(long, conflicts_with_all = ["rankings", "export", "track", "plan", "auth", "execute", "approve"])]
+    history: bool,
     /// Export research to a new, private JSON file; never overwrite.
     #[arg(long, value_name = "PATH", conflicts_with = "track")]
     export: Option<PathBuf>,
@@ -70,6 +75,10 @@ struct ResultFields {
     blockers: Vec<String>,
     reused: bool,
     research: Option<research::Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<Vec<history::Row>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<bool>,
 }
 
 type AsoReport = Report<ResultFields>;
@@ -129,6 +138,9 @@ fn perform(
         Some(csv) => terms(csv.split(','))?,
         None => terms(p.spec.aso.keywords.iter().map(String::as_str))?,
     };
+    if args.history {
+        return history::show(host, p, d, r);
+    }
     if p.disabled(Service::OpenAso) {
         return Err(Failed::blocked(
             "openaso_disabled",
@@ -230,7 +242,14 @@ fn terms<'a>(input: impl Iterator<Item = &'a str>) -> Outcome<Vec<String>> {
 }
 
 fn live_id(s: &str) -> bool {
-    (6..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    (6..=32).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn bundle_id(s: &str) -> bool {
+    s.len() <= 255
+        && s.contains('.')
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 fn placeholder(s: &str) -> bool {
