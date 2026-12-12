@@ -1,10 +1,51 @@
-# Biner Labs CLI 0.9.0
+# Biner Labs CLI 0.10.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
 `biner doctor` is a synchronous diagnostic for macOS, native iOS projects, and their attached Astro sites. In project mode, it creates a missing `biner.toml` and makes no other changes to the project. It reports observed readiness without installing dependencies, opening Xcode, booting a simulator, building, or deploying anything.
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
+
+## Local capability revision 2 (unreleased)
+
+`--version` identifies the package, not a published release. This checkout targets 0.10.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+
+```sh
+BIN="$PWD/target/release/biner"  # from biner-cli after the local build
+"$BIN" guide --project "$APP" --step 07 --compact --json
+"$BIN" guide --project "$APP" --command setup --json
+"$BIN" config validate --project "$APP" --json --compact --profile
+"$BIN" profile --last --json
+"$BIN" profile --command setup --days 7 --json
+"$BIN" profile --compare "$FIRST_ID" "$SECOND_ID" --json
+```
+
+Guide reads only the selected root's policy and playbook at the applicable studio-relative names (default `AGENTS.md`, `indiehacker.md`). It reindexes versioned v23 sections on each request. Without `--compact`, a selected step includes its full text. Command lookup and compact mode show dependencies, gates, section ranges and content hashes. Read all applicable shared sections and the complete step. Missing, ambiguous or incompatible markers block extraction: read the indicated local sources directly. No master fallback, template sync or project-context dump. The compiled command map is not authority to change a project's policy.
+
+Use `--json --compact` only for commands in `compact_commands`. The v1 `format: compact` projection includes an execution ID, actual exit code, status, blocking decisions and service/stage outcomes, not full evidence or approval digests. With `--full-report "$PRIVATE_DIR/new.json"` the same invocation also retains the ordinary JSON in a new 0600 file under an existing canonical, owner-only local directory. Keep it outside repositories and delete it when no longer needed. Check `full_report_error`; never replay a write to recover output. For exact changes, diagnostics, approvals and release evidence use full JSON.
+
+`--profile` opts into local counters only. The effective account's `~/Library/Caches/biner/profiles-v1/` keeps up to 128 atomic 0600 records, 64 KiB and 192 timed spans each. No telemetry, command lines, launch arguments, provider payloads, paths or full reports. Elapsed time is monotonic wall time, not the sum of nested or parallel spans. Counts cover observed Biner subprocesses, explicit responses, retries and instrumented cache decisions. Network totals inside tools are unknown (`total_requests: null`). A partial-profile warning does not alter the operation exit. Compare IDs from the same command and separately confirm equivalent inputs. Execution IDs are not setup, ship or authorization IDs.
+
+## Biner repository only: Git, releases and manual installs
+
+These commands target `github.com/binerlabs/biner`, not application repositories, app tags or App Store delivery. Use the actual repository root, a reviewed clean commit and trusted local tools.
+
+```sh
+"$BIN" git status --project "$ROOT" --json
+"$BIN" git check --project "$ROOT" --trust-reviewed-commit "$SHA" --json
+"$BIN" git pr --project "$ROOT" --title "$TITLE" --body-file "$BODY" --plan --json
+"$BIN" git release --project "$ROOT" --version "$VERSION" --notes-file "$NOTES" --plan --json
+```
+
+`check` executes reviewed code locally in an isolated snapshot with cached dependencies. Optional `--reuse` verifies exact proof, toolchain and artifacts, never GitHub required checks. Use a feature branch for a PR, exact remote `main` for CLI release. A merge is not authorization to release. Prepare the matching package version and approved notes separately. Local plans do not push. For scoped GitHub discovery add `--auth --actor "$LOGIN"` to a plan. Only after reviewing actor, remote, commit, diff and action replace `--plan --auth` with `--execute --approve "$DIGEST"` retaining actor and inputs. PR creation can push the approved branch without force; it never merges or deletes it. Release uses `gh release create` targeting the exact SHA, with a native ZIP, `SHA256SUMS`, provenance and `biner-manifest.json`. Check tag commit and asset digests. On lost replies reconcile the same authorized attempt; never move a tag, overwrite an asset or assume success. `.github/workflows/biner-local-checks.yml` is optional manual dispatch only on main (Linux formatting and locked metadata, no publishing); dispatch can consume minutes. Native checks stay local.
+
+```sh
+"$BIN" update --check --tag "$TAG" --manifest-sha256 "$PIN" --json
+"$BIN" update --plan --tag "$TAG" --manifest-sha256 "$PIN" --json
+"$BIN" update --rollback --plan --json
+```
+
+Only a supported clean native release already running from the trusted manual `~/.local/bin/biner` installation can update itself. Bootstrap older builds manually using the verified procedure below. `v0.9.0` has no update assets. Supply an exact stable tag and the SHA-256 of the approved manifest **from an independent trusted reference**; a hash downloaded beside an archive is insufficient. Check and plan do not replace the binary. Include `--allow-downgrade` on both forward plan and execution for an explicitly approved downgrade. Rollback is local, separately planned and approved. After confirming all other app, installer and CLI sessions are idle, replace `--plan` with `--execute --confirm-idle --approve "$DIGEST"` on the identical plan. Never remove locks, use a package-managed destination or reuse a conflicting backup. Staging verifies native architecture, digest and capabilities before atomic exchange; post-exchange verification failure restores only when safe. Preserve recovery directories and `receipt.json` on interruption. Check both digests before manual recovery.
 
 ## Build and install
 
@@ -101,6 +142,9 @@ Create one directory under an existing trusted v1 studio, or adopt an existing a
 
 Setup covers enabled integrations, or one `--service` from the table below except OpenASO. Dependencies may be read but are not selected for writes. Inspect `result.services` even on partial failure. A project, SDK binding, verified live behavior and approved delivery are separate claims.
 
+`setup` and `status` accept `--jobs 1..3` (default 2) for independent reads. Full ASC, CloudKit and RevenueCat setup share an Apple lane. The wall deadline includes independent provider budgets; writes and exact read-back remain serialized. Use 1 for serial discovery. After `setup --project "$APP" --plan --auth --json`, retain `result.run_id`, not the profiling ID. `setup --project "$APP" --resume "$RUN_ID" --plan --auth --json` rechecks unresolved or stale services. `--only-blocked` hides unchanged historical successes; `--refresh` forces all reads. These switches require authenticated resume and are mutually exclusive. Historical observations (at most 24 hours for reuse) are not current PASS, permission, runtime proof or write authorization. Reconcile pending intents on the exact target; start a new reviewed plan after drift. `ship` does not consume historical setup success as fresh discovery.
+
+
 | Service / contract | Fixture-backed scope | Boundary or next step |
 |---|---|---|
 | `asc` 7.16.0 | Registration, existing app, version, incremental catalog, metadata, analytics, delivery | Create the ASC app record separately. Confirm legal declarations, access, prices and existing review items. |
@@ -121,9 +165,21 @@ biner scaffold --project "$APP" --name Orchard --slug orchard --bundle-id org.ex
 
 Review paths, hashes and identity, then replace `--plan` (default) with `--execute`. Instead of `--no-integrations`, repeat `--integration SERVICE` for the approved set. Use a new destination or a matching `init` root under a v1 studio. Approved rules and workflow files come from the studio or optional `--workflow-source` at the policy-relative paths. Keep them outside generated source, test, configuration, website and Xcode bundle directories. The first file, `biner.scaffold.json`, binds the exact template for interrupted runs. Rerun **before** adding or editing files or generating Xcode output. Existing content is never replaced.
 
-Run `xcodegen generate` separately in the app. The empty SwiftUI app and identity/launch tests do not prove product behavior. RevenueCat, PostHog, Sentry and CloudKit protocols are unconnected; other integrations are intent only. Optional `--astro` supplies a static title, Astro 7.5.0 and Node >=22.23.4, not a production site. Prepare approved dependencies and the lock separately. No code generation tools, installers, Git or accounts are invoked by scaffold.
+Without `--generate`, run `xcodegen generate` separately. With it, plan and execute using the same approved inputs and a trusted installed XcodeGen. Verify `result.xcode` and rerun with identical inputs before editing outputs. Creation is not compilation, provider setup or runtime proof. Template 1 retains the empty app, unconnected protocols and optional Astro 7.5.0 skeleton. No installer, live account or deployment is invoked.
+
+Template 2 (`--template-version 2`) adds lifecycle and test seams. `--preset ios-freemium` or `--preset ios-hard-paywall` records a previously approved model with RevenueCat, not a decision or paywall. For explicitly enabled integrations supply `--sdk-spec FILE` (JSON `schema_version: 1`, optional exact `revenuecat: "5.43.0"`, `sentry: "8.57.0"`, `posthog: "3.88.0"`, `cloudkit_container` with the approved iCloud identifier). `--swift-lock FILE` supplies the approved SwiftPM v2/v3 resolved graph for SDK generation. No keys in the spec. Review the generated adapters, inject verified public settings separately and connect the app's approved consent, entitlement, private sync, restore and diagnostic workflows. Generated, bound, compiled and runtime-tested are separate states.
+
+For template 2 `--astro`, supply `--astro-content FILE` (JSON v1: `schema_version`, HTTPS `origin`, `contact_email`, `landing`, `privacy`, `support`, `not_found`; each page has `heading`, `description`, `paragraphs` array). Supply approved `terms` or external `eula_url` as applicable, and `cloudflare: {name, compatibility_date}` only for the approved Worker. Use `--astro-lock FILE` for the matching npm v3 lock. Missing inputs are not production readiness. Prepare dependencies separately before `deploy --build-only`; do not publish or substitute generic legal copy.
+
 
 ## Build usage
+
+For a development loop use `run --if-changed --project "$APP" --json` instead of `--no-build`. Reuse requires a verified prior product, the same pinned target and toolchain, and unchanged on-disk inputs across checks. Dirty and untracked files count. Unproven graphs (including external inputs, dynamic build phases, workspaces and unsupported dependencies) rebuild normally. Installation still runs. Inspect `source_reuse`, `build_disposition`, `installation_disposition`, `launched` and `process_status`: a launch PID is not a liveness guarantee.
+
+`test --affected` seeds a private baseline after a successful full requested suite. Only unambiguous exclusive test-target changes narrow selection; see `result.affected` for rationale and exclusions. Do not combine with `--only` or use as release evidence. `watch --project "$APP" --once --json` requires the active authorized simulator. For repeated serialized launches omit `--once`; bound with `--max-builds 5 --debounce-ms 400 --timeout 300`. Ctrl-C cancels. No background service or takeover.
+
+`logs --project "$APP" --follow --limit 50 --timeout 30` emits attributed, redacted NDJSON event records and a terminal `end` record, not a normal report. Do not combine with `--json`, `--since` or `--compact`. Treat partial streams as diagnostics only. `diagnose --json` reads a single full build/run/test/logs/QA/watch JSON report from stdin or `--input FILE` (8 MiB maximum). It never executes remediation or echoes raw external messages. Unknown failures stay unknown.
+
 
 For an approved Debug build **and** launch use `biner run --project "$APP" --json` once, not `build` then `run --no-build`. `result.build` records the scheme, configuration, `passed`, Xcode exit code and diagnostic counts independently of installation and launch. It is null when no compile was attempted. Check the overall status, `stage`, `installed` and `launched` separately. If incremental output omits the product path, the settings lookup uses the same DerivedData without updating packages or resolving different versions. Compilation itself retains Xcode's normal resolution. Use `build` alone for compile-only work.
 
@@ -521,6 +577,15 @@ An empty `[qa.audit]` opts into baseline production checks. Declare extra text f
 
 ## QA: collect, compare and bind
 
+`qa --project "$APP" --candidate "$CANDIDATE" --visual-diff design/comparison.json --json` compares retained captures with approved exports. `--screen ID` is repeatable for development only. The project-relative v1 spec has `schema_version: 1` and `screens` with declared `id`, `width`, `height`, `scale`, `orientation` (`portrait`/`landscape`), optional `masks` (`bounds` with pixel `x,y,width,height` and `reason`) and `custom_assets` (`id,reference,application,sha256`). Use at most eight disjoint masks covering at most 5%. Review private diff and comparison artifacts; exact differences are not hidden by resizing or thresholds. Optional required-primary UI test attachment `biner-qa.json` can supply `accessibility` rows with `screen,check,element,detected` for observed clipping or overflow. Absence is unavailable, not compliance. Even identical pixels require review (exit 3); this does not attest checkout freshness or replace `--visual-report`.
+
+### Approved local asset packages
+
+`assets audit --project "$APP" --manifest app-store/package.json --json` is read-only. `assets export` takes the same flags and `--output "$PRIVATE_DIR/new-package"` outside Git and the project. The output directory must not exist. Use a dedicated source directory and a JSON manifest with `schema_version: 1`, exact `bundle_id`, `version`, `build_number`, `approval`, `source_revision` (40/64 hex), project-relative `source_directory`, `locales` and `assets`. Each row: `locale`, `kind`, `ordinal`, relative `source`, `width`, `height`, `sha256`, `transform: "copy"`. Include `device` and `asc_display_type` for `SCREENSHOT` and `APP_PREVIEW`; `subject` for `EVENT_CARD_ASSET`, `EVENT_DETAILS_PAGE_ASSET` and `PROMOTED_PURCHASE_IMAGE`. App previews require a trusted compatible ffprobe. Check all locale/device sets and event pairs. No crop, stretch or re-encoding. The output `manifest.json` links source and output digests. Review creative and capture authenticity separately. Studio mockups, headers, icons and search creatives are not automatically independent ASC uploads. No upload or event submission occurs.
+
+
+### Candidate collection and binding
+
 ```sh
 biner qa --project "$APP" --plan --json
 biner qa --project "$APP" --timeout 900 --json
@@ -723,6 +788,10 @@ Use the studio directory or run from its root. Reads cover direct v1 app directo
 
 Check `partial`, errors and coverage before comparing. Only matching definitions, events, units, currencies, dates and freshness contribute to a total. Values with unknown freshness stay separate. Portfolio skips account-wide Sales and Trends and unrelated RevenueCat charts. Active trials and paid subscriptions are snapshots. Errors are not crash counts. Missing data and unknown delivery states are not zero or evidence of public availability. Some usable data can return 0 despite missing observations.
 
+### Aggregate history and decisions
+
+Both `metrics` and `portfolio` accept `--daily`, `--lag-days 2`, `--compare` (preceding equal window) and `--opportunities` (includes comparison; defaults `--min-sample 30 --min-change-percent 20`). Only comparable observations qualify. An explicit comparison may require a second paced window. No provisional day, unknown freshness, missing type or suppressed value is a measured zero. Sentry and PostHog are range-only. No intraday data is inferred. `--snapshot` opts into bounded private aggregates (`metrics-v1`, 365 days, at most 30,000 rows and 32 MiB per ledger); `--history` is offline and needs the matching scope, session mode and periods. History older than seven days is stale. Review delayed corrections before relying on deltas. `--export "$PRIVATE_DIR/new.csv"` also supports `.json` and `.md`; use a private directory outside the selected project.
+
 ### `aso` — research and optional keyword tracking
 
 ```sh
@@ -751,6 +820,12 @@ A matching complete snapshot is reused only while both observation and provider 
 
 `--track` changes the operation. Local planning is the default and never contacts OpenASO. `--auth` allows `list_apps` and `get_app_keywords` for one exact tracked ASC app or explicitly configured unreleased placeholder and its default storefront. Inspect `result.additions` and `result.approval_digest`; a plan with blockers can return 0 without authorizing anything. Repeat with the same inputs and the digest for an approved addition. Execution rechecks the complete set, calls `add_keywords` at most once and verifies the exact set afterward. An unchanged set needs no approval. Replan a stale diff. If interrupted, repeat the same execution for read-back; `mutation_unresolved` blocks another write until the expected state is verified. Sets above 1,000 cannot be verified with this MCP version. No placeholder creation, linking, forced refresh or removal is supported. Research flags `--export` and `--rankings` cannot accompany tracking.
 
+
+### ASO intelligence
+
+Use `aso --opportunities --storefront US`, `aso --competitors "$ASC_IDS" --storefront GB` (up to ten explicit comma-separated IDs), or `aso --compare-storefronts US,ID,GB` with approved keywords and `--project "$APP" --json`. Add `--rankings` only for detailed results. Research supports private create-only `.json` or `.md` exports. `aso --metadata-audit en-US --storefront US` checks local approved metadata only. None changes tracking.
+
+In `biner.automation.toml`, `[aso.relevance.US]` maps quoted normalized terms to approved relevance (0–100); `[aso.non_brand_keywords]` maps storefronts to explicit term arrays. `[aso.scoring]` defaults: `popularity_weight = 40`, `ease_weight = 25`, `relevance_weight = 35`, `momentum_points = 10`, `minimum_non_brand_terms = 3`, `entrant_days = 90`. Rank by the weighted mean of estimated popularity, `100 − difficulty` and relevance, rounded down; missing or stale input has no score. The optional momentum adjustment uses comparable observed ranks, not a forecast. Popularity is not search volume. Top-20 visibility is not commercial viability. Missing review velocity, reach, revenue, subscription terms or brand dependence stay unknown.
 
 ### `aso --history` — local rank changes
 

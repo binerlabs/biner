@@ -7,9 +7,30 @@ use crate::{
     providers::{self, Change, Discovery},
     release,
 };
+mod attempt;
+pub(crate) mod discovery;
+
+use attempt::{Attempt, Saved};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::MetadataExt,
+    path::{Component, Path},
+    time::Duration,
+};
+
+const SERVICES: [Service; 6] = [
+    Service::Asc,
+    Service::CloudKit,
+    Service::RevenueCat,
+    Service::Sentry,
+    Service::PostHog,
+    Service::Cloudflare,
+];
+pub(crate) const ADAPTER_REVISION: u8 = 1;
+pub(crate) const EVIDENCE_FRESH_FOR: u64 = 24 * 60 * 60;
+const DEFAULT_JOBS: u8 = 2;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -23,6 +44,18 @@ pub(crate) struct Args {
     /// RevenueCat can check a declared current offering and Test Store mappings without writing them.
     #[arg(long,value_parser=["asc","revenuecat","sentry","posthog","cloudkit","cloudflare"])]
     service: Option<String>,
+    /// Maximum concurrent independent read lanes. Use 1 for serial discovery.
+    #[arg(long, default_value_t = DEFAULT_JOBS, value_parser = clap::value_parser!(u8).range(1..=3))]
+    jobs: u8,
+    /// Inspect a private setup run for this exact project. Never replays writes.
+    #[arg(long, value_name = "RUN-ID", value_parser = attempt::run_id, conflicts_with = "execute")]
+    resume: Option<String>,
+    /// Recheck and show only unresolved or stale providers from --resume.
+    #[arg(long, requires_all = ["resume", "auth"])]
+    only_blocked: bool,
+    /// Ignore historical provider results and recheck the complete resumed scope.
+    #[arg(long, requires_all = ["resume", "auth"], conflicts_with = "only_blocked")]
+    refresh: bool,
 }
 pub(crate) fn name(s: Service) -> &'static str {
     if s == Service::Asc { "asc" } else { s.slug() }
@@ -38,6 +71,11 @@ pub(crate) struct Observation {
     pub evidence: Value,
     pub actions: Vec<Change>,
     pub observed_at: u64,
+    pub freshness: &'static str,
+    pub failure_category: Option<&'static str>,
+    pub later_checks: &'static [&'static str],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_actions: Vec<String>,
 }
 impl Observation {
     fn new(s: Service, execute: bool) -> Self {
@@ -51,13 +89,33 @@ impl Observation {
             actions: vec![],
             evidence: Value::Null,
             observed_at: operation::now(),
+            freshness: "current_configuration",
+            failure_category: None,
+            later_checks: providers::later_checks(s),
+            reconciled_actions: vec![],
         }
+    }
+    fn historical(&mut self, saved: &Saved, stale: bool) {
+        self.observed_at = saved.observed_at;
+        self.freshness = if stale { "stale" } else { "historical" };
+        self.evidence = json!({"previous_status": saved.status, "previous_failure_category": saved.category,
+            "scope": "prior_setup_attempt"});
+        self.reason = Some(
+            "Prior setup evidence does not verify current access, readiness or runtime behavior."
+                .into(),
+        );
+        self.next_action =
+            Some("Use setup --resume RUN-ID --auth --refresh for fresh observations.".into());
     }
     fn fail(&mut self, e: &mut Failed) {
         if let Some(evidence) = e.partial_evidence.take() {
             self.evidence = *evidence;
             self.observed_at = operation::now();
+            self.freshness = "fresh_partial";
+        } else if self.evidence.is_null() {
+            self.freshness = "unavailable";
         }
+        self.failure_category = Some(providers::category(e.code));
         self.status = if e.blocked { "BLOCKED" } else { "FAIL" };
         self.reason = Some(e.code.into());
         self.next_action = Some(e.message.clone());
@@ -74,9 +132,17 @@ impl Observation {
         } else {
             self.reason.clone()
         };
+        self.failure_category = if !found.changes.is_empty() {
+            Some("approval_required")
+        } else if !found.blockers.is_empty() {
+            Some("missing_prerequisite")
+        } else {
+            None
+        };
         self.actions = found.changes;
         self.evidence = found.evidence;
         self.observed_at = operation::now();
+        self.freshness = "fresh";
     }
 }
 #[derive(Default, Serialize)]
@@ -84,14 +150,37 @@ pub(crate) struct ResultFields {
     pub services: Vec<Observation>,
     pub approval_digest: Option<String>,
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<&'static str>,
 }
 
 pub(crate) fn inspect(p: &AutomationProject, s: Service, d: Deadline) -> Outcome<Discovery> {
+    inspect_with(p, s, d, &std::sync::Mutex::default())
+}
+
+pub(crate) fn inspect_with(
+    p: &AutomationProject,
+    s: Service,
+    d: Deadline,
+    apple: &std::sync::Mutex<providers::apple::ReadContext>,
+) -> Outcome<Discovery> {
     d.left()?;
+    let lock = || {
+        apple.lock().map_err(|_| {
+            Failed::new(
+                "provider_discovery_failed",
+                "The scoped Apple read context is unavailable.",
+            )
+        })
+    };
     match s {
-        Service::Asc => providers::apple::inspect(p, d),
-        Service::CloudKit => providers::apple::inspect_cloudkit(p, d),
-        Service::RevenueCat => providers::revenuecat::inspect(p, d),
+        Service::Asc => providers::apple::inspect(p, d, &mut *lock()?),
+        Service::CloudKit => providers::apple::inspect_cloudkit(p, d, &mut *lock()?),
+        Service::RevenueCat => providers::revenuecat::inspect(p, d, &mut *lock()?),
         Service::Sentry => providers::sentry::inspect(p, d),
         Service::PostHog => providers::posthog::inspect(p, d),
         Service::Cloudflare => providers::cloudflare::inspect(p, d),
@@ -101,14 +190,20 @@ pub(crate) fn inspect(p: &AutomationProject, s: Service, d: Deadline) -> Outcome
         )),
     }
 }
-fn write(p: &AutomationProject, s: Service, c: &Change, d: Deadline) -> Outcome<Option<String>> {
+fn write(
+    p: &AutomationProject,
+    s: Service,
+    c: &Change,
+    d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<Option<String>> {
     d.left()?;
     match s {
-        Service::Asc => providers::apple::apply(p, c, d).map(Some),
-        Service::CloudKit => providers::apple::apply_cloudkit(p, c, d).map(Some),
-        Service::RevenueCat => providers::revenuecat::apply(p, c, d),
-        Service::Sentry => providers::sentry::apply(p, c, d).map(Some),
-        Service::PostHog => providers::posthog::apply(p, c, d).map(Some),
+        Service::Asc => providers::apple::apply(p, c, d, before_write).map(Some),
+        Service::CloudKit => providers::apple::apply_cloudkit(p, c, d, before_write).map(Some),
+        Service::RevenueCat => providers::revenuecat::apply(p, c, d, before_write),
+        Service::Sentry => providers::sentry::apply(p, c, d, before_write).map(Some),
+        Service::PostHog => providers::posthog::apply(p, c, d, before_write).map(Some),
         _ => Err(plan::stale()),
     }
 }
@@ -124,7 +219,56 @@ pub(crate) fn target(p: &AutomationProject, s: Service) -> String {
     };
     format!("{kind}:{}", id.unwrap_or_default())
 }
+pub(crate) fn binding_scope(p: &AutomationProject, s: Service) -> Outcome<String> {
+    let app = &p.app;
+    let binding = &p.integrations[s as usize];
+    let base = (p.root.as_path(), name(s), &binding.binding, &binding.id);
+    match s {
+        Service::Asc => plan::digest(&(base, p.team(), &app.bundle_id, p.asc_id())),
+        Service::CloudKit => plan::digest(&(
+            base,
+            p.team(),
+            &app.bundle_id,
+            p.asc_id(),
+            &app.cloudkit_container_id,
+            &p.spec.setup.cloudkit_environment,
+        )),
+        Service::RevenueCat => plan::digest(&(
+            base,
+            &app.revenuecat_project_id,
+            &app.revenuecat_apple_app_id,
+            &app.bundle_id,
+            p.team(),
+            p.asc_id(),
+        )),
+        Service::Sentry => plan::digest(&(
+            base,
+            &p.studio.sentry_org,
+            &app.sentry_project_slug,
+            &p.spec.setup.sentry_team,
+            &app.bundle_id,
+        )),
+        Service::PostHog => plan::digest(&(
+            base,
+            &app.posthog_org_id,
+            app.posthog_host_override
+                .as_ref()
+                .or(p.studio.posthog_host.as_ref()),
+            &p.spec.setup.posthog_project_name,
+        )),
+        Service::Cloudflare => plan::digest(&(
+            base,
+            &app.cloudflare_account_id,
+            &app.cloudflare_zone_id,
+            &app.cloudflare_worker_name,
+            &app.website_url,
+        )),
+        Service::OpenAso => plan::digest(&base),
+    }
+}
+
 fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
+    d.left()?;
     if p.disabled(s) {
         return Err(Failed::blocked(
             "integration_disabled",
@@ -132,7 +276,7 @@ fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
         ));
     }
     match s {
-        Service::Asc | Service::CloudKit => providers::apple::local(p, s, d)?,
+        Service::Asc | Service::CloudKit => providers::apple::local(p, s)?,
         Service::RevenueCat => providers::revenuecat::local(p)?,
         Service::Sentry => providers::sentry::local(p)?,
         Service::PostHog => providers::posthog::local(p)?,
@@ -143,6 +287,36 @@ fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
     }
     Ok(())
 }
+type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn source_stamp(root: &Path, path: &Path) -> Outcome<Option<Stamp>> {
+    match operation::owned_path(root, path, false) {
+        Ok(m) => Ok(Some((
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn source(path: &str) -> Outcome<&Path> {
+    let path = Path::new(path);
+    if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(Failed::blocked(
+            "setup_source_invalid",
+            "Use an app-relative regular input without path traversal.",
+        ));
+    }
+    Ok(path)
+}
+
 pub(crate) fn fingerprint(p: &AutomationProject, d: Deadline, service: Service) -> Outcome<String> {
     let mut files = Vec::new();
     let input = match service {
@@ -152,26 +326,108 @@ pub(crate) fn fingerprint(p: &AutomationProject, d: Deadline, service: Service) 
         _ => None,
     };
     for path in [Some("biner.toml"), input].into_iter().flatten() {
-        let file = p.root.join(path);
+        let file = p.root.join(source(path)?);
         operation::owned_path(&p.root, &file, false)?;
         files.push((path, archive_fs::digest_file(&file, d)?));
     }
+    // Track secret-bearing or broad source inputs by file identity/revision, not
+    // credential material or content-derived credential hashes.
+    let mut fileset = vec![
+        p.root.join("PROJECT_CONTEXT.yaml"),
+        p.root.join("project.yml"),
+    ];
+    if matches!(
+        service,
+        Service::Asc | Service::CloudKit | Service::RevenueCat
+    ) {
+        fileset.push(config::asc_config(&p.root));
+    }
+    if matches!(
+        service,
+        Service::RevenueCat | Service::PostHog | Service::Sentry
+    ) && let Some(path) = p.spec.setup.sdk_config.as_deref()
+    {
+        fileset.push(p.root.join(source(path)?));
+        let host = BuildHost::system().ok_or_else(|| {
+            Failed::blocked(
+                "xcode_unavailable",
+                "Resolve the selected Release target before reusing SDK evidence.",
+            )
+        })?;
+        // Unresolved Release inputs cannot support reusable PASS; the adapter
+        // still runs and reports SDK verification as its own prerequisite.
+        if let Ok(selected) = config::resolve_distribution(
+            &p.root,
+            p.explicit_bundle.as_deref(),
+            &host.home,
+            false,
+            |path| {
+                d.left().ok()?;
+                host.plist(path)
+            },
+        ) {
+            fileset.push(selected.app_project.join("project.pbxproj"));
+        }
+    }
+    if service == Service::CloudKit {
+        let hash = providers::apple::entitlement_hash(p, d)?;
+        files.push(("release_entitlements", hash));
+    }
+    if service == Service::Cloudflare
+        && let Some(site) = &p.site
+    {
+        fileset.push(site.join("cloudflare.config.ts"));
+    }
+    let revisions: Vec<_> = fileset
+        .iter()
+        .map(|path| source_stamp(&p.root, path).map(|stamp| (path, stamp)))
+        .collect::<Outcome<_>>()?;
     plan::digest(&(
+        ADAPTER_REVISION,
+        binding_scope(p, service)?,
         &p.spec.setup,
         &p.spec.release,
         &p.explicit_bundle,
         files,
-        p.team(),
-        &p.studio.sentry_org,
-        &p.studio.posthog_host,
-        &p.studio.cloudflare_zone,
+        revisions,
+        (
+            p.team(),
+            &p.studio.sentry_org,
+            &p.studio.posthog_host,
+            &p.studio.cloudflare_zone,
+            &p.studio.domain,
+        ),
     ))
 }
-fn remember(slot: &mut Option<Failed>, error: Failed) {
+pub(crate) fn remember(slot: &mut Option<Failed>, error: Failed) {
     if slot.as_ref().is_none_or(|e| e.blocked && !error.blocked) {
         *slot = Some(error)
     }
 }
+fn check_cancelled() -> Outcome {
+    if crate::build_process::cancelled() {
+        return Err(Failed::new("cancelled", "Setup was cancelled."));
+    }
+    Ok(())
+}
+
+fn uncertain(error: &Failed) -> bool {
+    matches!(
+        error.code,
+        "timeout"
+            | "cancelled"
+            | "provider_transport"
+            | "provider_http"
+            | "asc_operation_unverified"
+            | "revenuecat_operation_failed"
+            | "sentry_command_failed"
+    )
+}
+
+fn intent_key(p: &AutomationProject, service: Service, change: &Change) -> Outcome<String> {
+    plan::digest(&(target(p, service), &change.kind, &change.target))
+}
+
 fn reconcile(
     action: &Change,
     write_result: Outcome<Option<String>>,
@@ -181,40 +437,31 @@ fn reconcile(
     // receipt or stale preflight cannot be turned into success by another writer.
     let receipt = match write_result {
         Ok(id) => id,
-        Err(e)
-            if matches!(
-                e.code,
-                "timeout"
-                    | "provider_transport"
-                    | "provider_http"
-                    | "asc_operation_unverified"
-                    | "revenuecat_operation_failed"
-                    | "sentry_command_failed"
-            ) =>
-        {
-            None
-        }
+        Err(e) if uncertain(&e) => None,
         Err(e) => return Err(e),
     };
     let fresh = readback.map_err(|_| plan::unresolved())?;
     let id = receipt.as_deref();
-    let verified = match action.kind.as_str() {
-        "sentry.project.create" => providers::sentry::observed(action, &fresh, id),
-        "posthog.project.create" => providers::posthog::observed(action, &fresh, id),
-        kind if kind.starts_with("revenuecat.") => {
-            providers::revenuecat::observed(action, &fresh, id)
-        }
-        _ => providers::apple::observed(action, &fresh, id),
-    };
-    if !verified
-        || fresh
-            .changes
-            .iter()
-            .any(|c| c.target == action.target && c.kind == action.kind)
-    {
+    if !verified(action, &fresh, id) {
         return Err(plan::unresolved());
     }
     Ok(fresh)
+}
+
+fn verified(action: &Change, fresh: &Discovery, id: Option<&str>) -> bool {
+    let matches = match action.kind.as_str() {
+        "sentry.project.create" => providers::sentry::observed(action, fresh, id),
+        "posthog.project.create" => providers::posthog::observed(action, fresh, id),
+        kind if kind.starts_with("revenuecat.") => {
+            providers::revenuecat::observed(action, fresh, id)
+        }
+        _ => providers::apple::observed(action, fresh, id),
+    };
+    matches
+        && !fresh
+            .changes
+            .iter()
+            .any(|c| c.target == action.target && c.kind == action.kind)
 }
 fn execute(
     host: &BuildHost,
@@ -223,19 +470,53 @@ fn execute(
     d: Deadline,
     observation: &mut Observation,
     fp: &str,
+    setup_run: Option<&str>,
 ) -> Outcome {
     let approved = std::mem::take(&mut observation.actions);
     let selected = p.explicit_bundle.as_deref().unwrap_or(&p.root);
-    for change in approved {
+    let count = approved.len();
+    for (i, change) in approved.into_iter().enumerate() {
+        check_cancelled()?;
+        let budget = d.capped(d.left()? / (count - i) as u32);
+        let request = budget.capped(budget.left()? * 2 / 3);
         let latest = config::automation(Some(selected), host)?;
-        if fingerprint(&latest, d, s)? != fp || !inspect(&latest, s, d)?.changes.contains(&change) {
+        if fingerprint(&latest, request, s)? != fp {
             return Err(plan::stale());
         }
-        let key = plan::digest(&(target(p, s), &change.kind, &change.target))?;
-        let pending = plan::intent(host, &p.root, &key, &change)?;
-        let result = write(&latest, s, &change, d);
-        let fresh = reconcile(&change, result, inspect(&latest, s, d))?;
-        if fingerprint(&config::automation(Some(selected), host)?, d, s)? != fp {
+        let key = intent_key(p, s, &change)?;
+        let mut pending = None;
+        let result = {
+            let _phase = crate::profile::phase("setup.approved_write");
+            write(&latest, s, &change, request, || {
+                if fingerprint(&config::automation(Some(selected), host)?, request, s)? != fp {
+                    return Err(plan::stale());
+                }
+                check_cancelled()?;
+                request.left()?;
+                pending = Some(plan::intent_for(host, &p.root, &key, &change, setup_run)?);
+                Ok(())
+            })
+        };
+        let Some(mut pending) = pending else {
+            return result.and_then(|_| Err(plan::unresolved()));
+        };
+        if let Err(error) = &result
+            && !uncertain(error)
+        {
+            pending.reject()?;
+            return result.map(|_| ());
+        }
+        let persisted = if let Ok(Some(id)) = &result {
+            pending.remember_response(id)
+        } else {
+            Ok(())
+        };
+        let fresh = {
+            let _phase = crate::profile::phase("setup.mandatory_readback");
+            reconcile(&change, result, inspect(&latest, s, budget))?
+        };
+        persisted?;
+        if fingerprint(&config::automation(Some(selected), host)?, budget, s)? != fp {
             return Err(plan::stale());
         }
         pending.finish(&fresh.evidence)?;
@@ -244,8 +525,11 @@ fn execute(
     let file = plan::dir(host, &p.root, "bindings")?.join(format!("{}.json", name(s)));
     operation::save_receipt(
         &file,
-        &json!({"schema_version":1,"root":p.root,"target":target(p,s),"fingerprint":fp,"observed_at":observation.observed_at,"status":observation.status,"evidence":observation.evidence}),
+        &json!({"schema_version":2,"root":p.root,"target":target(p,s),"binding_scope":binding_scope(p,s)?,
+            "adapter_revision":ADAPTER_REVISION,"fingerprint":fp,"observed_at":observation.observed_at,
+            "status":observation.status,"evidence":observation.evidence}),
     )?;
+    crate::profile::evidence("setup_binding");
     observation.artifacts.push(crate::build::path_text(&file));
     Ok(())
 }
@@ -257,29 +541,64 @@ pub(crate) fn perform(
     filter: Option<&str>,
     r: &mut Report<ResultFields>,
 ) -> Outcome {
+    perform_with(
+        host,
+        p,
+        d,
+        remote,
+        Selection {
+            filter,
+            jobs: DEFAULT_JOBS,
+            previous: None,
+            only_blocked: false,
+            refresh: false,
+            checkpoint: false,
+        },
+        r,
+    )
+}
+
+struct Selection<'a> {
+    filter: Option<&'a str>,
+    jobs: u8,
+    previous: Option<&'a Attempt>,
+    only_blocked: bool,
+    refresh: bool,
+    checkpoint: bool,
+}
+
+type Approval = (String, Option<String>, Vec<(String, Vec<Change>)>);
+type Pending = Vec<(Change, plan::Intent)>;
+
+fn perform_with(
+    host: &BuildHost,
+    p: &AutomationProject,
+    d: Deadline,
+    remote: &plan::Remote,
+    selection: Selection<'_>,
+    r: &mut Report<ResultFields>,
+) -> Outcome {
+    let _signals = crate::build_process::Signals::install()?;
     let execute_now = remote.apply.execute;
+    let filter = selection.filter;
     if !execute_now {
         r.status = "PLANNED";
     }
     let auth = remote.auth || execute_now;
-    let services = [
-        Service::Asc,
-        Service::CloudKit,
-        Service::RevenueCat,
-        Service::Sentry,
-        Service::PostHog,
-        Service::Cloudflare,
-    ]
-    .into_iter()
-    .filter(|s| filter.map_or_else(|| p.enabled(*s), |f| f == name(*s)))
-    .collect::<Vec<_>>();
+    let services = SERVICES
+        .into_iter()
+        .filter(|s| filter.map_or_else(|| p.enabled(*s), |f| f == name(*s)))
+        .collect::<Vec<_>>();
+    let previous = selection.previous;
+    r.result.resumed_from = previous.map(|prior| prior.id.clone());
+    let prior_plan = previous.and_then(|prior| prior.write_plan.as_ref());
     r.stage = if execute_now {
         "reconciling"
     } else {
         "PLANNED"
     };
     let mut locks = Vec::new();
-    if execute_now {
+    if execute_now || auth && prior_plan.is_some() {
         let keys = services
             .iter()
             .map(|&s| target(p, s))
@@ -301,29 +620,163 @@ pub(crate) fn perform(
         }
     }
     let mut failure = None;
+    let prepare = d.capped((d.left()? / 3).min(Duration::from_secs(45)));
     let mut fingerprints = Vec::with_capacity(services.len());
-    for &s in &services {
-        let mut row = Observation::new(s, execute_now);
-        let mut fp = None;
-        let result = local(p, s, d).and_then(|()| {
-            fp = Some(fingerprint(p, d, s)?);
-            if auth {
-                inspect(p, s, d).map(|v| row.discover(v))
-            } else {
-                row.reason = Some("Remote state not requested.".into());
-                row.next_action = Some(format!("Run setup --service {} --plan --auth.", name(s)));
-                Ok(())
+    {
+        let _phase = crate::profile::phase("setup.preflight");
+        for (index, &s) in services.iter().enumerate() {
+            let mut row = Observation::new(s, execute_now);
+            let local_deadline = prepare
+                .left()
+                .map(|left| prepare.capped(left / (services.len() - index) as u32));
+            let mut fp = None;
+            let result = local_deadline.and_then(|deadline| {
+                check_cancelled()?;
+                fp = Some(fingerprint(p, deadline, s)?);
+                local(p, s, deadline)
+            });
+            if let Err(mut e) = result {
+                row.fail(&mut e);
+                remember(&mut failure, e);
             }
-        });
-        if let Err(mut e) = result {
-            row.fail(&mut e);
-            remember(&mut failure, e)
+            fingerprints.push((name(s), fp));
+            r.result.services.push(row);
         }
-        fingerprints.push((name(s), fp));
-        r.result.services.push(row);
     }
     let fp = plan::digest(&fingerprints)?;
     r.result.fingerprint = fp.clone();
+    if let Some(prior) = previous
+        && (prior.rows.len() != services.len()
+            || prior.rows.iter().zip(&services).zip(&fingerprints).any(
+                |((saved, &service), (_, fingerprint))| {
+                    !saved.valid_scope(service, fingerprint.as_deref())
+                },
+            ))
+    {
+        return Err(plan::stale());
+    }
+    let mut pending: Vec<Pending> = (0..services.len()).map(|_| Vec::new()).collect();
+    if auth && let Some(write) = prior_plan {
+        let (approved_fingerprint, approved_filter, approved): Approval =
+            plan::approved(host, &p.root, "setup", &write.digest)?;
+        if approved_fingerprint != fp || approved_filter.as_deref() != filter {
+            return Err(plan::stale());
+        }
+        for (service, changes) in approved {
+            let index = services
+                .iter()
+                .position(|&s| name(s) == service)
+                .ok_or_else(plan::stale)?;
+            for change in changes {
+                let intent = intent_key(p, services[index], &change).and_then(|key| {
+                    plan::pending_intent(host, &p.root, &key, &change, &write.writer)
+                });
+                match intent {
+                    Ok(Some(intent)) => pending[index].push((change, intent)),
+                    Ok(None) => {}
+                    Err(mut e) => {
+                        r.result.services[index].fail(&mut e);
+                        remember(&mut failure, e);
+                    }
+                }
+            }
+        }
+    }
+    let mut read = Vec::new();
+    let mut hidden = BTreeSet::new();
+    let now = operation::now();
+    for (index, row) in r.result.services.iter_mut().enumerate() {
+        if row.status != "NOT_TESTED" {
+            continue;
+        }
+        let historical = previous
+            .and_then(|prior| prior.rows.get(index))
+            .filter(|saved| {
+                fingerprints[index]
+                    .1
+                    .as_deref()
+                    .is_some_and(|fp| saved.matches(services[index], fp))
+            });
+        let reuse = historical.filter(|saved| {
+            !selection.refresh
+                && pending[index].is_empty()
+                && (!auth || saved.status == "PASS" && saved.eligible(now))
+        });
+        if let Some(saved) = reuse {
+            crate::profile::cache(true);
+            row.historical(saved, !saved.eligible(now));
+            if selection.only_blocked {
+                hidden.insert(index);
+            }
+        } else if auth {
+            if previous.is_some() {
+                crate::profile::cache(false);
+            }
+            read.push(services[index]);
+        } else {
+            row.reason = Some("Remote state not requested.".into());
+            row.next_action = Some(format!("Run setup --service {} --plan --auth.", row.stage));
+        }
+    }
+    let discovery_deadline = if execute_now {
+        d.capped(d.left()? / 2)
+    } else {
+        d
+    };
+    let apple = std::sync::Mutex::new(providers::apple::ReadContext::default());
+    let results = discovery::read(
+        &read,
+        selection.jobs,
+        discovery_deadline,
+        discovery::setup_lane,
+        |service, deadline| inspect_with(p, service, deadline, &apple),
+    )?;
+    for (service, result) in read.into_iter().zip(results) {
+        let index = services.iter().position(|&s| s == service).unwrap();
+        let row = &mut r.result.services[index];
+        match result {
+            Ok(found) => {
+                let mut unresolved = None;
+                if !pending[index].is_empty() {
+                    let selected = p.explicit_bundle.as_deref().unwrap_or(&p.root);
+                    let current = config::automation(Some(selected), host)
+                        .and_then(|latest| fingerprint(&latest, d, service));
+                    if current.as_ref().ok() != fingerprints[index].1.as_ref() {
+                        remember(&mut unresolved, plan::stale());
+                    }
+                }
+                for (change, intent) in pending[index].drain(..) {
+                    if unresolved.is_some() {
+                        break;
+                    }
+                    if verified(&change, &found, intent.response_id()) {
+                        if let Err(e) = intent.finish(&found.evidence) {
+                            remember(&mut unresolved, e);
+                        } else {
+                            row.reconciled_actions.push(change.kind);
+                        }
+                    } else {
+                        remember(&mut unresolved, plan::unresolved());
+                    }
+                }
+                row.discover(found);
+                if let Some(mut e) = unresolved {
+                    row.actions.clear();
+                    row.fail(&mut e);
+                    remember(&mut failure, e);
+                }
+            }
+            Err(mut e) => {
+                if !pending[index].is_empty() && e.code != "cancelled" {
+                    let mut unresolved = plan::unresolved();
+                    unresolved.partial_evidence = e.partial_evidence.take();
+                    e = unresolved;
+                }
+                row.fail(&mut e);
+                remember(&mut failure, e);
+            }
+        }
+    }
     let actions = r
         .result
         .services
@@ -331,7 +784,12 @@ pub(crate) fn perform(
         .filter(|row| !row.actions.is_empty())
         .map(|row| (row.stage, &row.actions))
         .collect::<Vec<_>>();
-    if !actions.is_empty() {
+    let historical = r
+        .result
+        .services
+        .iter()
+        .any(|row| matches!(row.freshness, "historical" | "stale"));
+    if !actions.is_empty() && !historical && prior_plan.is_none() {
         let id = plan::authorize(
             host,
             &p.root,
@@ -342,18 +800,75 @@ pub(crate) fn perform(
         )?;
         r.text.push(format!("Approval SHA-256: {id}"));
         r.result.approval_digest = Some(id);
+    } else if execute_now && remote.apply.approve.is_some() {
+        return Err(plan::stale());
     }
-    for ((&s, row), (_, fp)) in services
+    let saved = |rows: &[Observation]| {
+        rows.iter()
+            .zip(&fingerprints)
+            .map(|(row, (_, fp))| Saved::new(row, fp.as_deref()))
+            .collect()
+    };
+    let checkpoint = if selection.checkpoint && auth {
+        let written_plan = if execute_now {
+            r.result.approval_digest.as_deref()
+        } else {
+            None
+        };
+        let record = Attempt::create(
+            host,
+            p,
+            filter,
+            saved(&r.result.services),
+            written_plan,
+            prior_plan,
+        )?;
+        crate::profile::evidence("setup_attempt");
+        r.text.push(format!("Setup run: {}", record.id));
+        r.result.run_id = Some(record.id.clone());
+        Some(record)
+    } else {
+        None
+    };
+    for (index, ((&s, row), (_, fp))) in services
         .iter()
         .zip(&mut r.result.services)
         .zip(&fingerprints)
+        .enumerate()
     {
-        if execute_now
-            && (row.status == "PASS" || !row.actions.is_empty())
-            && let Err(mut e) = execute(host, p, s, d, row, fp.as_deref().ok_or_else(plan::stale)?)
-        {
-            row.fail(&mut e);
-            remember(&mut failure, e)
+        if execute_now && (row.status == "PASS" || !row.actions.is_empty()) {
+            let budget = d
+                .left()
+                .map(|left| d.capped(left / (services.len() - index) as u32));
+            let result = budget.and_then(|budget| {
+                execute(
+                    host,
+                    p,
+                    s,
+                    budget,
+                    row,
+                    fp.as_deref().ok_or_else(plan::stale)?,
+                    checkpoint.as_ref().map(|run| run.id.as_str()),
+                )
+            });
+            if let Err(mut e) = result {
+                row.fail(&mut e);
+                if e.code == "mutation_unresolved"
+                    && let Some(run) = &checkpoint
+                {
+                    row.next_action = Some(format!(
+                        "For this project, use setup --resume {} --auth to reconcile the exact attempted write. Do not replay it.",
+                        run.id
+                    ));
+                }
+                remember(&mut failure, e);
+            }
+        }
+        if !execute_now && (historical || prior_plan.is_some()) && !row.actions.is_empty() {
+            row.next_action = Some(format!(
+                "Generate a fresh setup --service {} --plan --auth before approving writes.",
+                row.stage
+            ));
         }
         if execute_now && row.status == "BLOCKED" {
             remember(
@@ -364,15 +879,26 @@ pub(crate) fn perform(
                 ),
             )
         }
-        r.text.push(format!(
-            "{}: {}. {}",
-            row.stage,
-            row.status,
-            row.next_action.as_deref().unwrap_or_default()
-        ));
+        if !hidden.contains(&index) {
+            r.text.push(format!(
+                "{}: {}. {}",
+                row.stage,
+                row.status,
+                row.next_action.as_deref().unwrap_or_default()
+            ));
+        }
     }
+    if execute_now && let Some(checkpoint) = checkpoint {
+        checkpoint.replace(host, saved(&r.result.services))?;
+    }
+    let mut index = 0;
+    r.result.services.retain(|_| {
+        let keep = !hidden.contains(&index);
+        index += 1;
+        keep
+    });
     if let Some(error) = failure
-        && (!error.blocked || execute_now)
+        && (!error.blocked || execute_now || prior_plan.is_some())
     {
         return Err(error);
     }
@@ -383,16 +909,51 @@ pub(crate) fn perform(
 }
 pub(crate) fn run(args: Args) -> u8 {
     Report::<ResultFields>::perform("setup", &args.common, |r, d| {
-        let host = plan::host()?;
-        let p = config::automation(args.common.project.as_deref(), &host)?;
+        let (host, p) = {
+            let _phase = crate::profile::phase("setup.context");
+            let host = plan::host()?;
+            let p = config::automation(args.common.project.as_deref(), &host)?;
+            (host, p)
+        };
         r.project_path = Some(crate::build::path_text(&p.root));
-        let _project = args
-            .remote
-            .apply
-            .execute
-            .then(|| plan::lock(&host, &p.root))
+        r.result.execution_id = crate::profile::id();
+        let previous = args
+            .resume
+            .as_deref()
+            .map(|id| Attempt::load(&host, &p, id))
             .transpose()?;
-        perform(&host, &p, d, &args.remote, args.service.as_deref(), r)
+        if previous.as_ref().is_some_and(|prior| {
+            args.service
+                .as_ref()
+                .is_some_and(|filter| prior.filter.as_ref() != Some(filter))
+        }) {
+            return Err(plan::stale());
+        }
+        let filter = previous
+            .as_ref()
+            .map_or(args.service.as_deref(), |prior| prior.filter.as_deref());
+        let _project = (args.remote.apply.execute
+            || args.remote.auth
+                && previous
+                    .as_ref()
+                    .is_some_and(|prior| prior.write_plan.is_some()))
+        .then(|| plan::lock(&host, &p.root))
+        .transpose()?;
+        perform_with(
+            &host,
+            &p,
+            d,
+            &args.remote,
+            Selection {
+                filter,
+                jobs: args.jobs,
+                previous: previous.as_ref(),
+                only_blocked: args.only_blocked,
+                refresh: args.refresh,
+                checkpoint: true,
+            },
+            r,
+        )
     })
 }
 #[cfg(test)]

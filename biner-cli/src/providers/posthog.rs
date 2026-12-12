@@ -370,22 +370,33 @@ pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> 
     })
 }
 
-fn create(target: &Target<'_>, action: &Change, call: &mut Call<'_>) -> Outcome<String> {
+fn create(
+    target: &Target<'_>,
+    action: &Change,
+    call: &mut Call<'_>,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<String> {
     let current = discover(target, call, |_, _| false)?;
     if current.changes.as_slice() != std::slice::from_ref(action) {
         return Err(plan::stale());
     }
     let name = target.name.ok_or_else(mismatch)?;
+    before_write()?;
     let created = call(&target.projects(), Some(&json!({"name":name})))?;
     let id = project_id(&created, target.org)?;
     verify(&created, target, id)?;
     Ok(id.to_string())
 }
 
-pub(crate) fn apply(p: &AutomationProject, action: &Change, d: Deadline) -> Outcome<String> {
+pub(crate) fn apply(
+    p: &AutomationProject,
+    action: &Change,
+    d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
+) -> Outcome<String> {
     let target = Target::from(p)?;
     let mut client = target.client(d)?;
-    create(&target, action, &mut client)
+    create(&target, action, &mut client, before_write)
 }
 
 fn aggregate(target: &Target<'_>, body: &Value, call: &mut Call<'_>) -> Outcome<Value> {
@@ -598,16 +609,21 @@ mod tests {
             .changes
             .remove(0);
         let mut writes = 0;
-        let receipt = create(&target, &action, &mut |p, b| {
-            if let Some(body) = b {
-                assert_eq!(p, PROJECTS);
-                assert_eq!(*body, json!({"name":"Reader"}));
-                writes += 1;
-                Ok(row())
-            } else {
-                get(p, b, false)
-            }
-        })
+        let receipt = create(
+            &target,
+            &action,
+            &mut |p, b| {
+                if let Some(body) = b {
+                    assert_eq!(p, PROJECTS);
+                    assert_eq!(*body, json!({"name":"Reader"}));
+                    writes += 1;
+                    Ok(row())
+                } else {
+                    get(p, b, false)
+                }
+            },
+            || Ok(()),
+        )
         .unwrap();
         assert_eq!(writes, 1);
         let mut found = discover(&target, &mut |p, b| get(p, b, true), |_, _| true).unwrap();
@@ -621,9 +637,11 @@ mod tests {
             "42"
         );
         assert_eq!(
-            create(&target, &action, &mut |p, b| get(p, b, true))
-                .unwrap_err()
-                .code,
+            create(&target, &action, &mut |p, b| get(p, b, true), || panic!(
+                "prewrite must not run for stale state"
+            ))
+            .unwrap_err()
+            .code,
             "stale_plan"
         );
     }
@@ -741,13 +759,23 @@ mod tests {
             .remove(0);
         for code in ["provider_access_denied", "timeout"] {
             let mut calls = 0;
-            let result = create(&target(), &action, &mut |p, b| {
-                if b.is_some() {
-                    calls += 1;
-                    return Err(Failed::blocked(code, "No result"));
-                }
-                get(p, b, false)
-            });
+            let authorized = std::cell::Cell::new(false);
+            let result = create(
+                &target(),
+                &action,
+                &mut |p, b| {
+                    if b.is_some() {
+                        assert!(authorized.get());
+                        calls += 1;
+                        return Err(Failed::blocked(code, "No result"));
+                    }
+                    get(p, b, false)
+                },
+                || {
+                    authorized.set(true);
+                    Ok(())
+                },
+            );
             assert_eq!(result.unwrap_err().code, code);
             assert_eq!(calls, 1);
         }

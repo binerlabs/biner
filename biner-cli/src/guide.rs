@@ -1,0 +1,317 @@
+//! The files in the selected project are authoritative. Re-index each read, never cache their contents.
+use crate::{config, identity, operation, plan};
+use serde_json::{Value, json};
+use std::{
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Exact app or staging directory. Never falls back to a newer master.
+    #[arg(long, default_value = ".")]
+    project: PathBuf,
+    /// Workflow step, 00 through 15. --compact returns indexed references and gates.
+    #[arg(long,required_unless_present="command",value_parser=clap::value_parser!(u8).range(0..=15))]
+    step: Option<u8>,
+    /// Look up a command's applicable steps, or narrow a selected step's contract.
+    #[arg(long)]
+    command: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+const STEPS: [&[&str]; 16] = [
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[
+        "init", "scaffold", "config", "setup", "status", "doctor", "build", "run", "aso",
+    ],
+    &[
+        "config",
+        "status",
+        "build",
+        "run",
+        "test",
+        "logs",
+        "screenshot",
+        "watch",
+        "diagnose",
+        "localization",
+    ],
+    &[
+        "qa",
+        "test",
+        "logs",
+        "screenshot",
+        "archive",
+        "release",
+        "ship",
+        "diagnose",
+    ],
+    &["deploy", "aso", "qa"],
+    &["assets", "metadata"],
+    &["metadata", "version", "localization", "aso", "assets"],
+    &["metadata", "assets"],
+    &[
+        "status", "metadata", "version", "archive", "release", "ship",
+    ],
+    &["metrics", "portfolio", "status", "aso", "deploy"],
+];
+fn source(root: &Path, name: &str) -> Result<String, String> {
+    let error = || {
+        format!(
+            "Read the selected project's {name}; expected one safe, nonempty UTF-8 Markdown file (up to 2 MiB)."
+        )
+    };
+    let path = root.join(name);
+    if !name.ends_with(".md")
+        || name.chars().any(char::is_control)
+        || operation::owned_path(root, &path, false).is_err()
+    {
+        return Err(error());
+    }
+    let mut data = String::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| error())?
+        .take(2 * 1024 * 1024 + 1)
+        .read_to_string(&mut data)
+        .map_err(|_| error())?;
+    if data.trim().is_empty() || data.len() > 2 * 1024 * 1024 {
+        return Err(error());
+    }
+    Ok(data)
+}
+struct Index<'a> {
+    lines: Vec<&'a str>,
+    headings: Vec<(usize, &'a str)>,
+    version: &'a str,
+}
+impl<'a> Index<'a> {
+    fn new(input: &'a str, name: &str, marker: &str) -> Result<Self, String> {
+        let lines = input.lines().collect::<Vec<_>>();
+        let mut fenced = false;
+        let mut headings = Vec::new();
+        let mut version = None;
+        for (n, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            if fenced {
+                continue;
+            }
+            if let Some(raw) = line.strip_prefix(marker) {
+                let v = raw.split_whitespace().next().unwrap_or_default();
+                if !v.starts_with("23.")
+                    || v[3..].parse::<u16>().is_err()
+                    || version.replace(v).is_some()
+                {
+                    return Err(format!(
+                        "Read {name}: ambiguous or unsupported {marker} header."
+                    ));
+                }
+            }
+            if let Some(title) = line.strip_prefix("## ") {
+                headings.push((n, title));
+            }
+        }
+        if fenced || headings.is_empty() {
+            return Err(format!("Read {name}: incomplete section or code fence."));
+        }
+        Ok(Self {
+            lines,
+            headings,
+            version: version.ok_or_else(|| format!("Read {name}: missing {marker} header."))?,
+        })
+    }
+    fn range(&self, i: usize) -> std::ops::Range<usize> {
+        self.headings[i].0..self.headings.get(i + 1).map_or(self.lines.len(), |h| h.0)
+    }
+    fn reference(&self, i: usize) -> Value {
+        let r = self.range(i);
+        json!({"section":self.headings[i].1,"lines":[r.start+1,r.end]})
+    }
+}
+fn guide(args: &Args, compact: bool) -> Result<Value, String> {
+    let host = crate::runtime::system_host().map_err(|e| e.message)?;
+    config::check_project_input(Some(&args.project), &host).map_err(|e| e.message)?;
+    let root = args
+        .project
+        .canonicalize()
+        .map_err(|_| "Select an existing project directory.")?;
+    if !root.is_dir() {
+        return Err("Select a project directory, not a bundle file.".into());
+    }
+    let policy = if config::studio_for(&root, &host.home).is_some() {
+        Some(config::studio_policy(&root, &host.home).map_err(|e| e.message)?)
+    } else {
+        None
+    };
+    let rules = policy
+        .as_ref()
+        .and_then(|p| p.rules_file.as_deref())
+        .unwrap_or("AGENTS.md");
+    let workflow = policy
+        .as_ref()
+        .and_then(|p| p.workflow_file.as_deref())
+        .unwrap_or("indiehacker.md");
+    let policy_text = source(&root, rules)?;
+    let book_text = source(&root, workflow)?;
+    let a = Index::new(&policy_text, rules, "_Studio policy v")?;
+    let w = Index::new(&book_text, workflow, "_Workflow v")?;
+    if a.version != w.version {
+        return Err(format!(
+            "Reconcile the version headers in {rules} and {workflow}; do not substitute master copies."
+        ));
+    }
+    for title in [
+        "How to use this file",
+        "Pinned Environment & Target Discovery",
+        "Language policy",
+        "Working agreement",
+        "Automation-First Execution",
+        "Completion-First, Automation-First Execution",
+        "Continuous execution",
+        "Unhappy paths",
+        "Risk-Based QA",
+        "Command-line tools",
+        "Release and post-launch",
+    ] {
+        if a.headings.iter().filter(|h| h.1.starts_with(title)).count() != 1 {
+            return Err(format!(
+                "Read {rules}: missing or ambiguous section {title}."
+            ));
+        }
+    }
+    if w.headings.len() != 19
+        || !w.headings[0].1.starts_with("Start Here")
+        || w.headings[1].1 != "Workflow Map"
+        || w.headings[2].1 != "Manual File Handoffs"
+    {
+        return Err(format!(
+            "Read {workflow}: expected Start Here, Workflow Map, Manual File Handoffs and unique steps 00–15."
+        ));
+    }
+    let contracts = identity::commands(args.command.as_deref(), false);
+    if contracts.is_empty() {
+        return Err("Unknown compiled command; inspect capabilities.".into());
+    }
+    let mut steps = Vec::new();
+    for (n, commands) in STEPS.iter().enumerate() {
+        let i = n + 3;
+        let invalid = || {
+            format!(
+                "Read {workflow} Step {n:02}: check its heading, Workflow Map row, manual inputs, prompt and expected output."
+            )
+        };
+        if !w.headings[i].1.starts_with(&format!("{n:02} — ")) {
+            return Err(invalid());
+        }
+        if args.step.is_some_and(|s| s as usize != n)
+            || args
+                .command
+                .as_deref()
+                .is_some_and(|c| !commands.contains(&c))
+        {
+            continue;
+        }
+        let lines = &w.lines[w.range(i)];
+        let count = if n == 1 { 2 } else { 1 };
+        for prefix in ["**Manual inputs", "**Prompt —", "**Expected output:"] {
+            if lines.iter().filter(|l| l.starts_with(prefix)).count() != count {
+                return Err(invalid());
+            }
+        }
+        let prefix = format!("| {n:02} |");
+        let mut rows = w.lines[w.range(1)]
+            .iter()
+            .filter(|l| l.starts_with(&prefix));
+        let row = rows.next().ok_or_else(invalid)?;
+        if rows.next().is_some() {
+            return Err(invalid());
+        }
+        let mut step = w.reference(i);
+        step["dependency"] = json!(row);
+        step["commands"] = json!(commands);
+        if !compact && args.step.is_some() {
+            step["text"] = json!(lines.join("\n"));
+        } else {
+            step["gates"] = json!(
+                lines
+                    .iter()
+                    .filter(
+                        |l| l.starts_with("**Expected output:") || l.starts_with("**Owner handoff")
+                    )
+                    .collect::<Vec<_>>()
+            );
+        }
+        steps.push(step);
+    }
+    if steps.is_empty() {
+        return Err("No validated workflow mapping for this selection. Read the applicable local step and capabilities separately.".into());
+    }
+    let relevant = contracts
+        .into_iter()
+        .filter(|c| {
+            steps
+                .iter()
+                .any(|s| s["commands"].as_array().unwrap().contains(&c["name"]))
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"schema_version":1,"workflow_version":a.version,"scope":"project-local navigation only; read applicable referenced rules and the complete step before execution; no approvals inferred", "project_context":"PROJECT_CONTEXT.yaml if present; approved design, product and scoped TOML remain required where applicable",
+        "policy":{"source":rules,"sha256":plan::hash(policy_text.as_bytes()),"sections":(0..a.headings.len()).map(|i|a.reference(i)).collect::<Vec<_>>()},
+        "workflow":{"source":workflow,"sha256":plan::hash(book_text.as_bytes()),"shared":(0..3).map(|i|w.reference(i)).collect::<Vec<_>>(),"steps":steps},"compiled_contracts":relevant,"identity":identity::value()}),
+    )
+}
+pub(crate) fn run(args: Args, compact: bool) -> u8 {
+    match guide(&args, compact) {
+        Ok(v) => identity::emit(&v, args.json),
+        Err(message) => {
+            identity::emit(
+                &json!({"schema_version":1,"status":"BLOCKED","failure":{"code":"guide_incomplete","message":message}}),
+                args.json,
+            );
+            3
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_project_file_freshness_and_ambiguity() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("local.md");
+        std::fs::write(
+            &p,
+            "_Workflow v23.7 ·\n## Workflow Map\n```\n## not a heading\n```\n",
+        )
+        .unwrap();
+        let original = source(d.path(), "local.md").unwrap();
+        let index = Index::new(&original, "local.md", "_Workflow v").unwrap();
+        assert_eq!(index.headings, vec![(1, "Workflow Map")]);
+        assert_eq!(index.version, "23.7");
+        std::fs::write(&p, "_Workflow v23.8 ·\n## New\n").unwrap();
+        let fresh = source(d.path(), "local.md").unwrap();
+        assert_eq!(
+            Index::new(&fresh, "local.md", "_Workflow v")
+                .unwrap()
+                .version,
+            "23.8"
+        );
+        assert!(Index::new(&(original + &fresh), "local.md", "_Workflow v").is_err());
+        std::os::unix::fs::symlink(&p, d.path().join("link.md")).unwrap();
+        assert!(source(d.path(), "link.md").is_err());
+    }
+}

@@ -536,7 +536,7 @@ fn scaffold_preflights_init_and_native_collisions() {
     for name in ["$(INJECT)", "../App", ".App"] {
         invoke(name, "1", 1);
     }
-    invoke("Paper Trail", "2", 1);
+    invoke("Paper Trail", "3", 1);
     assert!(!root.exists());
     init(&root, "--execute", 0);
     invoke("Other", "1", 3);

@@ -2,7 +2,7 @@ use crate::{
     archive,
     config::{self, InitialApp, Service},
     init::{self, IdentityArgs, unsafe_path},
-    operation::{self, Common, Failed, Outcome, Report},
+    operation::{self, Common, Deadline, Failed, Outcome, Report},
     plan,
 };
 use serde::Serialize;
@@ -10,13 +10,19 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
+
+mod astro;
+mod sdk;
+mod xcode;
 
 const RECEIPT: &str = "biner.scaffold.json";
 const AUTOMATION: &str = "biner.automation.toml";
 const CONTEXT: &str = "PROJECT_CONTEXT.yaml";
-const NEXT: &str = "Run xcodegen generate separately. Protocols are unconnected. Prepare approved dependencies and a lock separately for any Astro site.";
+const NEXT: &str = "Implement the approved app and design; validate provider bindings and build, test and verify runtime behavior separately.";
+const LEGACY_NEXT: &str = "Run xcodegen generate separately. Protocols are unconnected. Prepare approved dependencies and a lock separately for any Astro site.";
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -31,7 +37,7 @@ pub(crate) struct Args {
         conflicts_with = "integration"
     )]
     no_integrations: bool,
-    /// Use template 1 and supply explicit project, name, slug and bundle ID.
+    /// Use template 1 (legacy) or 2 (versioned foundations) with explicit app identity.
     #[arg(long, requires_all=["project", "name", "slug", "bundle_id"])]
     template_version: String,
     #[arg(long, value_name = "IOS")]
@@ -40,17 +46,42 @@ pub(crate) struct Args {
     marketing_version: String,
     #[arg(long, value_name = "NUMBER")]
     build: String,
-    /// Include a static Astro foundation, without a lock or installed dependencies.
+    /// Include a static Astro foundation; never installs dependencies or deploys.
     #[arg(long)]
     astro: bool,
+    /// Template 2: versioned JSON with approved website origin, contact, and page copy.
+    #[arg(long, requires = "astro", value_name = "FILE")]
+    astro_content: Option<PathBuf>,
+    /// Template 2: an approved npm v3 lock matching the generated website package.
+    #[arg(long, requires = "astro", value_name = "FILE")]
+    astro_lock: Option<PathBuf>,
+    /// Template 2: apply an already approved monetization model; requires RevenueCat.
+    #[arg(long, value_enum)]
+    preset: Option<Preset>,
+    /// Template 2: versioned JSON with explicitly approved SDK versions and CloudKit container.
+    #[arg(long, value_name = "FILE")]
+    sdk_spec: Option<PathBuf>,
+    /// Approved SwiftPM v2/v3 Package.resolved for the exact SDK dependencies.
+    #[arg(long, requires = "sdk_spec", value_name = "FILE")]
+    swift_lock: Option<PathBuf>,
+    /// Plan XcodeGen output, or generate and verify it with --execute; never builds.
+    #[arg(long)]
+    generate: bool,
     /// Approved rules and workflow directory (default: selected studio).
     #[arg(long, value_name = "DIR")]
     workflow_source: Option<PathBuf>,
     #[arg(long, conflicts_with = "execute")]
     plan: bool,
-    /// Create missing paths only, without running any generator or installer.
+    /// Create only missing paths, invoking XcodeGen only with --generate.
     #[arg(long)]
     execute: bool,
+}
+
+#[derive(Clone, Copy, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+enum Preset {
+    IosFreemium,
+    IosHardPaywall,
 }
 
 #[derive(Default, Serialize)]
@@ -59,6 +90,11 @@ struct ResultFields {
     identity: Option<InitialApp>,
     integrations: Vec<&'static str>,
     astro: bool,
+    preset: Option<Preset>,
+    sdk: BTreeMap<&'static str, sdk::State>,
+    website: Option<astro::State>,
+    xcode: Option<xcode::State>,
+    xcode_project: Option<String>,
     paths: Vec<String>,
     sha256: BTreeMap<String, String>,
     missing: Vec<String>,
@@ -123,7 +159,7 @@ fn policy_file(root: &Path, name: &str) -> Outcome<String> {
         .ok_or_else(missing)
 }
 
-fn project(app: &InitialApp, minimum: &str) -> Outcome<String> {
+fn project(app: &InitialApp, args: &Args, sdk: &sdk::Spec) -> Outcome<String> {
     let name = &app.name;
     let unit = format!("{name}Tests");
     let ui = format!("{name}UITests");
@@ -133,6 +169,12 @@ fn project(app: &InitialApp, minimum: &str) -> Outcome<String> {
     application["PRODUCT_BUNDLE_IDENTIFIER"] = json!(app.bundle_id);
     application["INFOPLIST_KEY_UILaunchScreen_Generation"] = json!("YES");
     application["INFOPLIST_KEY_UIApplicationSceneManifest_Generation"] = json!("YES");
+    if args.template_version == "2" {
+        application["PRODUCT_MODULE_NAME"] = json!(module(app));
+    }
+    if sdk.packages().next().is_some() {
+        application["INFOPLIST_FILE"] = json!("Config/AppInfo.plist");
+    }
     let mut tests = settings.clone();
     tests["PRODUCT_BUNDLE_IDENTIFIER"] = json!(format!("{}.tests", app.bundle_id));
     tests["TEST_HOST"] = json!(host);
@@ -140,8 +182,8 @@ fn project(app: &InitialApp, minimum: &str) -> Outcome<String> {
     let mut ui_tests = settings;
     ui_tests["PRODUCT_BUNDLE_IDENTIFIER"] = json!(format!("{}.uitests", app.bundle_id));
     ui_tests["TEST_TARGET_NAME"] = json!(name);
-    serde_yaml_ng::to_string(&json!({
-        "name":name, "options":{"deploymentTarget":{"iOS":minimum}},
+    let mut project = json!({
+        "name":name, "options":{"deploymentTarget":{"iOS":args.deployment_target}},
         "configs":{"Debug":"debug", "Release":"release"},
         "targets":{
             (name):{"type":"application", "platform":"iOS", "sources":["Sources"],
@@ -154,7 +196,78 @@ fn project(app: &InitialApp, minimum: &str) -> Outcome<String> {
         },
         "schemes":{(name):{"build":{"targets":{(name):"all"}},"run":{"config":"Debug"},
             "test":{"config":"Debug","targets":[unit,ui]}, "archive":{"config":"Release"}}}
-    })).map_err(|_|conflict())
+    });
+    if sdk.packages().next().is_some() {
+        project["configFiles"] =
+            json!({"Debug":"Config/Version.xcconfig","Release":"Config/Version.xcconfig"});
+    }
+    if sdk.cloudkit_container.is_some() {
+        project["targets"][name]["settings"]["configs"] = json!({
+            "Debug":{"CODE_SIGN_ENTITLEMENTS":"Config/App.Debug.entitlements"},
+            "Release":{"CODE_SIGN_ENTITLEMENTS":"Config/App.Release.entitlements"}
+        });
+    }
+    for package in sdk.packages() {
+        project["packages"][package.product] =
+            json!({"url":package.url,"exactVersion":package.version});
+        if project["targets"][name]["dependencies"].is_null() {
+            project["targets"][name]["dependencies"] = json!([]);
+        }
+        project["targets"][name]["dependencies"]
+            .as_array_mut()
+            .ok_or_else(conflict)?
+            .push(json!({"package":package.product,"product":package.product}));
+    }
+    serde_yaml_ng::to_string(&project).map_err(|_| conflict())
+}
+
+fn module(app: &InitialApp) -> String {
+    format!("Biner_{}", app.bundle_id.replace(['.', '-'], "_"))
+}
+
+/// Read only a bounded, owned, non-linked approval input outside the project.
+fn input(cwd: &Path, root: &Path, path: &Path, limit: u64) -> Outcome<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let path = cwd.join(path);
+    let parent = path.parent().ok_or_else(unsafe_path)?;
+    init::safe_dir(parent).map_err(|_| unsafe_path())?;
+    if path.starts_with(root)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(unsafe_path());
+    }
+    operation::owned_path(parent, &path, false).map_err(|_| unsafe_path())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(Failed::new(
+            "scaffold_input_size",
+            "Use an approved input within the scaffold size limit.",
+        ));
+    }
+    Ok(text)
+}
+
+fn approved(app: &mut toml::Table, can_set: bool, field: &'static str, value: &str) -> Outcome {
+    match app.get(field) {
+        Some(existing) if existing.as_str() == Some(value) => Ok(()),
+        None if can_set => {
+            app.insert(field.into(), toml::Value::String(value.into()));
+            Ok(())
+        }
+        _ => Err(Failed::blocked(
+            "scaffold_binding_conflict",
+            format!(
+                "Reconcile approved app.{field} in the existing manifest before running scaffold; existing declarations are never replaced."
+            ),
+        )),
+    }
 }
 
 // A sorted tree ensures each parent is created before its children. None means directory.
@@ -186,8 +299,8 @@ impl Tree {
             .and_then(Option::as_deref)
             .ok_or_else(conflict)
     }
-    fn native(&mut self, app: &InitialApp, args: &Args) -> Outcome {
-        self.file("project.yml", project(app, &args.deployment_target)?)?;
+    fn native(&mut self, app: &InitialApp, args: &Args, sdk: &sdk::Spec) -> Outcome {
+        self.file("project.yml", project(app, args, sdk)?)?;
         self.file(
             "Config/Version.xcconfig",
             format!(
@@ -195,15 +308,34 @@ impl Tree {
                 args.marketing_version, args.build
             ),
         )?;
-        for name in ["Config/Debug.xcconfig", "Config/Release.xcconfig"] {
-            self.file(name, "#include \"Version.xcconfig\"\n")?;
-        }
+        sdk.configuration(self)?;
         self.directory("Sources/Core")?;
         self.directory("Sources/Features")?;
-        self.file("Sources/App/App.swift", "import SwiftUI\n\n@main\nstruct Application: App {\n    var body: some Scene {\n        WindowGroup { EmptyView() }\n    }\n}\n")?;
+        if args.template_version == "2" {
+            self.file(".gitignore",                 "/Config/SDK.*.local.xcconfig\n/biner.local.toml\n/.envrc\n/.env\n/website/node_modules/\n/website/dist/\n**/xcuserdata/\n",)?;
+            self.file(
+                "Sources/App/App.swift",
+                include_str!("scaffold/swift/App.swift"),
+            )?;
+            self.file(
+                "Sources/App/ApplicationConfiguration.swift",
+                include_str!("scaffold/swift/ApplicationConfiguration.swift")
+                    .replace("@BUNDLE_ID@", &app.bundle_id),
+            )?;
+            self.file(
+                "Tests/ApplicationConfigurationTests.swift",
+                include_str!("scaffold/swift/ApplicationConfigurationTests.swift")
+                    .replace("@MODULE@", &module(app)),
+            )?;
+        } else {
+            self.file("Sources/App/App.swift", "import SwiftUI\n\n@main\nstruct Application: App {\n    var body: some Scene {\n        WindowGroup { EmptyView() }\n    }\n}\n")?;
+        }
         self.file("Tests/IdentityTests.swift",format!("import XCTest\n\nfinal class IdentityTests: XCTestCase {{\n    func testApplicationBundle() {{\n        XCTAssertEqual(Bundle.main.bundleIdentifier, \"{}\")\n    }}\n}}\n",app.bundle_id))?;
         self.file("UITests/LaunchTests.swift", "import XCTest\n\nfinal class LaunchTests: XCTestCase {\n    @MainActor\n    func testForeground() {\n        let app = XCUIApplication()\n        app.launch()\n        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))\n    }\n}\n")?;
         for s in &args.identity.integration {
+            if sdk.generate(self, *s, app)? {
+                continue;
+            }
             let (name, method) = match s {
                 Service::RevenueCat => (
                     "RevenueCatEntitlements",
@@ -219,11 +351,17 @@ impl Tree {
             };
             self.file(&format!("Sources/Integrations/{name}.swift"),format!("// Unconnected boundary; no provider or SDK is configured.\nprotocol {name} {{\n    {method}\n}}\n"))?;
         }
-        if args.astro {
-            let package = json!({"name":app.slug,"private":true,"scripts":{"build":"astro build"},"engines":{"node":">=22.23.4"},"dependencies":{"astro":"7.5.0"}});
-            self.file("website/package.json", format!("{package:#}\n"))?;
-            // The approved ASCII display-name alphabet excludes HTML and Astro metacharacters.
-            self.file("website/src/pages/index.astro",format!("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\" /><title>{}</title></head><body></body></html>\n",app.name))?;
+        if let Some(preset) = args.preset {
+            self.file(
+                "Sources/App/MonetizationModel.swift",
+                format!(
+                    "enum MonetizationModel: String {{\n    case freemium, hardPaywall\n\n    static let approved: Self = .{}\n}}\n",
+                    match preset {
+                        Preset::IosFreemium => "freemium",
+                        Preset::IosHardPaywall => "hardPaywall",
+                    },
+                ),
+            )?;
         }
         Ok(())
     }
@@ -232,10 +370,12 @@ impl Tree {
         root: &Path,
         existing_allowed: &BTreeSet<String>,
         resume: bool,
+        d: Deadline,
     ) -> Outcome<Vec<String>> {
         let mut missing = Vec::new();
         let mut unique = BTreeSet::new();
         for (name, bytes) in &self.0 {
+            d.left()?;
             if !unique.insert(name.to_lowercase()) {
                 return Err(conflict());
             }
@@ -243,18 +383,25 @@ impl Tree {
             match operation::owned_path(root, &path, bytes.is_none()) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => missing.push(name.clone()),
                 Err(_) => return Err(unsafe_path()),
-                Ok(_) => {
+                Ok(meta) => {
+                    if name.starts_with("Config/SDK.")
+                        && name.ends_with(".local.xcconfig")
+                        && meta.mode() & 0o777 != 0o600
+                    {
+                        return Err(unsafe_path());
+                    }
                     if !resume && !existing_allowed.contains(name.as_str()) {
                         return Err(conflict());
                     }
                     if let Some(bytes) = bytes {
-                        if config::read(&path)? != *bytes {
+                        if !init::matches_file(&path, bytes.as_bytes())? {
                             return Err(conflict());
                         }
                     } else if managed(name) {
                         // Never resume into edited source, test or site trees.
                         // Only enumerate known owned directories, never their unknown children.
                         for entry in fs::read_dir(&path)? {
+                            d.left()?;
                             let child = entry?.file_name();
                             let child = child.to_str().ok_or_else(unsafe_path)?;
                             if !self.0.contains_key(&format!("{name}/{child}")) {
@@ -271,20 +418,40 @@ impl Tree {
 
 pub(crate) fn run(args: Args) -> u8 {
     Report::<ResultFields>::perform("scaffold", &args.common, |r, d| {
+        let planning = crate::profile::phase("scaffold.plan");
         let host = plan::host()?;
         let name = args.identity.name.as_deref().unwrap_or_default();
-        if args.template_version != "1"
+        if !matches!(args.template_version.as_str(), "1" | "2")
             || !config::display_name(name)
             || !name.as_bytes()[0].is_ascii_alphanumeric()
             || name.trim() != name
-            || config::version(&args.deployment_target).is_none()
+            || config::version(&args.deployment_target).is_none_or(|version| {
+                args.template_version == "2" && version.first().is_none_or(|&major| major < 16)
+            })
             || [&args.marketing_version, &args.build]
                 .iter()
                 .any(|s| !archive::valid_number(s) || config::version(s).is_none())
         {
             return Err(Failed::new(
                 "invalid_template",
-                "Use template 1, a plain Xcode name beginning with a letter or digit, an iOS target and literal numeric versions.",
+                "Use template 1 or 2, a plain Xcode name beginning with a letter or digit, an iOS target (16 or later for template 2) and literal numeric versions.",
+            ));
+        }
+        if args.template_version == "1"
+            && (args.preset.is_some()
+                || args.sdk_spec.is_some()
+                || args.astro_content.is_some()
+                || args.astro_lock.is_some())
+        {
+            return Err(Failed::new(
+                "scaffold_template_option",
+                "Use template 2 for presets, SDK specs and approved Astro inputs.",
+            ));
+        }
+        if args.preset.is_some() && !args.identity.integration.contains(&Service::RevenueCat) {
+            return Err(Failed::blocked(
+                "scaffold_preset_integration",
+                "Select the approved RevenueCat integration explicitly when using a paid preset.",
             ));
         }
         let root = init::resolve(&args.common, &host)?;
@@ -340,6 +507,7 @@ pub(crate) fn run(args: Args) -> u8 {
                 .map(str::to_owned),
         );
         let receipt = existing(&root, RECEIPT)?;
+        let bundle = format!("{name}.xcodeproj");
         if !absent.contains(&".") {
             for entry in fs::read_dir(&root)? {
                 d.left()?;
@@ -350,7 +518,9 @@ pub(crate) fn run(args: Args) -> u8 {
                     && (matches!(
                         file,
                         RECEIPT | "project.yml" | "Config" | "Sources" | "Tests" | "UITests"
-                    ) || args.astro && file == "website");
+                    ) || args.astro && file == "website"
+                        || args.template_version == "2" && file == ".gitignore"
+                        || file == bundle);
                 if !generated && !allowed.contains(file) {
                     return Err(conflict());
                 }
@@ -361,29 +531,58 @@ pub(crate) fn run(args: Args) -> u8 {
             }
         }
         let (app, manifest, context) = init::declarations(&root, &host, &args.identity)?;
+        let sdk = sdk::Spec::load(&args, &host.cwd, &root)?;
+        let website = astro::Site::load(&args, &host.cwd, &root)?;
         for path in &init::PATHS[2..] {
             tree.directory(path)?;
         }
-        tree.file(
-            "biner.toml",
-            match manifest {
-                Some(t) => t,
-                None => config::read(&root.join("biner.toml"))?,
-            },
-        )?;
+        let can_set = manifest.is_some();
+        let manifest = match manifest {
+            Some(t) => t,
+            None => config::read(&root.join("biner.toml"))?,
+        };
+        let manifest = if sdk.cloudkit_container.is_some() || website.has_content() {
+            let mut table: toml::Table = toml::from_str(&manifest).map_err(|_| conflict())?;
+            let identity = table
+                .get_mut("app")
+                .and_then(toml::Value::as_table_mut)
+                .ok_or_else(conflict)?;
+            if let Some(container) = &sdk.cloudkit_container {
+                approved(identity, can_set, "cloudkit_container_id", container)?;
+            }
+            website.bind(identity, can_set)?;
+            if can_set {
+                toml::to_string(&table).map_err(|_| conflict())?
+            } else {
+                manifest
+            }
+        } else {
+            manifest
+        };
+        tree.file("biner.toml", manifest)?;
         tree.file(CONTEXT, existing(&root, CONTEXT)?.unwrap_or(context))?;
-        let automation = existing(&root, AUTOMATION)?.unwrap_or_else(|| format!(
-            "schema_version = 1\nscope = \"app\"\n\n[release]\nversion = \"{}\"\nbuild_number = \"{}\"\n",
-            args.marketing_version, args.build
-        ));
-        let release = plan::Spec::parse(&automation)?.release;
+        let previous_automation = existing(&root, AUTOMATION)?;
+        let automation = match previous_automation {
+            Some(text) => text,
+            None => website.automation(sdk.automation(format!(
+                "schema_version = 1\nscope = \"app\"\n\n[release]\nversion = \"{}\"\nbuild_number = \"{}\"\n",
+                args.marketing_version, args.build
+            ))),
+        };
+        let spec = plan::Spec::parse(&automation)?;
+        website.check_automation(&spec)?;
+        sdk.check_automation(&spec)?;
+        let release = spec.release;
         if release.version.as_ref() != Some(&args.marketing_version)
             || release.build_number.as_ref() != Some(&args.build)
         {
             return Err(conflict());
         }
         tree.file(AUTOMATION, automation)?;
-        tree.native(&app, &args)?;
+        tree.native(&app, &args, &sdk)?;
+        let out = &mut r.result;
+        out.website = website.generate(&mut tree, &app, d)?;
+        out.sdk = sdk.states(&args.identity.integration, false);
         let mut proposed_rules = vec![tree.contents(rules)?];
         if workflow.eq_ignore_ascii_case("AGENTS.md") {
             proposed_rules.push(tree.contents(workflow)?);
@@ -397,11 +596,15 @@ pub(crate) fn run(args: Args) -> u8 {
             tree.contents("project.yml")?,
             &args.identity.integration,
         )?;
-        let out = &mut r.result;
         out.identity = Some(app);
-        out.template_version = 1;
+        out.template_version = if args.template_version == "2" { 2 } else { 1 };
         out.astro = args.astro;
-        out.next_action = NEXT;
+        out.preset = args.preset;
+        out.next_action = if args.template_version == "1" && !args.generate {
+            LEGACY_NEXT
+        } else {
+            NEXT
+        };
         out.integrations = args.identity.integration.iter().map(|s| s.slug()).collect();
         out.integrations.sort_unstable();
         out.integrations.dedup();
@@ -415,9 +618,22 @@ pub(crate) fn run(args: Args) -> u8 {
                     .insert(name.clone(), plan::hash(contents.as_bytes()));
             }
         }
-        let proof = json!({"schema_version":1,"template_version":1,"identity":out.identity,"integrations":out.integrations,"astro":out.astro,"paths":out.paths,"sha256":out.sha256});
-        tree.file(RECEIPT, format!("{proof:#}\n"))?;
-        let mut paths = tree.check(&root, &allowed, receipt.is_some())?;
+        let mut proof = json!({"schema_version":1,"template_version":out.template_version,"identity":out.identity,"integrations":out.integrations,"astro":out.astro,"paths":out.paths,"sha256":out.sha256});
+        if let Some(preset) = args.preset {
+            proof["preset"] = json!(preset);
+        }
+        let proof = format!("{proof:#}\n");
+        tree.file(RECEIPT, proof)?;
+        let mut paths = tree.check(&root, &allowed, receipt.is_some(), d)?;
+        let basis = plan::digest(&(
+            tree.contents(RECEIPT)?,
+            sdk.lock.as_deref().map(|lock| plan::hash(lock.as_bytes())),
+        ))?;
+        let xcode = xcode::Generation::new(&root, bundle, basis);
+        let generated = xcode.preflight(&sdk, args.generate, &mut out.xcode, d)?;
+        if out.xcode.is_some() {
+            out.xcode_project = Some(xcode.name.clone());
+        }
         if absent.contains(&".") {
             out.missing.push(".".into());
         }
@@ -426,7 +642,20 @@ pub(crate) fn run(args: Args) -> u8 {
             out.missing.push(RECEIPT.into());
         }
         out.missing.extend(paths);
+        let generator = if args.execute && args.generate && !generated {
+            if matches!(out.xcode, Some(xcode::State::SwiftLockMissing)) {
+                return Err(Failed::blocked(
+                    "scaffold_swift_lock_missing",
+                    xcode::State::SwiftLockMissing.label(),
+                ));
+            }
+            Some(xcode::Tool::resolve(&root, d)?)
+        } else {
+            None
+        };
+        drop(planning);
         if args.execute {
+            let _creating = crate::profile::phase("scaffold.create");
             r.stage = "creating";
             for name in &out.missing {
                 d.left()?;
@@ -444,18 +673,31 @@ pub(crate) fn run(args: Args) -> u8 {
                 }
                 out.created.push(name.clone());
             }
-            if !tree.check(&root, &allowed, true)?.is_empty() {
+            if !tree.check(&root, &allowed, true, d)?.is_empty() {
                 return Err(conflict());
             }
             config::automation(Some(&root), &host)?;
             out.missing.clear();
+            out.sdk = sdk.states(&args.identity.integration, true);
+            if let Some(website) = &mut out.website {
+                website.mark_created();
+            }
+            drop(_creating);
             r.stage = "scaffolded";
+            if let Some(generator) = generator {
+                r.stage = "xcodegen";
+                xcode.generate(generator, &tree, &args, &sdk, d)?;
+                out.xcode = Some(xcode::State::Generated);
+                out.created.push(xcode.name);
+                r.stage = "scaffolded";
+            }
             r.text.push(format!("Created {} paths.", out.created.len()));
         } else {
             r.stage = "PLANNED";
             r.status = "PLANNED";
             r.text.push(format!(
-                "Template 1: {name} · {} · {}",
+                "Template {}: {name} · {} · {}",
+                out.template_version,
                 args.identity.slug.as_deref().unwrap_or_default(),
                 args.identity.bundle_id.as_deref().unwrap_or_default()
             ));
@@ -467,7 +709,14 @@ pub(crate) fn run(args: Args) -> u8 {
             }
             r.text.push(format!("Missing: {}", out.missing.join(", ")));
         }
-        r.text.push(NEXT.into());
+        if let Some(state) = out.xcode {
+            r.text.push(format!("Xcode project: {}", state.label()));
+        }
+        if let Some(website) = &out.website {
+            r.text
+                .extend(website.blockers.iter().map(|blocker| (*blocker).into()));
+        }
+        r.text.push(out.next_action.into());
         Ok(())
     })
 }

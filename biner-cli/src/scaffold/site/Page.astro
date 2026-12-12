@@ -1,0 +1,43 @@
+---
+import content from '../content.json';
+
+interface Props {
+  page: { heading: string; description: string; paragraphs: string[] };
+  route: string;
+}
+
+const { page, route } = Astro.props;
+const title = `${page.heading} | ${content.name}`;
+const canonical = route ? `${content.origin}${route}` : null;
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={page.description} />
+    {canonical && <link rel="canonical" href={canonical} />}
+    {!canonical && <meta name="robots" content="noindex" />}
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={page.description} />
+    <meta property="og:site_name" content={content.name} />
+    <meta property="og:type" content="website" />
+    {canonical && <meta property="og:url" content={canonical} />}
+  </head>
+  <body>
+    <header><a href="/">{content.name}</a></header>
+    <main>
+      <h1>{page.heading}</h1>
+      {page.paragraphs.map((paragraph) => <p>{paragraph}</p>)}
+      {route === '/support/' && <p><a href={`mailto:${content.contact}`}>{content.contact}</a></p>}
+    </main>
+    <footer>
+      <nav aria-label="Legal and support">
+        <a href="/privacy/">Privacy</a>
+        <a href="/support/">Support</a>
+        {content.eula && <a href={content.eula}>Terms</a>}
+      </nav>
+    </footer>
+  </body>
+</html>

@@ -152,6 +152,7 @@ fn deliver(
         ));
     }
     report.stage = "cloudflare_discovery";
+    let discovery = crate::profile::phase("cloudflare.discovery");
     let mut keys = [
         format!(
             "cloudflare-worker:{}/{}",
@@ -212,6 +213,7 @@ fn deliver(
     };
     report.result.action = Some(action);
     let actions = json!({"action":action, "environment":"production", "target":target, "previous":previous, "inputs":inputs, "bind_domain":previous.domain_id.is_none()});
+    drop(discovery);
     report.stage = "approval";
     let approval = plan::authorize(
         host,
@@ -276,6 +278,7 @@ fn deliver(
         return Err(plan::stale());
     }
     report.stage = "cloudflare_upload";
+    let upload_phase = crate::profile::phase("cloudflare.upload");
     let deploy = node.deploy(upload.path(), &cli, &target.account, &message, Some(&token))?;
     d.left()?;
     operation::save_receipt(&path, &intent)?;
@@ -284,6 +287,7 @@ fn deliver(
     // must still match the unique version annotation via the authenticated API.
     let reply = operation::capture(deploy, d, 128 * 1024);
     let returned = reply.as_ref().ok().and_then(|r| returned_id(&r.stdout));
+    drop(upload_phase);
     report.stage = "verify_upload";
     let current = target.observe(&token, d).map_err(|_| plan::unresolved())?;
     if !intent.proves(&current, returned) {
@@ -1159,6 +1163,7 @@ impl Node {
 }
 
 fn build_site(dir: &Path, node: &Node, policy: &Pages<'_>, d: Deadline) -> Outcome<Output> {
+    let _phase = crate::profile::phase("astro.build");
     let modules = dir.join("node_modules");
     fs::create_dir(modules.join(".bin"))?;
     symlink("../astro/bin/astro.mjs", modules.join(".bin/astro"))?;
@@ -1507,6 +1512,7 @@ fn public_get(domain: &str, path: &str, d: Deadline) -> Outcome<(String, Vec<u8>
     let status = std::str::from_utf8(&out.stdout[index + 1..])
         .unwrap_or_default()
         .to_owned();
+    crate::profile::http();
     out.stdout.truncate(index);
     Ok((status, out.stdout))
 }

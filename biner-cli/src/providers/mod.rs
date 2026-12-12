@@ -6,6 +6,7 @@ pub(crate) mod sentry;
 mod session;
 
 use crate::{
+    config::Service,
     operation::{self, Deadline, Failed, Outcome},
     process,
 };
@@ -25,6 +26,96 @@ pub(crate) struct Discovery {
     pub changes: Vec<Change>,
     pub blockers: Vec<String>,
     pub evidence: Value,
+}
+
+pub(super) fn with_evidence<T>(outcome: Outcome<T>, evidence: &Value) -> Outcome<T> {
+    outcome.map_err(|mut error| {
+        if error.partial_evidence.is_none() {
+            error.partial_evidence = Some(Box::new(evidence.clone()));
+        }
+        error
+    })
+}
+
+/// Map the adapter's stable exact failure code to a cross-provider category.
+pub(crate) fn category(code: &str) -> &'static str {
+    match code {
+        "asc_unavailable" | "spawn_error" => "missing_tool",
+        "provider_access_denied" | "asc_access_denied" | "posthog_project_denied" => {
+            "missing_scope"
+        }
+        "timeout"
+        | "provider_transport"
+        | "provider_http"
+        | "revenuecat_operation_failed"
+        | "sentry_command_failed" => "transient_read_failure",
+        "cancelled" => "cancelled",
+        "mutation_unresolved" | "asc_operation_unverified" => "unverified_write",
+        "stale_plan" => "changed_inputs",
+        "cache_busy" => "concurrent_operation",
+        "provider_conflict" | "asc_conflict" => "conflict",
+        "unsupported_capability" => "unsupported_capability",
+        "cloudflare_token" | "asc_authentication_failed" | "asc_web_session_unavailable" => {
+            "missing_credentials"
+        }
+        _ if code.ends_with("_rate_limited") => "rate_limit",
+        _ if code.ends_with("_credentials_missing")
+            || code.ends_with("_credentials_unavailable") =>
+        {
+            "missing_credentials"
+        }
+        _ if code.ends_with("_contract_unsupported") || code == "cli_session_unsupported" => {
+            "unsupported_version_or_tool"
+        }
+        _ if code.ends_with("_mismatch") => "identity_mismatch",
+        _ if code.ends_with("_conflict") => "conflict",
+        _ if code.ends_with("_invalid") || code.starts_with("invalid_") => "invalid_inputs",
+        _ if code.ends_with("_unverified") => "unverified",
+        _ => "missing_prerequisite",
+    }
+}
+
+pub(crate) fn later_checks(service: Service) -> &'static [&'static str] {
+    match service {
+        Service::Asc => &[
+            "signed_archive",
+            "build_processing",
+            "review",
+            "public_availability",
+        ],
+        Service::CloudKit => &[
+            "signed_app_entitlements",
+            "runtime_sync",
+            "production_schema_when_required",
+        ],
+        Service::RevenueCat => &["runtime_purchase_and_restore", "production_release_binding"],
+        Service::Sentry | Service::PostHog => {
+            &["runtime_sdk_initialization", "scoped_event_ingestion"]
+        }
+        Service::Cloudflare => &[
+            "offline_site_build",
+            "deployment",
+            "live_route_verification",
+        ],
+        Service::OpenAso => &[],
+    }
+}
+
+// Honor a provider's delay rather than retrying early. Release the caller
+// promptly on cancellation; a server cannot force this operation to sleep.
+pub(super) fn retry_after(wait: Duration, d: Deadline) -> Outcome<bool> {
+    if wait > Duration::from_secs(15) || !d.left().is_ok_and(|left| left > wait) {
+        return Ok(false);
+    }
+    let end = std::time::Instant::now() + wait;
+    while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+        if crate::build_process::cancelled() {
+            return Err(Failed::new("cancelled", "Provider retry was cancelled."));
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+    crate::profile::retry();
+    Ok(true)
 }
 
 fn request_allowed(host: &str, path: &str, token: &str) -> bool {
@@ -115,6 +206,9 @@ pub(crate) fn http(
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or_default();
+        if (100..=599).contains(&code) {
+            crate::profile::http();
+        }
         let transient = if out.status.success() {
             matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
         } else {
@@ -126,11 +220,9 @@ pub(crate) fn http(
             } else {
                 delay.parse().ok()
             };
-            if let Some(wait) = seconds
-                .map(Duration::from_secs)
-                .filter(|wait| d.left().is_ok_and(|left| left > *wait))
+            if let Some(wait) = seconds.map(Duration::from_secs)
+                && retry_after(wait, d)?
             {
-                std::thread::sleep(wait);
                 continue;
             }
         }

@@ -21,6 +21,7 @@ use std::{
 };
 
 mod audit;
+mod visual;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -43,6 +44,13 @@ pub(crate) struct Args {
         value_name = "PATH"
     )]
     visual_report: Option<PathBuf>,
+    /// Compare retained simulator captures to approved exports using a project-relative JSON spec.
+    /// Writes private review aids only, never a visual report or approval.
+    #[arg(long, requires = "candidate", conflicts_with_all = ["visual_report", "bind_archive", "audit"], value_name = "SPEC")]
+    visual_diff: Option<PathBuf>,
+    /// Limit the visual diagnostic to the named screen; repeat for other screens.
+    #[arg(long, requires = "visual_diff", value_name = "ID")]
+    screen: Vec<String>,
     /// Bind the reviewed candidate to a matching Biner xcarchive. Does not approve release.
     #[arg(long, requires = "candidate", value_name = "PATH")]
     bind_archive: Option<PathBuf>,
@@ -97,6 +105,8 @@ pub(crate) struct ResultFields {
     bound: Option<Bound>,
     #[serde(skip_serializing_if = "Option::is_none")]
     production_audit: Option<audit::ResultFields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visual_diagnostic: Option<visual::ResultFields>,
 }
 
 #[derive(Serialize)]
@@ -149,19 +159,24 @@ pub(crate) fn run(args: Args) -> u8 {
         if args.audit {
             report.stage = "production_audit";
         }
+        let selection = crate::profile::phase("qa_project_selection");
         let host = plan::host()?;
         if args.audit {
             config::check_project_input(args.common.project.as_deref(), &host)?;
         }
         let p = config::automation(args.common.project.as_deref(), &host)?;
+        drop(selection);
         if args.audit {
+            let _phase = crate::profile::phase("qa_production_audit");
             return audit::run(&host, &p, d, report);
         }
         report.project_path = Some(build::path_text(&p.root));
         let _lock = (!args.plan)
             .then(|| plan::lock(&host, &p.root))
             .transpose()?;
-        if let (Some(candidate), Some(archive)) = (&args.candidate, &args.bind_archive) {
+        if let (Some(candidate), Some(spec)) = (&args.candidate, &args.visual_diff) {
+            visual::run(&host, &p, d, report, candidate, spec, &args.screen)
+        } else if let (Some(candidate), Some(archive)) = (&args.candidate, &args.bind_archive) {
             report.result.bound = Some(bind(&host, &p, d, report, candidate, archive)?);
             Ok(())
         } else {
@@ -328,6 +343,7 @@ fn prepare(
     d: Deadline,
     fields: &mut ResultFields,
 ) -> Outcome<Prepared> {
+    let _phase = crate::profile::phase("qa_preflight");
     let q = &p.spec.qa;
     // Report known gates even when there is no native target or journey yet.
     fields.purchase_required = p.enabled(config::Service::RevenueCat)
@@ -646,6 +662,8 @@ struct Batch {
     xcresult: Option<PathBuf>,
     sha256: Option<String>,
     assertions_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    accessibility: Vec<visual::CaseObservation>,
 }
 
 fn save(path: &Path, value: &impl Serialize) -> Outcome {
@@ -712,7 +730,9 @@ fn collect(
     prepared: &Prepared,
     folder: &Path,
 ) -> Outcome<Candidate> {
+    let _collection = crate::profile::phase("qa_collect");
     report.stage = "build";
+    let simulator_preflight = crate::profile::phase("qa_simulator_preflight");
     let mut rt = Runtime::resolve(host, Some(selected(p)), Role::Primary, false, report, d)?;
     let build = &prepared.build;
     if rt.root != p.root
@@ -727,6 +747,7 @@ fn collect(
     }
     rt.preflight()?;
     let cache = rt.cache()?;
+    drop(simulator_preflight);
     let start = operation::now();
     let mut product = None;
     let mut captures = Vec::new();
@@ -747,6 +768,7 @@ fn collect(
             continue;
         }
         let mut launched = Report::new("run");
+        let launch_phase = crate::profile::phase("qa_screen_launch");
         let current = run::launch(
             &rt,
             &cache,
@@ -761,6 +783,7 @@ fn collect(
             report.diagnostics = launched.diagnostics;
             report.diagnostics_truncated = launched.diagnostics_truncated;
         })?;
+        drop(launch_phase);
         match &product {
             Some(hash) if hash != &current.sha256 => return Err(stale()),
             None => {
@@ -776,6 +799,7 @@ fn collect(
             _ => (),
         }
         report.stage = "capture";
+        let _capture = crate::profile::phase("qa_screen_capture");
         // A settling interval only; foreground and parity require independent visual review.
         std::thread::sleep(d.left()?.min(Duration::from_secs(1)));
         match screenshot::capture(&rt, None, false, &mut Report::new("screenshot")) {
@@ -797,7 +821,10 @@ fn collect(
     report.stage = "logs";
     let mut log = Report::new("logs");
     let minutes = (operation::now().saturating_sub(start) / 60 + 1).min(1440) as u32;
-    let collected = logs::collect(&rt, minutes, 500, Some(start), false, &mut log);
+    let collected = {
+        let _phase = crate::profile::phase("qa_log_evidence");
+        logs::collect(&rt, minutes, 500, Some(start), false, &mut log)
+    };
     let coverage = log.result.coverage();
     report.result.logs = Some(log.result.coverage());
     let checked = if coverage.crashes > 0 {
@@ -824,6 +851,7 @@ fn collect(
             continue;
         }
         report.stage = phase;
+        let _suite = crate::profile::phase("qa_verified_test_batch");
         let outcome = (|| {
             match phase {
                 "cloudkit_peer" => rt.switch_cloudkit(Role::Peer)?,
@@ -855,6 +883,7 @@ fn collect(
                     xcresult: None,
                     sha256: None,
                     assertions_sha256: None,
+                    accessibility: Vec::new(),
                 });
             }
         }
@@ -919,6 +948,8 @@ struct Assertion {
     test_id: String,
     identity: Identity,
     observation: Observation,
+    #[serde(default)]
+    accessibility: Vec<visual::Observation>,
 }
 
 #[derive(Deserialize)]
@@ -1202,6 +1233,7 @@ impl Assertions<'_> {
         let exact = child.result.exact.ok_or_else(assertion_missing)?;
         let required = phase != "optional";
         let mut proofs = Vec::new();
+        let mut accessibility = Vec::new();
         let mut activated = BTreeSet::new();
         let mut restored = BTreeSet::new();
         if required {
@@ -1293,6 +1325,21 @@ impl Assertions<'_> {
                     }
                     _ => return Err(assertion_missing()),
                 }
+                if !assertion.accessibility.is_empty() {
+                    let target = id.split_once('/').ok_or_else(assertion_missing)?.0;
+                    if phase != "primary"
+                        || tests.targets.get(target) != Some(&config::TestKind::Ui)
+                        || assertion.accessibility.len() > 8
+                        || accessibility.len() >= 32
+                        || !visual::observations_valid(&assertion.accessibility, &q.screens)
+                    {
+                        return Err(assertion_missing());
+                    }
+                    accessibility.push(visual::CaseObservation {
+                        test_id: assertion.test_id,
+                        observations: assertion.accessibility,
+                    });
+                }
                 proofs.push(digest);
             }
         }
@@ -1311,6 +1358,7 @@ impl Assertions<'_> {
             xcresult: Some(path),
             sha256: Some(sha256),
             assertions_sha256: required.then(|| plan::digest(&proofs)).transpose()?,
+            accessibility,
         })
     }
 }
@@ -1362,13 +1410,10 @@ fn digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn reopen(
+fn read_candidate(
     host: &BuildHost,
     p: &AutomationProject,
-    d: Deadline,
-    prepared: &Prepared,
     supplied: &Path,
-    report: &mut Report<ResultFields>,
 ) -> Outcome<(PathBuf, Candidate)> {
     let root = plan::dir(host, &p.root, "qa")?;
     let path = host.cwd.join(supplied);
@@ -1385,18 +1430,75 @@ fn reopen(
         return Err(stale());
     }
     let proof: Candidate = operation::read_receipt(&path).map_err(|_| stale())?;
-    let build = &prepared.build;
     if proof.schema_version != 1
         || folder.file_name().and_then(|s| s.to_str()) != Some(proof.run_id.as_str())
         || proof.root != p.root
-        || proof.target != build.app_target
-        || proof.scheme != build.scheme
         || proof.configuration != "Debug"
+        || !matches_release(p, &proof.identity)
+        || !digest(&proof.product_sha256)
+        || !digest(&proof.lineage.sha256)
+    {
+        return Err(stale());
+    }
+    Ok((path, proof))
+}
+
+fn capture_path(cache: &Path, file: &Path) -> Outcome<PathBuf> {
+    let parent = file.parent().ok_or_else(stale)?;
+    if parent.parent() != Some(cache)
+        || parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_none_or(|s| !s.starts_with("screen-"))
+        || file.file_name().is_none_or(|s| s != "capture.png")
+    {
+        return Err(stale());
+    }
+    match operation::owned_path(cache, file, false) {
+        Ok(meta) if meta.mode() & 0o777 == 0o600 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Failed::blocked(
+                "qa_capture_missing",
+                "The retained simulator capture is unavailable.",
+            ));
+        }
+        _ => return Err(stale()),
+    }
+    file.strip_prefix(cache)
+        .map(Path::to_path_buf)
+        .map_err(|_| stale())
+}
+
+fn verified_batch(slot: &Path, batch: &Batch, d: Deadline) -> Outcome {
+    let xcresult = batch.xcresult.as_deref().ok_or_else(stale)?;
+    if batch.status != "PASS"
+        || batch.required && !batch.assertions_sha256.as_deref().is_some_and(digest)
+        || xcresult.file_name().is_none_or(|s| s != "tests.xcresult")
+        || xcresult.parent().and_then(Path::parent) != Some(slot)
+        || operation::owned_path(slot, xcresult, true).is_err()
+        || archive_fs::digest_tree(xcresult, d)? != *batch.sha256.as_ref().ok_or_else(stale)?
+    {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+fn reopen(
+    host: &BuildHost,
+    p: &AutomationProject,
+    d: Deadline,
+    prepared: &Prepared,
+    supplied: &Path,
+    report: &mut Report<ResultFields>,
+) -> Outcome<(PathBuf, Candidate)> {
+    let _phase = crate::profile::phase("qa_revalidate_candidate");
+    let (path, proof) = read_candidate(host, p, supplied)?;
+    let build = &prepared.build;
+    if proof.target != build.app_target
+        || proof.scheme != build.scheme
         || proof.lineage != prepared.lineage
         || proof.fingerprint != prepared.fingerprint
         || Some(&proof.identity.bundle_id) != build.bundle_id.as_ref()
-        || !matches_release(p, &proof.identity)
-        || !digest(&proof.product_sha256)
         || proof.coverage.crashes != 0
         || !matches!(proof.coverage.unified_log.as_str(), "verified" | "partial")
         || proof.captures.len() != p.spec.qa.screens.len()
@@ -1424,17 +1526,8 @@ fn reopen(
         let stage = format!("capture:{}", screen.id);
         match (&capture.capture, &capture.capture_sha256) {
             (Some(file), Some(hash)) => {
-                let parent = file.parent().ok_or_else(stale)?;
-                if parent.parent() != Some(cache.as_path())
-                    || parent
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_none_or(|s| !s.starts_with("screen-"))
-                    || file.file_name().is_none_or(|s| s != "capture.png")
-                    || !operation::owned_path(&cache, file, false)
-                        .is_ok_and(|meta| meta.mode() & 0o777 == 0o600)
-                    || archive_fs::digest_file(file, d)? != *hash
-                {
+                capture_path(&cache, file).map_err(|_| stale())?;
+                if archive_fs::digest_file(file, d)? != *hash {
                     return Err(stale());
                 }
                 fields.mark(&stage, "PASS", "reused", None);
@@ -1475,16 +1568,7 @@ fn reopen(
             );
             continue;
         }
-        let xcresult = batch.xcresult.as_deref().ok_or_else(stale)?;
-        if batch.status != "PASS"
-            || batch.required && !batch.assertions_sha256.as_deref().is_some_and(digest)
-            || xcresult.file_name().is_none_or(|s| s != "tests.xcresult")
-            || xcresult.parent().and_then(Path::parent) != Some(slot.as_path())
-            || operation::owned_path(&slot, xcresult, true).is_err()
-            || archive_fs::digest_tree(xcresult, d)? != *batch.sha256.as_ref().ok_or_else(stale)?
-        {
-            return Err(stale());
-        }
+        verified_batch(&slot, batch, d)?;
         fields.mark(phase, "PASS", "reused", None);
     }
     if batches.next().is_some() {
@@ -1596,6 +1680,7 @@ fn review(
     candidate: &mut Candidate,
     supplied: Option<&Path>,
 ) -> Outcome {
+    let _phase = crate::profile::phase("qa_validate_visual_review");
     let local = path.with_file_name("visual.json");
     let input = match supplied {
         Some(external) => host.cwd.join(external),
@@ -1686,6 +1771,7 @@ pub(crate) fn bind(
     candidate: &Path,
     archive: &Path,
 ) -> Outcome<Bound> {
+    let _phase = crate::profile::phase("qa_bind_archive");
     report.stage = "bind_qa";
     report.result.checks.clear();
     let prepared = prepare(host, p, d, &mut report.result)?;

@@ -1,6 +1,7 @@
 //! OpenASO research, local ranking history and separately approved tracking.
 mod evidence;
 mod history;
+mod intelligence;
 mod mcp;
 mod research;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use mcp::{Client, Tool, invalid};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -26,6 +27,9 @@ use std::{
 pub(crate) struct Config {
     keywords: Vec<String>,
     tracked_app: Option<String>,
+    relevance: BTreeMap<String, BTreeMap<String, u8>>,
+    non_brand_keywords: BTreeMap<String, Vec<String>>,
+    scoring: intelligence::Scoring,
 }
 
 #[derive(clap::Args)]
@@ -42,9 +46,21 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with = "track")]
     rankings: bool,
     /// Compare saved ranking observations locally; never contact OpenASO.
-    #[arg(long, conflicts_with_all = ["rankings", "export", "track", "plan", "auth", "execute", "approve"])]
+    #[arg(long, conflicts_with_all = ["rankings", "export", "track", "plan", "auth", "execute", "approve", "opportunities", "competitors", "compare_storefronts", "metadata_audit"])]
     history: bool,
-    /// Export research to a new, private JSON file; never overwrite.
+    /// Review keyword opportunities with explicit relevance and comparable local rank changes.
+    #[arg(long, conflicts_with = "track")]
+    opportunities: bool,
+    /// Scorecards for up to 10 explicitly selected public ASC app IDs.
+    #[arg(long, value_name = "CSV", conflicts_with = "track")]
+    competitors: Option<String>,
+    /// Compare exactly two or three OpenASO storefronts without pooling their data.
+    #[arg(long, value_name = "CSV", conflicts_with_all = ["storefront", "track"])]
+    compare_storefronts: Option<String>,
+    /// Audit approved local ASC metadata for one explicit locale and storefront without network access.
+    #[arg(long, value_name = "LOCALE", requires = "storefront", conflicts_with_all = ["opportunities", "competitors", "compare_storefronts", "rankings", "track"])]
+    metadata_audit: Option<String>,
+    /// Export to a new private .json file (or .md for an intelligence report); never overwrite.
     #[arg(long, value_name = "PATH", conflicts_with = "track")]
     export: Option<PathBuf>,
     /// Plan adding keywords to one already tracked app, instead of research.
@@ -79,6 +95,8 @@ struct ResultFields {
     history: Option<Vec<history::Row>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intelligence: Option<intelligence::Brief>,
 }
 
 type AsoReport = Report<ResultFields>;
@@ -90,8 +108,12 @@ pub(crate) fn readiness(host: &BuildHost, d: Deadline) -> Outcome {
 
 pub(crate) fn run(args: Args) -> u8 {
     AsoReport::perform("aso", &args.common, |report, d| {
-        let host = plan::host()?;
-        let p = config::automation(args.common.project.as_deref(), &host)?;
+        let (host, p) = {
+            let _phase = crate::profile::phase("aso.project");
+            let host = plan::host()?;
+            let p = config::automation(args.common.project.as_deref(), &host)?;
+            (host, p)
+        };
         report.project_path = Some(build::path_text(&p.root));
         if args.track && args.execute {
             let _lock = plan::lock(&host, &p.root)?;
@@ -128,19 +150,27 @@ fn perform(
     d: Deadline,
     r: &mut AsoReport,
 ) -> Outcome {
-    r.result.storefront = storefront(
-        args.storefront
-            .as_deref()
-            .or(p.studio.primary_research_storefront.as_deref())
-            .unwrap_or("US"),
-    )?;
+    if args.compare_storefronts.is_none() {
+        r.result.storefront = storefront(
+            args.storefront
+                .as_deref()
+                .or(p.studio.primary_research_storefront.as_deref())
+                .unwrap_or("US"),
+        )?;
+    }
     r.result.requested = match &args.keywords {
         Some(csv) => terms(csv.split(','))?,
+        None if args.metadata_audit.is_some() && p.spec.aso.keywords.is_empty() => Vec::new(),
         None => terms(p.spec.aso.keywords.iter().map(String::as_str))?,
     };
     if args.history {
+        let _phase = crate::profile::phase("aso.history");
         return history::show(host, p, d, r);
     }
+    if let Some(locale) = &args.metadata_audit {
+        return intelligence::metadata(host, p, locale, args, d, r);
+    }
+    let intelligence = intelligence::Selection::new(args, &r.result.storefront, p)?;
     if p.disabled(Service::OpenAso) {
         return Err(Failed::blocked(
             "openaso_disabled",
@@ -179,7 +209,10 @@ fn perform(
         d,
     };
     if args.track {
+        let _phase = crate::profile::phase("aso.tracking");
         tracking(&context, args, r)
+    } else if let Some(selection) = intelligence {
+        intelligence::run(&context, args, selection, r)
     } else {
         research::collect(&context, args, r)
     }

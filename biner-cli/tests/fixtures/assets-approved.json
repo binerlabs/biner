@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "bundle_id": "org.example.orchard",
+  "version": "1.0",
+  "build_number": "42",
+  "approval": "Fixture design review 014",
+  "source_revision": "abcdef0123456789abcdef0123456789abcdef01",
+  "source_directory": "creative",
+  "locales": ["en-US"],
+  "assets": [
+    {
+      "locale": "en-US",
+      "kind": "SCREENSHOT",
+      "device": "IPHONE_61",
+      "asc_display_type": "APP_IPHONE_61",
+      "ordinal": 1,
+      "source": "home.png",
+      "width": 1179,
+      "height": 2556,
+      "sha256": "fixture-png-sha256",
+      "transform": "copy"
+    }
+  ]
+}

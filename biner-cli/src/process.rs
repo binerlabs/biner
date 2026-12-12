@@ -301,6 +301,7 @@ fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Outp
         .process_group(0)
         .spawn()
         .map_err(|_| Error::Spawn)?;
+    crate::profile::subprocess();
     let result = receive(&mut child, deadline, limit);
     if result.is_err() {
         // The group was created during spawn. The leader may have exited while a

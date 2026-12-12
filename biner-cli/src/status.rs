@@ -7,7 +7,7 @@ use crate::{
     plan,
     providers::{self, Discovery},
     release_asc::{Asc, BuildState, Cli, Transport, VersionState},
-    setup,
+    setup::{self, discovery},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,6 +55,9 @@ pub(crate) struct Args {
     /// Run only this scoped read via --auth --cli-session. A pass is not full setup readiness.
     #[arg(long, value_enum, requires = "cli_session", conflicts_with = "service")]
     check: Option<Check>,
+    /// Maximum concurrent independent authenticated read lanes. Use 1 for serial reads.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=3))]
+    jobs: u8,
 }
 #[derive(Default, Serialize)]
 struct Fields {
@@ -73,6 +76,7 @@ struct Observation {
     evidence: Value,
     reason: Option<String>,
     next_action: Option<String>,
+    failure_category: Option<&'static str>,
 }
 #[derive(Deserialize)]
 struct Binding {
@@ -82,6 +86,8 @@ struct Binding {
     fingerprint: String,
     observed_at: u64,
     status: String,
+    binding_scope: Option<String>,
+    adapter_revision: Option<u8>,
 }
 fn historical(base: &Path, p: &AutomationProject, s: Service, fp: &str) -> Option<Observation> {
     let file = base
@@ -89,25 +95,33 @@ fn historical(base: &Path, p: &AutomationProject, s: Service, fp: &str) -> Optio
         .join(format!("{}.json", setup::name(s)));
     operation::owned_path(base, &file, false).ok()?;
     let binding: Binding = operation::read_receipt(&file).ok()?;
-    if binding.schema_version != 1
-        || binding.root != p.root
+    if binding.root != p.root
         || s == Service::OpenAso
         || binding.target != setup::target(p, s)
-        || binding.fingerprint != fp
         || !matches!(binding.status.as_str(), "PASS" | "BLOCKED")
-        || binding.observed_at > operation::now()
     {
         return None;
     }
+    let age = operation::now().checked_sub(binding.observed_at)?;
+    match binding.schema_version {
+        1 if binding.fingerprint == fp => {}
+        2 if binding.binding_scope.as_deref()
+            == Some(setup::binding_scope(p, s).ok()?.as_str()) => {}
+        _ => return None,
+    }
+    let stale = age > setup::EVIDENCE_FRESH_FOR
+        || binding.fingerprint != fp
+        || binding.schema_version == 2 && binding.adapter_revision != Some(setup::ADAPTER_REVISION);
     Some(Observation {
         service: setup::name(s),
         origin: "local_receipt",
         status: "NOT_TESTED",
         observed_at: Some(binding.observed_at),
-        freshness: "historical",
+        freshness: if stale { "stale" } else { "historical" },
         evidence: json!({"previous_status":binding.status}),
         reason: Some("Historical readiness is not a current provider observation.".into()),
         next_action: Some("Use status --auth to refresh.".into()),
+        failure_category: None,
     })
 }
 fn build_status(state: BuildState) -> &'static str {
@@ -262,13 +276,27 @@ pub(crate) fn observe(
     d: Deadline,
     cli_session: bool,
 ) -> Outcome<Discovery> {
+    observe_in(host, p, s, d, cli_session, &std::sync::Mutex::default())
+}
+
+fn observe_in(
+    host: &BuildHost,
+    p: &AutomationProject,
+    s: Service,
+    d: Deadline,
+    cli_session: bool,
+    apple_context: &std::sync::Mutex<providers::apple::ReadContext>,
+) -> Outcome<Discovery> {
     require_enabled(p, s)?;
     match s {
         Service::Asc => apple(&mut Asc(Cli::verify_root(&p.root, d)?), p, d),
         Service::RevenueCat if cli_session => providers::revenuecat::session_status(p, d),
         Service::Sentry if cli_session => providers::sentry::session_status(p, d),
         Service::PostHog if cli_session => providers::posthog::session_status(p, d),
-        Service::Cloudflare if cli_session => providers::cloudflare::session_status(p, d),
+        Service::Cloudflare if cli_session => {
+            let _session = plan::target_lock(host, &p.root, "cloudflare:oauth-cache")?;
+            providers::cloudflare::session_status(p, d)
+        }
         Service::Cloudflare => providers::cloudflare::status(p, d),
         Service::OpenAso => {
             aso::readiness(host, d)?;
@@ -277,7 +305,7 @@ pub(crate) fn observe(
                 ..Default::default()
             })
         }
-        _ => setup::inspect(p, s, d),
+        _ => setup::inspect_with(p, s, d, apple_context),
     }
 }
 fn require_enabled(p: &AutomationProject, s: Service) -> Outcome {
@@ -300,8 +328,12 @@ fn cache(host: &BuildHost, p: &AutomationProject) -> Option<PathBuf> {
 }
 pub(crate) fn run(args: Args) -> u8 {
     Report::<Fields>::perform("status", &args.common, |r, d| {
-        let host = plan::host()?;
-        let p = config::automation(args.common.project.as_deref(), &host)?;
+        let (host, p) = {
+            let _phase = crate::profile::phase("status.context");
+            let host = plan::host()?;
+            let p = config::automation(args.common.project.as_deref(), &host)?;
+            (host, p)
+        };
         r.project_path = Some(build::path_text(&p.root));
         r.result.check = args.check.map(Check::label);
         let selected = args.check.map(Check::service).or(args.service);
@@ -316,11 +348,49 @@ pub(crate) fn run(args: Args) -> u8 {
         {
             r.result.last_delivery = crate::ship::historical(&p, base, d)?;
         }
-        for s in Service::ALL
+        let services = Service::ALL
             .into_iter()
             .filter(|s| selected.map_or_else(|| p.enabled(*s), |selected| selected == *s))
-        {
-            d.left()?;
+            .collect::<Vec<_>>();
+        let session = |s| {
+            args.cli_session
+                && matches!(
+                    s,
+                    Service::RevenueCat | Service::Sentry | Service::PostHog | Service::Cloudflare
+                )
+        };
+        let apple = std::sync::Mutex::default();
+        let observations = if args.auth {
+            discovery::read(
+                &services,
+                args.jobs,
+                d,
+                |s| {
+                    if session(s) {
+                        s
+                    } else {
+                        discovery::setup_lane(s)
+                    }
+                },
+                |s, deadline| match args.check {
+                    Some(check) => require_enabled(&p, s).and_then(|()| match check {
+                        Check::RevenuecatCatalog => {
+                            providers::revenuecat::session_catalog(&p, deadline)
+                        }
+                        Check::CloudkitAssociation => {
+                            let _session =
+                                plan::target_lock(&host, &p.root, "asc:private-web-file-session")?;
+                            providers::apple::cloudkit_association(&p, deadline)
+                        }
+                    }),
+                    None => observe_in(&host, &p, s, deadline, session(s), &apple),
+                },
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut fresh = observations.into_iter();
+        for s in services {
             let mut row = Observation {
                 service: setup::name(s),
                 origin: "local",
@@ -330,6 +400,7 @@ pub(crate) fn run(args: Args) -> u8 {
                 evidence: json!({"enabled":p.enabled(s),"binding_declared":p.integrations[s as usize].binding.is_some(),"id_declared":p.integrations[s as usize].id.is_some()}),
                 reason: Some("Local declarations do not verify remote state.".into()),
                 next_action: Some("Use status --auth for scoped discovery.".into()),
+                failure_category: None,
             };
             if let Some(base) = &base
                 && s != Service::OpenAso
@@ -338,16 +409,8 @@ pub(crate) fn run(args: Args) -> u8 {
             {
                 r.result.observations.push(old)
             }
-            if args.auth {
-                let session = args.cli_session
-                    && matches!(
-                        s,
-                        Service::RevenueCat
-                            | Service::Sentry
-                            | Service::PostHog
-                            | Service::Cloudflare
-                    );
-                row.origin = if session || args.check.is_some() {
+            if let Some(observation) = fresh.next() {
+                row.origin = if session(s) || args.check.is_some() {
                     "cli_session"
                 } else if s == Service::OpenAso {
                     "local_mcp"
@@ -356,20 +419,21 @@ pub(crate) fn run(args: Args) -> u8 {
                 };
                 row.freshness = "fresh";
                 row.evidence = Value::Null;
-                let observation = match args.check {
-                    Some(check) => require_enabled(&p, s).and_then(|()| match check {
-                        Check::RevenuecatCatalog => providers::revenuecat::session_catalog(&p, d),
-                        Check::CloudkitAssociation => providers::apple::cloudkit_association(&p, d),
-                    }),
-                    None => observe(&host, &p, s, d, session),
-                };
                 match observation {
                     Ok(observed) => {
                         row.evidence = observed.evidence;
+                        if row.evidence["delivery_state"] == "PROCESSING" {
+                            row.failure_category = Some("pending_processing");
+                        }
                         row.status = if observed.blockers.is_empty() && observed.changes.is_empty()
                         {
                             "PASS"
                         } else {
+                            row.failure_category = Some(if observed.changes.is_empty() {
+                                "missing_prerequisite"
+                            } else {
+                                "approval_required"
+                            });
                             failure.get_or_insert_with(||Failed::blocked("provider_not_ready","Inspect the blocked service observations and their suggested actions."));
                             "BLOCKED"
                         };
@@ -383,16 +447,16 @@ pub(crate) fn run(args: Args) -> u8 {
                     }
                     Err(mut e) => {
                         row.status = if e.blocked { "BLOCKED" } else { "FAIL" };
+                        row.failure_category = Some(providers::category(e.code));
                         if let Some(evidence) = e.partial_evidence.take() {
                             row.evidence = *evidence;
+                            row.freshness = "fresh_partial";
                         } else {
                             row.freshness = "unavailable";
                         }
                         row.reason = Some(e.code.into());
                         row.next_action = Some(e.message.clone());
-                        if failure.as_ref().is_none_or(|old| old.blocked && !e.blocked) {
-                            failure = Some(e)
-                        }
+                        setup::remember(&mut failure, e);
                     }
                 }
                 row.observed_at = Some(operation::now());

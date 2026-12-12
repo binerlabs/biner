@@ -2,14 +2,14 @@ use super::{
     LocalError,
     input::{
         DOCUMENT_LIMIT, Fields, INFO_DIR, STANDARD_EULA, VERSION_DIR, app_info, check_locale,
-        locale_files, localization_paths, select_locales, version_copy,
+        locale_files, localization, localization_paths, read, select_locales, version_copy,
     },
     local::entries,
     read_local, unique_json,
 };
 use crate::{
     config::{self, AutomationProject},
-    operation::Deadline,
+    operation::{Deadline, Failed, Outcome},
 };
 use std::{
     collections::BTreeSet,
@@ -136,6 +136,112 @@ impl StoreAudit {
     }
 }
 
+#[derive(Default)]
+struct VersionDirectories {
+    versions: BTreeSet<String>,
+    links: bool,
+    invalid: bool,
+}
+
+fn version_directories(root: &Path, deadline: Deadline) -> Result<VersionDirectories, LocalError> {
+    let mut result = VersionDirectories::default();
+    for entry in entries(root, Path::new(VERSION_DIR), deadline)? {
+        result.links |= entry.link;
+        if entry.directory {
+            match entry
+                .name
+                .into_string()
+                .ok()
+                .filter(|v| config::version(v).is_some())
+            {
+                Some(version) => {
+                    result.versions.insert(version);
+                }
+                None => result.invalid = true,
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) struct AsoText {
+    pub name: String,
+    pub subtitle: String,
+    pub keywords: String,
+    pub sources: [PathBuf; 2],
+}
+
+/// Read the same selected locale documents and apply the same text constraints
+/// as metadata planning, without requiring screenshots or opening a provider.
+pub(crate) fn aso_text(
+    p: &AutomationProject,
+    locale: &str,
+    deadline: Deadline,
+) -> Outcome<AsoText> {
+    check_locale(locale)?;
+    if !p.spec.metadata.locales.is_empty()
+        && !p
+            .spec
+            .metadata
+            .locales
+            .iter()
+            .any(|declared| declared == locale)
+    {
+        return Err(Failed::blocked(
+            "aso_locale_undeclared",
+            "Select an approved locale in metadata.locales.",
+        ));
+    }
+    let missing_version = || {
+        Failed::blocked(
+            "aso_metadata_version",
+            "Declare release.version or provide exactly one valid local metadata version directory.",
+        )
+    };
+    let discovered;
+    let version = if let Some(version) = p.spec.release.version.as_deref() {
+        version
+    } else {
+        discovered = match version_directories(&p.root, deadline) {
+            Ok(dirs) if !dirs.links && !dirs.invalid && dirs.versions.len() == 1 => dirs.versions,
+            Err(LocalError::Timeout) => {
+                deadline.left()?;
+                return Err(missing_version());
+            }
+            _ => return Err(missing_version()),
+        };
+        discovered.first().unwrap()
+    };
+    let sources = localization_paths(version, locale);
+    let load = |path: &Path| -> Outcome<Fields> {
+        deadline.left()?;
+        let bytes = read(&p.root, path, DOCUMENT_LIMIT)?;
+        let serde_json::Value::Object(fields) = unique_json(&bytes)
+            .map_err(|_| super::invalid("Use a metadata JSON object with no duplicate keys."))?
+        else {
+            return Err(super::invalid("Use a metadata JSON object."));
+        };
+        Ok(fields.into_iter().collect())
+    };
+    let mut info = load(&sources[0])?;
+    let mut copy = load(&sources[1])?;
+    localization(
+        &info,
+        &copy,
+        p.spec.metadata.eula_url.as_deref().unwrap_or(STANDARD_EULA),
+    )?;
+    let take = |fields: &mut Fields, key| match fields.remove(key) {
+        Some(serde_json::Value::String(value)) => value,
+        _ => unreachable!("validated required text"),
+    };
+    Ok(AsoText {
+        name: take(&mut info, "name"),
+        subtitle: take(&mut info, "subtitle"),
+        keywords: take(&mut copy, "keywords"),
+        sources,
+    })
+}
+
 pub(crate) fn audit_localizations(p: &AutomationProject, deadline: Deadline) -> StoreAudit {
     let declared = &p.spec.metadata.locales;
     let discover = declared.is_empty();
@@ -149,28 +255,10 @@ pub(crate) fn audit_localizations(p: &AutomationProject, deadline: Deadline) -> 
         BTreeSet::new()
     };
     let candidates = if p.spec.release.version.is_none() {
-        match entries(&p.root, Path::new(VERSION_DIR), deadline) {
-            Ok(entries) => {
-                let mut linked = false;
-                let mut invalid = false;
-                let candidates: BTreeSet<_> = entries
-                    .into_iter()
-                    .filter_map(|entry| {
-                        linked |= entry.link;
-                        if !entry.directory {
-                            return None;
-                        }
-                        let version = entry
-                            .name
-                            .into_string()
-                            .ok()
-                            .filter(|name| config::version(name).is_some());
-                        invalid |= version.is_none();
-                        version
-                    })
-                    .collect();
-                audit.configured |= linked || invalid || !candidates.is_empty();
-                if invalid {
+        match version_directories(&p.root, deadline) {
+            Ok(dirs) => {
+                audit.configured |= dirs.links || dirs.invalid || !dirs.versions.is_empty();
+                if dirs.invalid {
                     audit.issue(
                         VERSION_DIR,
                         None,
@@ -179,10 +267,10 @@ pub(crate) fn audit_localizations(p: &AutomationProject, deadline: Deadline) -> 
                         false,
                     );
                 }
-                if linked {
+                if dirs.links {
                     audit.local_error(Path::new(VERSION_DIR), None, LocalError::Unsafe);
                 }
-                candidates
+                dirs.versions
             }
             Err(LocalError::Missing) => BTreeSet::new(),
             Err(error) => {

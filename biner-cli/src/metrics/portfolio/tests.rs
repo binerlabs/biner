@@ -14,6 +14,94 @@ const PIN_RC: &str =
 const PIN_SENTRY: &str = "sentry_project_id = '12'\nsentry_project_slug = 'fixture'\n";
 const PIN_POSTHOG: &str =
     "posthog_org_id = '00000000-0000-4000-8000-000000000001'\nposthog_project_id = '13'\n";
+
+#[test]
+fn a_shared_event_name_does_not_merge_distinct_posthog_projects() {
+    let (_temp, host) = studio();
+    for (slug, id) in [("alpha", 13), ("beta", 14)] {
+        app(
+            &host.cwd,
+            slug,
+            &format!("org.example.{slug}"),
+            &format!(
+                "posthog_org_id='00000000-0000-4000-8000-000000000001'\nposthog_project_id='{id}'\n"
+            ),
+            "posthog=true",
+            &["opened"],
+        );
+    }
+    let mut fixture = Fixture::new();
+    let (report, outcome) = fixture.run(&host, Some(Provider::Posthog), false, 5_000);
+    outcome.unwrap();
+    let opened: Vec<_> = report
+        .result
+        .coverage
+        .iter()
+        .filter(|r| r.event.as_deref() == Some("opened"))
+        .collect();
+    assert_eq!(opened.len(), 2);
+    assert!(
+        opened
+            .iter()
+            .all(|row| row.applicable_apps == 2 && row.contributing_apps == 1 && !row.complete)
+    );
+}
+
+#[test]
+fn comparison_paces_the_same_binding_and_reads_release_once() {
+    let (_temp, host) = studio();
+    app(
+        &host.cwd,
+        "alpha",
+        "org.example.alpha",
+        PIN_ASC,
+        "app_store_connect=true",
+        &[],
+    );
+    let mut fixture = Fixture::new();
+    let deadline = Deadline(fixture.start + Duration::from_secs(60));
+    let mut found = candidates(&host.cwd, &host, deadline).unwrap();
+    let current = Window::new(1_709_251_200, 2).unwrap();
+    let previous = Window::new(current.first_unix, 2).unwrap();
+    let args = Args {
+        common: Common {
+            project: None,
+            json: true,
+            timeout: 60,
+        },
+        days: 2,
+        service: Some(Provider::Asc),
+        cli_session: false,
+        advanced: Default::default(),
+    };
+    let clock = fixture.clock.clone();
+    observe(
+        &mut found,
+        &current,
+        &args,
+        deadline,
+        &mut fixture,
+        clock,
+        Some(&previous),
+    );
+    assert_eq!(found[0].app.sources.len(), 1);
+    assert_eq!(found[0].previous_sources.len(), 1);
+    assert_eq!(
+        fixture.windows,
+        [
+            ("2024-02-28".to_owned(), "2024-03-01".to_owned()),
+            ("2024-02-26".to_owned(), "2024-02-28".to_owned())
+        ]
+    );
+    assert_eq!(
+        fixture
+            .calls
+            .iter()
+            .map(|c| (c.phase, c.elapsed.as_secs()))
+            .collect::<Vec<_>>(),
+        vec![("metrics", 0), ("metrics", 1), ("release", 2)]
+    );
+}
 const STUDIO: &str = r#"schema_version=1
 scope='studio'
 [studio]
@@ -102,6 +190,7 @@ struct Fixture {
     clock: FakeClock,
     start: Instant,
     calls: Vec<Call>,
+    windows: Vec<(String, String)>,
 }
 
 impl Fixture {
@@ -111,6 +200,7 @@ impl Fixture {
             clock: FakeClock(Rc::new(Cell::new(start))),
             start,
             calls: vec![],
+            windows: vec![],
         }
     }
 
@@ -146,6 +236,7 @@ impl Fixture {
             days: 2,
             service,
             cli_session,
+            advanced: Default::default(),
         };
         let window = Window::new(1_709_251_200, args.days).unwrap();
         let deadline = Deadline(self.start + Duration::from_millis(limit_ms));
@@ -158,7 +249,20 @@ impl Fixture {
         .unwrap();
         let mut report = Report::new("portfolio");
         let clock = self.clock.clone();
-        let outcome = evaluate(found, window, &args, deadline, self, clock, &mut report);
+        let outcome = evaluate(
+            found,
+            window,
+            &args,
+            deadline,
+            (self, clock),
+            &mut report,
+            None,
+        );
+        assert!(
+            self.windows
+                .iter()
+                .all(|(start, end)| start == "2024-02-28" && end == "2024-03-01")
+        );
         (report, outcome)
     }
 }
@@ -177,8 +281,8 @@ impl Reader for Fixture {
         pace_event: &mut dyn FnMut() -> Outcome,
     ) -> Outcome<Vec<Metric>> {
         self.record(req.project, req.provider, "metrics", req.cli_session);
-        assert_eq!(req.window.start, "2024-02-28");
-        assert_eq!(req.window.end_exclusive, "2024-03-01");
+        self.windows
+            .push((req.window.start.clone(), req.window.end_exclusive.clone()));
         assert!(self.clock.now() < req.deadline.0);
         let slug = req.project.app.slug.as_deref().unwrap();
         let full = &req.window.dates;

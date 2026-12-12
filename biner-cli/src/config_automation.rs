@@ -195,7 +195,7 @@ pub(crate) fn validate_scaffold(
         manifest::validate_proposal(root, Some(home), table, rules).map_err(invalid)?;
     let context: Context = yaml(context).ok_or_else(conflict)?;
     manifest::evidence(&pins, &toggles, &context).map_err(invalid)?;
-    let spec: Gen = yaml(generator).ok_or_else(conflict)?;
+    let mut spec: Gen = yaml(generator).ok_or_else(conflict)?;
     let app = &pins.app;
     let min = spec
         .options
@@ -221,6 +221,15 @@ pub(crate) fn validate_scaffold(
             .any(|s| (toggles.values()[s as usize] == Some(true)) != enabled.contains(&s))
     {
         return Err(conflict());
+    }
+    // Config-specific entitlements are proposed files, not existing evidence.
+    // Their generated contents and paths are bound by scaffold's tree receipt.
+    for target in spec.targets.values_mut() {
+        if let Some(configs) = &mut target.settings.configs {
+            for settings in configs.values_mut() {
+                settings.code_sign_entitlements = None;
+            }
+        }
     }
     // Resolve the proposed declarations together, including integration evidence,
     // before committing provenance or creating a directory. No provider or Xcode I/O.

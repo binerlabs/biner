@@ -12,11 +12,12 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 mod input;
 mod local;
-mod media;
+pub(crate) mod media;
+pub(crate) mod packaging;
 mod store;
 use local::read_local;
 pub(crate) use local::{LocalError, read_identified, unique_json};
-pub(crate) use store::audit_localizations;
+pub(crate) use store::{AsoText, aso_text, audit_localizations};
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -59,6 +60,7 @@ pub(crate) struct ResultFields {
 
 pub(crate) fn run(args: Args) -> u8 {
     Report::perform("metadata", &args.common, |report, deadline| {
+        let preflight = crate::profile::phase("metadata_preflight");
         let host = plan::host()?;
         let project = config::automation(args.common.project.as_deref(), &host)?;
         let _lock = args
@@ -67,6 +69,7 @@ pub(crate) fn run(args: Args) -> u8 {
             .execute
             .then(|| plan::lock(&host, &project.root))
             .transpose()?;
+        drop(preflight);
         perform(
             &host,
             &project,
@@ -133,7 +136,10 @@ fn inventory_and_sync(
 ) -> Outcome {
     let execute = options.apply.execute;
     let result = &mut report.result;
-    let input = input::collect(p, d, event, result)?;
+    let input = {
+        let _phase = crate::profile::phase("metadata_local_inventory");
+        input::collect(p, d, event, result)?
+    };
     if !p.enabled(config::Service::Asc) {
         result
             .blockers
@@ -167,8 +173,12 @@ fn inventory_and_sync(
         plan::target_lock(host, &p.root, &format!("asc:{}", target.identity.bundle_id))?;
     let _version = release::version_lock(host, &p.root, &target.app, &target.identity.version)?;
     report.stage = "discover";
-    let mut asc = Asc(Cli::verify_root(&p.root, d)?);
-    let mut scan = remote::inspect(&mut asc, &target, &input, d)?;
+    let (mut asc, mut scan) = {
+        let _phase = crate::profile::phase("metadata_remote_discovery");
+        let mut asc = Asc(Cli::verify_root(&p.root, d)?);
+        let scan = remote::inspect(&mut asc, &target, &input, d)?;
+        (asc, scan)
+    };
     result.version_id = Some(scan.version.clone());
     result.verified = std::mem::take(&mut scan.verified);
     result.changes = std::mem::take(&mut scan.changes);
@@ -188,14 +198,17 @@ fn inventory_and_sync(
         event,
         &result.changes,
     );
-    result.approval_digest = Some(plan::authorize(
-        host,
-        &p.root,
-        "metadata",
-        &scope,
-        options.apply.approve.as_deref(),
-        execute,
-    )?);
+    result.approval_digest = Some({
+        let _phase = crate::profile::phase("metadata_approval_gate");
+        plan::authorize(
+            host,
+            &p.root,
+            "metadata",
+            &scope,
+            options.apply.approve.as_deref(),
+            execute,
+        )?
+    });
     if !execute {
         result.next_action = Some(
             "Review the diff, then use metadata --execute --approve <digest> with the same selectors. Newly created parents may require a fresh plan.",
@@ -210,7 +223,10 @@ fn inventory_and_sync(
         input: &input,
         deadline: d,
     };
-    session.reconcile(&mut asc, &scan.version, result)?;
+    {
+        let _phase = crate::profile::phase("metadata_reconcile");
+        session.reconcile(&mut asc, &scan.version, result)?;
+    }
     result.delivery = if event.is_some() {
         "DRAFT_VERIFIED"
     } else {

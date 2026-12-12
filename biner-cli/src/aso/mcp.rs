@@ -14,6 +14,7 @@ const LIMIT: usize = 4 * 1024 * 1024;
 pub(super) enum Tool {
     Explore,
     Ranking,
+    App,
     Apps,
     Tracked,
     Add,
@@ -24,6 +25,7 @@ impl Tool {
         match self {
             Self::Explore => "explore_keywords",
             Self::Ranking => "get_keyword_ranking",
+            Self::App => "get_app",
             Self::Apps => "list_apps",
             Self::Tracked => "get_app_keywords",
             Self::Add => "add_keywords",
@@ -34,7 +36,9 @@ impl Tool {
     // descriptions, not type, required fields, constraints, defaults or hints.
     fn compatible(self, tool: &mut Value) -> bool {
         let annotations = match self {
-            Self::Explore | Self::Ranking => json!({"readOnlyHint":true,"openWorldHint":true}),
+            Self::Explore | Self::Ranking | Self::App => {
+                json!({"readOnlyHint":true,"openWorldHint":true})
+            }
             Self::Apps | Self::Tracked => json!({"readOnlyHint":true,"openWorldHint":false}),
             Self::Add => {
                 json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true})
@@ -58,6 +62,7 @@ impl Tool {
         let country = json!({"type":"string"});
         let mut expected = match self {
             Self::Apps => json!({"properties":{}}),
+            Self::App => json!({"required":["app"],"properties":{"app":app,"country":country}}),
             Self::Tracked => json!({"required":["app"],"properties":{
                 "app":app,"country":country,
                 "scope":{"type":"string","enum":["tracked","ranked"],"default":"tracked"},
@@ -106,6 +111,7 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn connect(port: u16, dir: &Path, deadline: Deadline) -> Outcome<Self> {
+        let _phase = crate::profile::phase("aso.mcp_discovery");
         let mut client = Self {
             url: format!("http://127.0.0.1:{port}/mcp"),
             temp: tempfile::tempdir_in(dir)?,
@@ -142,6 +148,7 @@ impl Client {
                 if let Some(t) = [
                     Tool::Explore,
                     Tool::Ranking,
+                    Tool::App,
                     Tool::Apps,
                     Tool::Tracked,
                     Tool::Add,
@@ -266,6 +273,17 @@ impl Client {
                 .arg(&body)
                 .arg(&self.url);
             let out = operation::capture(cmd, self.deadline, LIMIT + 512)?;
+            let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
+            let after = parts.next();
+            let status = parts.next();
+            let bytes = parts.next();
+            if !out.truncated
+                && status.is_some_and(|code| {
+                    code.len() == 3 && code != b"000" && code.iter().all(u8::is_ascii_digit)
+                })
+            {
+                crate::profile::http();
+            }
             if out.truncated || out.status.code() == Some(63) {
                 return Err(invalid());
             }
@@ -280,10 +298,9 @@ impl Client {
                     "Open OpenASO, enable its local MCP server in Settings and verify the saved port.",
                 ));
             }
-            let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
-            let after = parts.next().ok_or_else(invalid)?;
-            let status = parts.next().ok_or_else(invalid)?;
-            let bytes = parts.next().ok_or_else(invalid)?;
+            let after = after.ok_or_else(invalid)?;
+            let status = status.ok_or_else(invalid)?;
+            let bytes = bytes.ok_or_else(invalid)?;
             match status {
                 b"200" if !notification => {
                     return serde_json::from_slice(bytes).map_err(|_| invalid());
@@ -318,6 +335,7 @@ impl Client {
         if delay >= self.deadline.left()? {
             return Err(later());
         }
+        crate::profile::retry();
         std::thread::sleep(delay);
         Ok(())
     }

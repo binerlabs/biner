@@ -1,0 +1,30 @@
+name: Biner CLI source checks
+
+# Opt-in only. No push, pull_request, release or simulator jobs.
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: biner-cli-source-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-source:
+    # Restrict both the target repository and the requested checkout ref.
+    if: github.repository == 'binerlabs/biner' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: biner-cli
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check Rust source formatting
+        run: cargo fmt --all -- --check
+      - name: Validate the locked Cargo package without compiling platform code
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null

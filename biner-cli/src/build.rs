@@ -124,6 +124,7 @@ pub(crate) fn compile(
     timeout: Duration,
     report: &mut BuildReport,
 ) -> Result<(), Failed> {
+    let _phase = crate::profile::phase("xcodebuild");
     cache
         .invalidate_run_receipt()
         .map_err(|_| (FailureCode::IoError, CACHE_IO.into()))?;

@@ -226,6 +226,12 @@ struct Record {
     started_at: u64,
     verified_at: Option<u64>,
     proof: Option<serde_json::Value>,
+    #[serde(default)]
+    rejected: bool,
+    #[serde(default)]
+    setup_run: Option<String>,
+    #[serde(default)]
+    response_id: Option<String>,
 }
 pub(crate) struct Intent {
     path: PathBuf,
@@ -243,6 +249,16 @@ pub(crate) fn intent(
     key: &str,
     action: &impl Serialize,
 ) -> Outcome<Intent> {
+    intent_for(host, root, key, action, None)
+}
+
+pub(crate) fn intent_for(
+    host: &BuildHost,
+    root: &Path,
+    key: &str,
+    action: &impl Serialize,
+    setup_run: Option<&str>,
+) -> Outcome<Intent> {
     let path = dir(host, root, "intents")?.join(format!("{}.json", hash(key.as_bytes())));
     let record = Record {
         schema_version: 1,
@@ -250,6 +266,9 @@ pub(crate) fn intent(
         started_at: operation::now(),
         verified_at: None,
         proof: None,
+        rejected: false,
+        setup_run: setup_run.map(str::to_owned),
+        response_id: None,
     };
     match operation::read_receipt::<Record>(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -262,14 +281,74 @@ pub(crate) fn intent(
     operation::save_receipt(&path, &record)?;
     Ok(Intent { path, record })
 }
+/// Load the exact prior intent while holding the same target lock as its writer.
+/// Missing and already verified intents need no recovery. A different action or
+/// an explicit rejection cannot be made successful by another writer.
+pub(crate) fn pending_intent(
+    host: &BuildHost,
+    root: &Path,
+    key: &str,
+    action: &impl Serialize,
+    setup_run: &str,
+) -> Outcome<Option<Intent>> {
+    let path = dir(host, root, "intents")?.join(format!("{}.json", hash(key.as_bytes())));
+    let record: Record = match operation::read_receipt(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(|_| unresolved())?,
+    };
+    if record.schema_version != 1 {
+        return Err(unresolved());
+    }
+    if record.verified_at.is_some() {
+        return Ok(None);
+    }
+    if record.rejected
+        || record.action_sha256 != digest(action)?
+        || record.setup_run.as_deref() != Some(setup_run)
+    {
+        return Err(unresolved());
+    }
+    Ok(Some(Intent { path, record }))
+}
+
 impl Intent {
-    pub fn finish(&self, proof: &impl Serialize) -> Outcome {
-        let mut record: Record = operation::read_receipt(&self.path)?;
-        if record.action_sha256 != self.record.action_sha256
+    pub fn remember_response(&mut self, id: &str) -> Outcome {
+        let mut record = self.current()?;
+        if record.response_id.as_deref().is_some_and(|old| old != id) {
+            return Err(unresolved());
+        }
+        record.response_id = Some(id.to_owned());
+        operation::save_receipt(&self.path, &record)?;
+        self.record = record;
+        Ok(())
+    }
+
+    pub fn response_id(&self) -> Option<&str> {
+        self.record.response_id.as_deref()
+    }
+
+    pub fn reject(&self) -> Outcome {
+        let mut record = self.current()?;
+        record.rejected = true;
+        Ok(operation::save_receipt(&self.path, &record)?)
+    }
+
+    fn current(&self) -> Outcome<Record> {
+        let record: Record = operation::read_receipt(&self.path)?;
+        if record.schema_version != 1
+            || record.action_sha256 != self.record.action_sha256
             || record.started_at != self.record.started_at
+            || record.setup_run != self.record.setup_run
+            || record.verified_at.is_some()
+            || record.rejected
         {
             return Err(unresolved());
         }
+        Ok(record)
+    }
+
+    pub fn finish(&self, proof: &impl Serialize) -> Outcome {
+        let mut record = self.current()?;
         record.proof = Some(serde_json::to_value(proof).map_err(|_| unresolved())?);
         record.verified_at = Some(operation::now());
         Ok(operation::save_receipt(&self.path, &record)?)
@@ -306,6 +385,39 @@ mod tests {
         write.finish(&"verified").unwrap();
         assert!(intent(&host, &root, "resource", &diff).is_err());
     }
+    #[test]
+    fn write_recovery_is_bound_to_the_attempt_action_and_response() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let root = home.join("app");
+        std::fs::create_dir(&root).unwrap();
+        let mut host = host().unwrap();
+        host.home = home;
+        let _target = target_lock(&host, &root, "fixture").unwrap();
+        assert!(target_lock(&host, &root, "fixture").is_err());
+        let action = serde_json::json!({"resource":"exact"});
+        let mut write = intent_for(&host, &root, "resource", &action, Some("writer")).unwrap();
+        assert!(intent_for(&host, &root, "resource", &action, Some("replay")).is_err());
+        assert!(pending_intent(&host, &root, "resource", &action, "other").is_err());
+        assert!(pending_intent(&host, &root, "resource", &"wrong-action", "writer").is_err());
+        write.remember_response("expected-resource").unwrap();
+        let recovered = pending_intent(&host, &root, "resource", &action, "writer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.response_id(), Some("expected-resource"));
+        recovered.finish(&"verified").unwrap();
+        assert!(
+            pending_intent(&host, &root, "resource", &action, "writer")
+                .unwrap()
+                .is_none()
+        );
+
+        let denied = intent_for(&host, &root, "denied", &action, Some("writer")).unwrap();
+        denied.reject().unwrap();
+        assert!(pending_intent(&host, &root, "denied", &action, "writer").is_err());
+        assert!(intent_for(&host, &root, "denied", &action, Some("writer")).is_err());
+    }
+
     #[test]
     fn strict_scope_and_release_policy() {
         for bad in [

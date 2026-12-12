@@ -739,6 +739,7 @@ fn integrations(
         );
         let started = Instant::now();
         let (auth_result, access_result) = if auth {
+            let _phase = crate::profile::phase(crate::setup::discovery::label(service));
             authenticate(tools, service, version.as_deref(), project, root, home)
         } else {
             (

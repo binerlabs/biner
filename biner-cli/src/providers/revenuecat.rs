@@ -203,9 +203,8 @@ impl<'a> Cli<'a> {
                         && attempt < 2
                         && let Some(delay) = wait
                         && !delay.is_zero()
-                        && delay < self.deadline.left()?
+                        && super::retry_after(delay, self.deadline)?
                     {
-                        std::thread::sleep(delay);
                         continue;
                     }
                     return Err(Failed::blocked(
@@ -341,18 +340,13 @@ fn apple_app(
     bundle: &str,
     pinned: Option<&str>,
 ) -> Outcome<Option<AppleApp>> {
-    let mut matched = None;
-    for item in list(api, &["projects", "list"], "/v2/projects")? {
-        if resource_id(&item, "project")? == project && matched.replace(item).is_some() {
-            return Err(conflict());
-        }
-    }
-    let project_row = matched.ok_or_else(conflict)?;
-    let detail = api.get(&["projects", "show", project])?;
-    verify_project(&detail, project, project_name)?;
-    if detail["name"] != project_row["name"] {
-        return Err(conflict());
-    }
+    // Access to a pinned project is proved directly, never inferred from
+    // organization-wide inventory, a display name, or a valid credential alone.
+    verify_project(
+        &api.get(&["projects", "show", project])?,
+        project,
+        project_name,
+    )?;
     let mut candidate = None;
     let mut ids = BTreeSet::new();
     for app in list(
@@ -717,7 +711,13 @@ fn catalog(p: &AutomationProject) -> Outcome<Option<(Catalog, String)>> {
 
 pub(crate) fn local(p: &AutomationProject) -> Outcome {
     catalog(p)?;
-    project_id(p)?;
+    let project = project_id(p)?;
+    if env::var_os("RC_PROJECT_ID").is_some_and(|selected| selected != project) {
+        return Err(Failed::blocked(
+            "revenuecat_project_mismatch",
+            "Set RC_PROJECT_ID to the exact app.revenuecat_project_id.",
+        ));
+    }
     bundle(p)?;
     Ok(())
 }
@@ -1157,6 +1157,7 @@ fn discover(
     p: &AutomationProject,
     cli: &Cli<'_>,
     d: Deadline,
+    apple_context: &mut super::apple::ReadContext,
 ) -> Outcome<(Discovery, Vec<Pending>)> {
     let catalog = catalog(p)?;
     let project = cli.project;
@@ -1164,7 +1165,14 @@ fn discover(
     let project_name = p.spec.setup.revenuecat_project_name.as_deref();
     let pinned = p.app.revenuecat_apple_app_id.as_deref();
     let apple = apple_app(cli, project, project_name, bundle, pinned)?;
-    let mut result = Discovery::default();
+    let mut result = Discovery {
+        evidence: json!({
+            "project_id": project, "apple_app_id": apple.as_ref().map(|app| &app.id),
+            "bundle_id": bundle, "apple_app_verified": apple.is_some(),
+            "asc_catalog": "NOT_TESTED", "runtime_purchases": "NOT_TESTED",
+        }),
+        ..Discovery::default()
+    };
     let mut diff = Diff {
         scope: plan::digest(&(
             project,
@@ -1201,6 +1209,7 @@ fn discover(
             )?;
         }
         credentials = app.credentials;
+        result.evidence["apple_credentials_configured"] = json!(credentials);
         if !credentials {
             result.blockers.push("Configure the Apple IAP and App Store Connect credentials for this exact RevenueCat app. Biner never uploads Apple keys.".into());
         }
@@ -1210,23 +1219,27 @@ fn discover(
             }) {
                 Ok(ok) => sdk_verified = ok,
                 Err(e) if e.code == "provider_access_denied" => result.blockers.push(e.message),
-                Err(e) => return Err(e),
+                Err(e) => return super::with_evidence(Err(e), &result.evidence),
             }
         }
+        result.evidence["sdk_verified"] = json!(sdk_verified);
         if !sdk_verified {
             result.blockers.push("Match REVENUECAT_API_KEY in the target's setup.sdk_config to the production App Store public SDK key.".into());
         }
         if pinned.is_none() {
             result.blockers.push("Verify and pin app.revenuecat_apple_app_id to this exact App Store app before planning catalog writes.".into());
         } else if let Some((approved, _)) = &catalog {
-            approved.apple(&super::apple::store_products(p, d)?)?;
-            Graph {
+            let check = super::apple::store_products(p, d, apple_context)
+                .and_then(|store| approved.apple(&store));
+            super::with_evidence(check, &result.evidence)?;
+            result.evidence["asc_catalog"] = "PASS".into();
+            let graph = Graph {
                 api: cli,
                 project,
                 apple: &app.id,
                 app: &p.app,
-            }
-            .reconcile(approved, &mut diff)?;
+            };
+            super::with_evidence(graph.reconcile(approved, &mut diff), &result.evidence)?;
             catalog_verified = diff.pending.is_empty();
         } else {
             result.blockers.push(missing_catalog().message);
@@ -1249,9 +1262,13 @@ fn discover(
                 "Set setup.revenuecat_project_name and setup.revenuecat_catalog to request a new App Store app in the bound RevenueCat project.",
             ));
         }
-        let store = super::apple::store_products(p, d)?;
+        let store = super::with_evidence(
+            super::apple::store_products(p, d, apple_context),
+            &result.evidence,
+        )?;
         if let Some((approved, _)) = &catalog {
-            approved.apple(&store)?;
+            super::with_evidence(approved.apple(&store), &result.evidence)?;
+            result.evidence["asc_catalog"] = "PASS".into();
         }
         diff.push(
             &[
@@ -1269,10 +1286,16 @@ fn discover(
         )?;
     }
     diff.report_gaps(&mut result);
-    result.evidence = json!({"project_id":project,"apple_app_id":apple.as_ref().map(|a| &a.id),"apple_credentials_configured":credentials,"sdk_verified":sdk_verified,
-        "catalog_verified":catalog_verified && diff.current != Some(false) && diff.test_store != Some(false),
-        "current_offering_verified":diff.current,"test_store_mappings_verified":diff.test_store,
-        "catalog_ids":diff.ids,"scope_sha256":diff.scope,"verified_requests":diff.verified,"verified_creates":diff.verified_creates});
+    result.evidence["apple_credentials_configured"] = json!(credentials);
+    result.evidence["sdk_verified"] = json!(sdk_verified);
+    result.evidence["catalog_verified"] =
+        json!(catalog_verified && diff.current != Some(false) && diff.test_store != Some(false));
+    result.evidence["current_offering_verified"] = json!(diff.current);
+    result.evidence["test_store_mappings_verified"] = json!(diff.test_store);
+    result.evidence["catalog_ids"] = json!(diff.ids);
+    result.evidence["scope_sha256"] = json!(diff.scope);
+    result.evidence["verified_requests"] = json!(diff.verified);
+    result.evidence["verified_creates"] = json!(diff.verified_creates);
     Ok((result, diff.pending))
 }
 
@@ -1294,8 +1317,12 @@ pub(crate) fn observed(action: &Change, fresh: &Discovery, receipt: Option<&str>
             .is_some_and(|verified| verified.contains(&action.after["request_sha256"]))
 }
 
-pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
-    let (mut result, pending) = discover(p, &Cli::scoped(p, d)?, d)?;
+pub(crate) fn inspect(
+    p: &AutomationProject,
+    d: Deadline,
+    apple: &mut super::apple::ReadContext,
+) -> Outcome<Discovery> {
+    let (mut result, pending) = discover(p, &Cli::scoped(p, d)?, d, apple)?;
     result.changes = pending.into_iter().map(|entry| entry.change).collect();
     Ok(result)
 }
@@ -1304,9 +1331,10 @@ pub(crate) fn apply(
     p: &AutomationProject,
     action: &Change,
     d: Deadline,
+    before_write: impl FnOnce() -> Outcome,
 ) -> Outcome<Option<String>> {
     let cli = Cli::scoped(p, d)?;
-    let (_, pending) = discover(p, &cli, d)?;
+    let (_, pending) = discover(p, &cli, d, &mut super::apple::ReadContext::default())?;
     let next = pending
         .into_iter()
         .find(|op| &op.change == action)
@@ -1317,6 +1345,7 @@ pub(crate) fn apply(
             )
         })?;
     let args: Vec<_> = next.argv.iter().map(String::as_str).collect();
+    before_write()?;
     let response = cli.call(&args, true)?;
     if args[1] == "attach" {
         let parent = if args[0] == "packages" {
@@ -1373,10 +1402,6 @@ mod tests {
         let project = json!({"object":"project","id":"projX","name":"Example"});
         let app = json!({"object":"app","name":"Example iOS","id":"appX","type":"app_store","project_id":"projX","app_store":{"bundle_id":"com.example","subscription_key_configured":true,"app_store_connect_api_key_configured":true}});
         Fixture(BTreeMap::from([
-            (
-                "projects list",
-                json!({"object":"list","url":"/v2/projects","items":[project]}),
-            ),
             ("projects show projX", project),
             ("apps list", page("apps", json!([app]))),
             ("apps show appX", app),

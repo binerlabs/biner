@@ -9,12 +9,19 @@ pub(crate) enum TestKind {
     Ui,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct TestSelection {
     pub plan: Option<String>,
     pub targets: BTreeMap<String, TestKind>,
 }
 
 impl TestSelection {
+    /// Xcode test plans can specify configuration-specific filters and external
+    /// runtime inputs. Affected mode only narrows a direct scheme Test action.
+    pub(crate) fn can_select_affected_targets(&self) -> bool {
+        self.plan.is_none()
+    }
+
     /// A missing integration toggle cannot override positive native evidence.
     pub(crate) fn native_gates(
         root: &Path,

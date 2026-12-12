@@ -11,6 +11,18 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) mod inputs;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Mode<'a> {
+    Build,
+    NoBuild,
+    IfChanged {
+        project: Option<&'a Path>,
+        already_active: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct BuildSummary {
     scheme: String,
@@ -28,9 +40,15 @@ pub(crate) struct ResultFields {
     app_path: Option<String>,
     build_disposition: Option<&'static str>,
     build: Option<BuildSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_reuse: Option<&'static str>,
+    installation_disposition: Option<&'static str>,
+    process_status: Option<&'static str>,
     installed: bool,
-    launched: bool,
+    pub launched: bool,
     pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<crate::watch::Summary>,
 }
 
 pub(crate) fn parse_launch_arg(value: &str) -> Result<String, &'static str> {
@@ -40,42 +58,63 @@ pub(crate) fn parse_launch_arg(value: &str) -> Result<String, &'static str> {
     Ok(value.to_owned())
 }
 
-pub(crate) fn run(common: Common, role: Role, no_build: bool, launch_args: &[String]) -> u8 {
-    Report::perform("run", &common, |report, deadline| {
-        let host = runtime::system_host()?;
-        execute(
-            &host,
-            common.project.as_deref(),
-            role,
-            no_build,
-            launch_args,
-            report,
-            deadline,
-        )
-    })
-}
-
-pub(crate) fn execute(
-    host: &BuildHost,
-    project: Option<&Path>,
+pub(crate) fn run(
+    common: Common,
     role: Role,
     no_build: bool,
     launch_args: &[String],
-    report: &mut Report<ResultFields>,
-    deadline: Deadline,
-) -> Outcome {
-    report.result.simulator_role = role;
+    if_changed: bool,
+) -> u8 {
+    Report::perform("run", &common, |report, deadline| {
+        let host = runtime::system_host()?;
+        let project = common.project.as_deref();
+        let mode = if if_changed {
+            Mode::IfChanged {
+                project,
+                already_active: false,
+            }
+        } else if no_build {
+            Mode::NoBuild
+        } else {
+            Mode::Build
+        };
+        execute(&host, project, role, mode, launch_args, report, deadline)
+    })
+}
+
+pub(crate) fn validate_launch_args(launch_args: &[String]) -> Outcome {
     if launch_args.len() > 32 {
         return Err(Failed::new(
             "too_many_launch_arguments",
             "Pass at most 32 app launch arguments.",
         ));
     }
-    let rt = Runtime::resolve(host, project, role, !no_build, report, deadline)?;
+    Ok(())
+}
+
+pub(crate) fn execute(
+    host: &BuildHost,
+    project: Option<&Path>,
+    role: Role,
+    mode: Mode<'_>,
+    launch_args: &[String],
+    report: &mut Report<ResultFields>,
+    deadline: Deadline,
+) -> Outcome {
+    report.result.simulator_role = role;
+    validate_launch_args(launch_args)?;
+    let rt = Runtime::resolve(
+        host,
+        project,
+        role,
+        !matches!(mode, Mode::NoBuild),
+        report,
+        deadline,
+    )?;
     rt.bundle_id()?;
     rt.preflight()?;
     let cache = rt.cache()?;
-    launch(&rt, &cache, no_build, launch_args, report).map(|_| ())
+    launch_mode(&rt, &cache, mode, launch_args, report).map(|_| ())
 }
 
 pub(crate) struct Product {
@@ -90,70 +129,124 @@ pub(crate) fn launch(
     launch_args: &[String],
     report: &mut Report<ResultFields>,
 ) -> Outcome<Product> {
+    let mode = if no_build { Mode::NoBuild } else { Mode::Build };
+    launch_mode(rt, cache, mode, launch_args, report)
+}
+
+pub(crate) fn watch_launch(
+    rt: &Runtime<'_>,
+    cache: &Cache,
+    project: Option<&Path>,
+    launch_args: &[String],
+    report: &mut Report<ResultFields>,
+) -> Outcome {
+    launch_mode(
+        rt,
+        cache,
+        Mode::IfChanged {
+            project,
+            already_active: true,
+        },
+        launch_args,
+        report,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn current_selection(
+    rt: &Runtime<'_>,
+    project: Option<&Path>,
+) -> Outcome<crate::config::BuildSelection> {
+    let scope_changed = || {
+        Failed::blocked(
+            "development_scope_changed",
+            "The selected project, app, scheme, simulator or developer directory changed. Restart with the intended scope.",
+        )
+    };
+    let (root, explicit_bundle) = crate::config::build_scope(project, &rt.host.cwd, &rt.host.home)
+        .map_err(|_| scope_changed())?;
+    if root != rt.root {
+        return Err(scope_changed());
+    }
+    let selected = crate::config::resolve_simulator(
+        &root,
+        explicit_bundle.as_deref(),
+        &rt.host.home,
+        false,
+        |path| rt.host.plist(path),
+    )
+    .map_err(|_| scope_changed())?;
+    if selected.bundle != rt.selected.bundle
+        || selected.app_project != rt.selected.app_project
+        || selected.app_target != rt.selected.app_target
+        || selected.bundle_id != rt.selected.bundle_id
+        || selected.scheme != rt.selected.scheme
+        || selected.scheme_file != rt.selected.scheme_file
+        || !selected
+            .primary_udid
+            .eq_ignore_ascii_case(&rt.selected.primary_udid)
+        || !match (&selected.cloudkit_peer, &rt.selected.cloudkit_peer) {
+            (None, None) => true,
+            (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+            _ => false,
+        }
+        || selected.minimum != rt.selected.minimum
+        || rt
+            .host
+            .xcode(&root)
+            .is_none_or(|xcode| xcode.developer != rt.xcode.developer)
+    {
+        return Err(scope_changed());
+    }
+    Ok(selected)
+}
+
+fn launch_mode(
+    rt: &Runtime<'_>,
+    cache: &Cache,
+    mode: Mode<'_>,
+    launch_args: &[String],
+    report: &mut Report<ResultFields>,
+) -> Outcome<Product> {
     let bundle = rt.bundle_id()?;
     report.result.bundle_id = Some(bundle.to_owned());
     report.result.simulator_role = rt.role;
     let receipt_path = cache.slot.join("run-product.json");
-    report.stage = "product";
-    let verified = if no_build {
-        let old: Receipt = operation::read_receipt(&receipt_path).map_err(|_| reuse_error())?;
-        let current = verify(rt, cache, old.app.clone(), None).map_err(|_| reuse_error())?;
-        if !current.matches(&old) {
-            return Err(reuse_error());
-        }
-        report.result.build_disposition = Some("reused_verified");
-        current
-    } else {
-        report.stage = "build";
-        let mut built = BuildReport::new();
-        let compiled = build::compile(
-            &rt.xcode,
-            &rt.host.home,
-            &rt.selected,
-            rt.pin(),
-            cache,
-            rt.deadline.left()?,
-            &mut built,
-        );
-        built.redact_destination(&rt.selected.primary_udid);
-        if let Some(peer) = &rt.selected.cloudkit_peer {
-            built.redact_destination(peer);
-        }
-        if let Some(path) = &built.log_path {
-            report.artifact("build_log", Path::new(path));
-        }
-        report.result.build = Some(BuildSummary {
-            scheme: rt.selected.scheme.clone(),
-            configuration: "Debug",
-            passed: compiled.is_ok(),
-            xcodebuild_exit_code: built.xcodebuild_exit_code,
-            warning_count: built.warning_count,
-            error_count: built.error_count,
-        });
-        report.diagnostics = built.diagnostics;
-        report.diagnostics_truncated = built.diagnostics_truncated;
-        report.logs_truncated = built.log_truncated;
-        compiled?;
-        report.result.build_disposition = Some("incremental_build");
-        report.stage = "product";
-        let (app, expected_executable) = match built.app_path {
-            Some(path) => (PathBuf::from(path), None),
-            None => {
-                let (app, executable) = effective_product(rt, cache)?;
-                (app, Some(executable))
+    let (verified, guard) = match mode {
+        Mode::NoBuild => {
+            report.stage = "product";
+            let old: Receipt = operation::read_receipt(&receipt_path).map_err(|_| reuse_error())?;
+            let current = verify(rt, cache, old.app.clone(), None).map_err(|_| reuse_error())?;
+            if !current.matches(&old) {
+                return Err(reuse_error());
             }
-        };
-        let verified = verify(rt, cache, app, expected_executable.as_deref())?;
-        operation::save_receipt(&receipt_path, &verified)?;
-        verified
+            report.result.build_disposition = Some("reused_verified");
+            (current, None)
+        }
+        Mode::Build => {
+            let verified = compile_product(rt, cache, report)?;
+            operation::save_receipt(&receipt_path, &verified)?;
+            (verified, None)
+        }
+        Mode::IfChanged {
+            project,
+            already_active,
+        } => {
+            let (verified, guard) =
+                development_product(rt, cache, &receipt_path, project, already_active, report)?;
+            (verified, guard)
+        }
     };
     report.artifact("build_product_receipt", &receipt_path);
     report.artifact("simulator_app", &verified.app);
     report.result.app_path = Some(build::path_text(&verified.app));
 
-    report.stage = "simulator_ready";
-    rt.ready()?;
+    if !matches!(mode, Mode::IfChanged { .. }) {
+        report.stage = "simulator_ready";
+        rt.ready()?;
+    }
     report.stage = "install";
+    let install_phase = crate::profile::phase("simulator_install");
     rt.sim_success(
         &[
             std::ffi::OsStr::new("install"),
@@ -162,9 +255,20 @@ pub(crate) fn launch(
         ],
         "install_failed",
     )?;
+    drop(install_phase);
     report.result.installed = true;
+    report.result.installation_disposition = Some("installed");
     rt.require_active()?;
+    if let Mode::IfChanged { project, .. } = mode {
+        let checked = current_selection(rt, project)
+            .and_then(|_| guard.map_or(Ok(()), |guard| guard.check_sources(rt)));
+        if let Err(error) = checked {
+            cache.invalidate_run_receipt()?;
+            return Err(error);
+        }
+    }
     report.stage = "launch";
+    let _launch_phase = crate::profile::phase("simulator_launch");
     let base = ["launch", "--terminate-running-process", rt.pin(), bundle];
     let launch = if launch_args.is_empty() {
         rt.sim_success(&base, "launch_failed")?
@@ -184,10 +288,153 @@ pub(crate) fn launch(
     rt.require_active()?;
     report.stage = "launched";
     report.result.launched = true;
+    report.result.process_status = Some("launch_pid_observed");
     Ok(Product {
         path: verified.app,
         sha256: verified.product_sha256,
     })
+}
+
+fn development_product(
+    rt: &Runtime<'_>,
+    cache: &Cache,
+    receipt_path: &Path,
+    project: Option<&Path>,
+    already_active: bool,
+    report: &mut Report<ResultFields>,
+) -> Outcome<(Receipt, Option<inputs::Guard>)> {
+    report.stage = "development_inputs";
+    let mut guard = development_guard(rt, report)?;
+    let proof = guard.as_ref().map(inputs::Guard::proof);
+    let old = operation::read_receipt::<Receipt>(receipt_path).ok();
+    if let (Some(proof), Some(old)) = (proof.as_ref(), old.as_ref())
+        && old.development.as_ref() == Some(proof)
+    {
+        prepare_simulator(rt, already_active, report)?;
+        report.stage = "product";
+        match verify(rt, cache, old.app.clone(), None) {
+            Ok(product) if product.matches(old) => {
+                current_selection(rt, project)?;
+                let checked = guard.as_ref().unwrap().check(rt);
+                match checked {
+                    Ok(()) => {
+                        crate::profile::cache(true);
+                        report.result.build_disposition = Some("reused_current");
+                        report.result.source_reuse = Some("matched");
+                        return Ok((product, guard));
+                    }
+                    Err(e) if interrupted(&e) => return Err(e),
+                    Err(_) => {
+                        guard = development_guard(rt, report)?;
+                        report.result.source_reuse = Some("inputs_changed_during_reuse");
+                    }
+                }
+            }
+            Err(e) if interrupted(&e) => return Err(e),
+            _ => report.result.source_reuse = Some("product_unverified"),
+        }
+    } else if proof.is_some() {
+        report.result.source_reuse = Some(
+            if old.as_ref().is_some_and(|old| old.development.is_some()) {
+                "inputs_changed"
+            } else {
+                "no_source_receipt"
+            },
+        );
+    }
+    crate::profile::cache(false);
+    current_selection(rt, project)?;
+    let mut product = compile_product(rt, cache, report)?;
+    prepare_simulator(rt, already_active, report)?;
+    report.stage = "product";
+    current_selection(rt, project)?;
+    if let Some(guard) = &guard {
+        guard.check(rt)?;
+        product.development = Some(guard.proof());
+    }
+    operation::save_receipt(receipt_path, &product)?;
+    Ok((product, guard))
+}
+
+fn development_guard(
+    rt: &Runtime<'_>,
+    report: &mut Report<ResultFields>,
+) -> Outcome<Option<inputs::Guard>> {
+    match inputs::Guard::start(rt) {
+        Ok((guard, _)) => Ok(Some(guard)),
+        Err(e) if interrupted(&e) => Err(e),
+        Err(e) => {
+            report.result.source_reuse = Some(e.code);
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn interrupted(error: &Failed) -> bool {
+    matches!(error.code, "cancelled" | "timeout")
+}
+
+fn prepare_simulator(
+    rt: &Runtime<'_>,
+    already_active: bool,
+    report: &mut Report<ResultFields>,
+) -> Outcome {
+    report.stage = "simulator_ready";
+    if already_active {
+        rt.require_active()
+    } else {
+        rt.ready()
+    }
+}
+
+fn compile_product(
+    rt: &Runtime<'_>,
+    cache: &Cache,
+    report: &mut Report<ResultFields>,
+) -> Outcome<Receipt> {
+    report.stage = "build";
+    let mut built = BuildReport::new();
+    let compiled = {
+        let _phase = crate::profile::phase("development_compile");
+        build::compile(
+            &rt.xcode,
+            &rt.host.home,
+            &rt.selected,
+            rt.pin(),
+            cache,
+            rt.deadline.left()?,
+            &mut built,
+        )
+    };
+    built.redact_destination(&rt.selected.primary_udid);
+    if let Some(peer) = &rt.selected.cloudkit_peer {
+        built.redact_destination(peer);
+    }
+    if let Some(path) = &built.log_path {
+        report.artifact("build_log", Path::new(path));
+    }
+    report.result.build = Some(BuildSummary {
+        scheme: rt.selected.scheme.clone(),
+        configuration: "Debug",
+        passed: compiled.is_ok(),
+        xcodebuild_exit_code: built.xcodebuild_exit_code,
+        warning_count: built.warning_count,
+        error_count: built.error_count,
+    });
+    report.diagnostics = built.diagnostics;
+    report.diagnostics_truncated = built.diagnostics_truncated;
+    report.logs_truncated = built.log_truncated;
+    compiled?;
+    report.result.build_disposition = Some("incremental_build");
+    report.stage = "product";
+    let (app, expected_executable) = match built.app_path {
+        Some(path) => (PathBuf::from(path), None),
+        None => {
+            let (app, executable) = effective_product(rt, cache)?;
+            (app, Some(executable))
+        }
+    };
+    verify(rt, cache, app, expected_executable.as_deref())
 }
 
 fn launch_pid(stdout: &[u8], bundle: &str) -> Option<u32> {
@@ -308,6 +555,8 @@ struct Receipt {
     bundle_id: String,
     app: PathBuf,
     product_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    development: Option<inputs::Proof>,
 }
 
 impl Receipt {
@@ -332,6 +581,7 @@ fn verify(
     app: PathBuf,
     expected_executable: Option<&str>,
 ) -> Outcome<Receipt> {
+    let _phase = crate::profile::phase("verify_development_product");
     let dir = cache.derived.join("Build/Products/Debug-iphonesimulator");
     if app.parent() != Some(&dir)
         || app.extension().is_none_or(|ext| ext != "app")
@@ -392,6 +642,7 @@ fn verify(
         bundle_id: bundle.to_owned(),
         app,
         product_sha256,
+        development: None,
     })
 }
 

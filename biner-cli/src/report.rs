@@ -183,9 +183,16 @@ impl Report {
     }
 
     pub fn write(&self, writer: impl Write, json: bool) -> io::Result<()> {
+        if crate::profile::enabled() {
+            crate::profile::outcome(&self.overall_status.to_string(), None);
+        }
         let mut writer = io::BufWriter::new(writer);
         if json {
-            serde_json::to_writer(&mut writer, self)?;
+            if crate::profile::compact() {
+                crate::compact::write(&mut writer, self, self.exit_code())?;
+            } else {
+                serde_json::to_writer(&mut writer, self)?;
+            }
             writeln!(writer)?;
         } else {
             writeln!(writer, "Biner Labs CLI v{CLI_VERSION}")?;

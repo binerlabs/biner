@@ -1,7 +1,7 @@
 //! Studio-scoped provider observations. No local receipt is current provider evidence.
 use super::{
     Amount, Collection, Metric, Provider, Read, Source, Window, bundle, charts, collect,
-    event_names,
+    event_names, intelligence,
 };
 use crate::{
     build::BuildHost,
@@ -30,6 +30,8 @@ struct Fields {
     totals: Vec<Total>,
     coverage: Vec<Coverage>,
     partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intelligence: Option<intelligence::Analysis>,
 }
 
 #[derive(Default, Serialize)]
@@ -41,9 +43,9 @@ struct App {
     errors: Vec<Failed>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum DeliveryState {
+pub(super) enum DeliveryState {
     PubliclyAvailable,
     InReview,
     Approved,
@@ -57,7 +59,7 @@ enum DeliveryState {
 }
 
 impl DeliveryState {
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::PubliclyAvailable => "publicly available",
             Self::InReview => "in review",
@@ -74,9 +76,9 @@ impl DeliveryState {
 }
 
 #[derive(Serialize)]
-struct ReleaseObservation {
-    delivery_state: DeliveryState,
-    observed_at_unix: u64,
+pub(super) struct ReleaseObservation {
+    pub(super) delivery_state: DeliveryState,
+    pub(super) observed_at_unix: u64,
     blockers: Vec<String>,
 }
 
@@ -84,6 +86,7 @@ struct Candidate {
     declared: Option<DeclaredIdentity>,
     project: Option<AutomationProject>,
     app: App,
+    previous_sources: Vec<Source>,
 }
 
 struct DeclaredIdentity {
@@ -97,6 +100,7 @@ impl Candidate {
         Self {
             declared: None,
             project: None,
+            previous_sources: vec![],
             app: App {
                 errors: vec![error],
                 ..App::default()
@@ -125,6 +129,7 @@ impl Candidate {
                     .zip(manifest.revenuecat_apple_app_id),
             }),
             project: None,
+            previous_sources: vec![],
             app,
         }
     }
@@ -332,12 +337,12 @@ fn preflight(p: &AutomationProject, provider: Provider) -> Outcome {
     Err(Failed::blocked("portfolio_binding_missing", fields))
 }
 
-trait Clock {
+pub(super) trait Clock {
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
 }
 
-struct SystemClock;
+pub(super) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
@@ -348,20 +353,20 @@ impl Clock for SystemClock {
     }
 }
 
-struct Pacer<C> {
+pub(super) struct Pacer<C> {
     clock: C,
     previous: [Option<Instant>; Provider::ALL.len()],
 }
 
 impl<C: Clock> Pacer<C> {
-    fn new(clock: C) -> Self {
+    pub(super) fn new(clock: C) -> Self {
         Self {
             clock,
             previous: [None; Provider::ALL.len()],
         }
     }
 
-    fn start(&mut self, provider: Provider, deadline: Deadline) -> Outcome {
+    pub(super) fn start(&mut self, provider: Provider, deadline: Deadline) -> Outcome {
         let previous = &mut self.previous[provider as usize];
         let interval = Duration::from_millis(match provider {
             Provider::Asc | Provider::Revenuecat => 1_000,
@@ -408,7 +413,12 @@ impl Reader for Live<'_> {
         request: Read<'_>,
         pace_event: &mut dyn FnMut() -> Outcome,
     ) -> Outcome<Vec<Metric>> {
-        collect(request, Collection::Portfolio, pace_event)
+        let collection = if request.window.details {
+            Collection::PortfolioAnalysis
+        } else {
+            Collection::Portfolio
+        };
+        collect(request, collection, pace_event)
     }
 
     fn release(
@@ -439,8 +449,27 @@ fn observe(
     deadline: Deadline,
     reader: &mut impl Reader,
     clock: impl Clock,
+    previous: Option<&Window>,
 ) {
     let mut pacer = Pacer::new(clock);
+    let mut slots = 0;
+    if previous.is_some() {
+        slots = candidates
+            .iter()
+            .filter(|c| c.app.errors.is_empty())
+            .filter_map(|c| c.project.as_ref())
+            .flat_map(|p| applicable(p, args.service))
+            .map(|p| if p == Provider::Asc { 3 } else { 2 })
+            .sum::<u32>();
+    }
+    let mut next_budget = || {
+        if slots == 0 {
+            return deadline;
+        }
+        let budget = deadline.capped(deadline.left().unwrap_or_default() / slots);
+        slots -= 1;
+        budget
+    };
     for candidate in candidates {
         if !candidate.app.errors.is_empty() {
             continue;
@@ -452,26 +481,30 @@ fn observe(
         for provider in applicable(p, args.service) {
             let cli_session = provider.session(args.cli_session);
             let binding = preflight(p, provider);
-            let read = binding.clone().and_then(|()| {
-                pacer.start(provider, deadline)?;
-                reader.metrics(
-                    Read {
-                        project: p,
-                        provider,
-                        bundle,
-                        window,
-                        deadline,
-                        cli_session,
-                    },
-                    &mut || pacer.start(provider, deadline),
-                )
-            });
-            candidate
-                .app
-                .sources
-                .push(Source::from_read(provider, read, window, cli_session));
+            for (window, sources) in std::iter::once((window, &mut candidate.app.sources))
+                .chain(previous.zip(Some(&mut candidate.previous_sources)))
+            {
+                let deadline = next_budget();
+                let read = binding.clone().and_then(|()| {
+                    pacer.start(provider, deadline)?;
+                    reader.metrics(
+                        Read {
+                            project: p,
+                            provider,
+                            bundle,
+                            window,
+                            deadline,
+                            cli_session,
+                        },
+                        &mut || pacer.start(provider, deadline),
+                    )
+                });
+                sources.push(Source::from_read(provider, read, window, cli_session));
+            }
             if provider == Provider::Asc {
+                let deadline = next_budget();
                 let release = binding.and_then(|()| {
+                    let _phase = crate::profile::phase("portfolio.release");
                     p.identity()?;
                     pacer.start(provider, deadline)?;
                     reader.release(p, deadline)
@@ -544,6 +577,9 @@ struct Group<'a> {
     freshness: &'static str,
     computed_at_unix: Option<u64>,
     computed_at_unix_ms: Option<u64>,
+    provider_scope: Option<String>,
+    origin: &'static str,
+    provisional_dates: &'a [String],
     // These replies don't establish a shared data vintage across apps.
     unverified_vintage_app: Option<usize>,
 }
@@ -564,6 +600,9 @@ struct Total {
     computed_at_unix: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computed_at_unix_ms: Option<u64>,
+    origin: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    provisional_dates: Vec<String>,
     kind: &'static str,
     snapshot_date: Option<String>,
     value: Option<Amount>,
@@ -618,6 +657,26 @@ struct Accumulation {
     sum: Option<Sum>,
 }
 
+fn attribution_scope(p: &AutomationProject, provider: Provider) -> Option<String> {
+    match provider {
+        Provider::Asc => plan::digest(&p.team()?),
+        Provider::Revenuecat => plan::digest(&p.app.revenuecat_project_id.as_ref()?),
+        Provider::Sentry => plan::digest(&(
+            p.studio.sentry_org.as_ref()?,
+            config::scalar_text(p.app.sentry_project_id.as_ref())?,
+        )),
+        Provider::Posthog => plan::digest(&(
+            p.app
+                .posthog_host_override
+                .as_ref()
+                .or(p.studio.posthog_host.as_ref()),
+            p.app.posthog_org_id.as_ref()?,
+            config::scalar_text(p.app.posthog_project_id.as_ref())?,
+        )),
+    }
+    .ok()
+}
+
 fn summarize(
     candidates: &[Candidate],
     window: &Window,
@@ -635,6 +694,10 @@ fn summarize(
             }
         }
         for source in &candidate.app.sources {
+            let provider_scope = candidate
+                .project
+                .as_ref()
+                .and_then(|p| attribution_scope(p, source.service));
             for metric in source.metrics.iter().flatten() {
                 let family = Family {
                     service: source.service,
@@ -661,7 +724,11 @@ fn summarize(
                     freshness: metric.freshness,
                     computed_at_unix: metric.computed_at_unix,
                     computed_at_unix_ms: metric.computed_at_unix_ms,
-                    unverified_vintage_app: unverified_vintage.then_some(app_index),
+                    provider_scope: provider_scope.clone(),
+                    origin: source.origin,
+                    provisional_dates: &metric.provisional_dates,
+                    unverified_vintage_app: (unverified_vintage || provider_scope.is_none())
+                        .then_some(app_index),
                 };
                 let sum = Sum::new(value);
                 observations
@@ -683,7 +750,8 @@ fn summarize(
         let value = accumulation.sum.map(Sum::finish);
         let complete = value.is_some()
             && accumulation.rows == applicable
-            && group.available_dates == window.dates.as_slice();
+            && group.available_dates == window.dates.as_slice()
+            && group.provisional_dates.is_empty();
         result.partial |= !complete;
         result.coverage.push(Coverage {
             service: family.service,
@@ -709,6 +777,8 @@ fn summarize(
             freshness: group.freshness,
             computed_at_unix: group.computed_at_unix,
             computed_at_unix_ms: group.computed_at_unix_ms,
+            origin: group.origin,
+            provisional_dates: group.provisional_dates.to_vec(),
             kind: if snapshot { "snapshot" } else { "flow" },
             snapshot_date: if snapshot {
                 group.available_dates.last().cloned()
@@ -742,7 +812,7 @@ fn summarize(
     }
 }
 
-fn text(candidate: &Candidate) -> String {
+fn text(candidate: &Candidate, window: &Window) -> String {
     use std::fmt::Write as _;
     let app = &candidate.app;
     let mut line = format!(
@@ -774,15 +844,31 @@ fn text(candidate: &Candidate) -> String {
                     .flatten()
                     .find(|m| m.metric == family.metric && m.event.as_deref() == family.event);
                 match metric.and_then(|m| m.value.as_ref().map(|value| (m, value))) {
-                    Some((_, Amount::Count(n))) => {
-                        let _ = write!(line, "{n}");
+                    Some((m, Amount::Count(n))) => {
+                        let _ = write!(
+                            line,
+                            "{n} [{}/{} days]",
+                            m.available_dates.len(),
+                            window.dates.len()
+                        );
                     }
                     Some((m, Amount::Decimal(n))) => {
-                        let _ = write!(line, "{n} {}", m.currency.as_deref().unwrap_or(m.unit));
+                        let _ = write!(
+                            line,
+                            "{n} {} [{}/{} days]",
+                            m.currency.as_deref().unwrap_or(m.unit),
+                            m.available_dates.len(),
+                            window.dates.len()
+                        );
                     }
                     _ => line.push_str("unavailable"),
                 }
             });
+            let _ = write!(
+                line,
+                " [{}; observed {}]",
+                source.status, source.observed_at_unix
+            );
             if let Some(e) = &source.failure {
                 let _ = write!(line, " ({})", e.code);
             }
@@ -831,14 +917,21 @@ fn render(report: &mut Report<Fields>) -> Outcome {
     }
 }
 
+struct Review<'a> {
+    host: &'a BuildHost,
+    root: &'a Path,
+    now: u64,
+    previous: Option<Window>,
+}
+
 fn evaluate(
     mut found: Vec<Candidate>,
     window: Window,
     args: &Args,
     deadline: Deadline,
-    reader: &mut impl Reader,
-    clock: impl Clock,
+    (reader, clock): (&mut impl Reader, impl Clock),
     report: &mut Report<Fields>,
+    review: Option<Review<'_>>,
 ) -> Outcome {
     report.text.push(format!(
         "UTC days: {} to {} (exclusive).",
@@ -853,11 +946,92 @@ fn evaluate(
         ));
     }
     reject_duplicates(&mut found);
-    observe(&mut found, &window, args, deadline, reader, clock);
-    summarize(&found, &window, args.service, &mut report.result);
-    report.text.extend(found.iter().map(text));
+    let historical = args.advanced.historical();
+    let previous = review.as_ref().and_then(|r| r.previous.as_ref());
+    if !historical {
+        observe(&mut found, &window, args, deadline, reader, clock, previous);
+        summarize(&found, &window, args.service, &mut report.result);
+        report
+            .text
+            .extend(found.iter().map(|candidate| text(candidate, &window)));
+    }
+    let output = review.filter(|_| args.advanced.enabled()).map(|review| {
+        let valid = || {
+            found.iter().filter(|candidate| {
+                !candidate.app.errors.iter().any(|e| {
+                    matches!(
+                        e.code,
+                        "duplicate_app" | "invalid_app" | "app_identity_missing"
+                    )
+                })
+            })
+        };
+        let mut evidence = intelligence::Evidence::new(
+            valid()
+                .filter_map(|candidate| candidate.project.as_ref())
+                .flat_map(|p| {
+                    applicable(p, args.service).filter_map(move |provider| {
+                        intelligence::Binding::for_project(
+                            p,
+                            provider,
+                            provider.session(args.cli_session),
+                        )
+                    })
+                })
+                .collect(),
+            &args.advanced,
+        );
+        for candidate in valid() {
+            let Some(bundle) = candidate.app.bundle_id.as_deref() else {
+                continue;
+            };
+            for source in &candidate.app.sources {
+                evidence.add(source, bundle, &window);
+            }
+            if let Some(prior) = &review.previous {
+                for source in &candidate.previous_sources {
+                    evidence.add(source, bundle, prior);
+                }
+            }
+            if let Some((release, project)) = candidate
+                .app
+                .release_state
+                .as_ref()
+                .zip(candidate.project.as_ref())
+                && let Some(binding) =
+                    intelligence::Binding::for_project(project, Provider::Asc, false)
+                && let (Some(version), Some(build)) = (
+                    &project.spec.release.version,
+                    &project.spec.release.build_number,
+                )
+            {
+                evidence.add_release(intelligence::release(&binding, release, version, build));
+            }
+        }
+        intelligence::Run {
+            host: review.host,
+            root: review.root,
+            command: "portfolio",
+            current: &window,
+            previous: review.previous.as_ref(),
+            options: &args.advanced,
+            now: review.now,
+            deadline,
+        }
+        .finish(report, evidence)
+    });
     report.result.requested_window = Some(window);
     report.result.apps = found.into_iter().map(|candidate| candidate.app).collect();
+    report.result.partial |= report.result.apps.iter().any(|app| !app.errors.is_empty());
+    if let Some(output) = output {
+        let analysis = output?;
+        report.result.partial |= analysis.partial;
+        let outcome = analysis.historical_outcome();
+        report.result.intelligence = Some(analysis);
+        if historical {
+            return outcome;
+        }
+    }
     render(report)
 }
 
@@ -869,16 +1043,25 @@ pub(crate) fn run(args: Args) -> u8 {
             args.common.project.as_deref().unwrap_or(&host.cwd),
             &host.home,
         )?;
-        let window = Window::new(operation::now(), args.days)?;
-        let found = candidates(&root, &host, deadline)?;
+        let now = operation::now();
+        let (window, previous) = args.advanced.list(now, args.days)?;
+        let found = {
+            let _phase = crate::profile::phase("portfolio.scan");
+            candidates(&root, &host, deadline)?
+        };
         evaluate(
             found,
             window,
             &args,
             deadline,
-            &mut Live(&host),
-            SystemClock,
+            (&mut Live(&host), SystemClock),
             report,
+            Some(Review {
+                host: &host,
+                root: &root,
+                now,
+                previous,
+            }),
         )
     })
 }
