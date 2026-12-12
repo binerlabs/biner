@@ -790,10 +790,10 @@ required=true
     fs::create_dir_all(&design).unwrap();
     let mut frame = image::RgbImage::new(64, 64);
     frame.save(design.join("launch.png")).unwrap();
+    for x in 10..54 {
+        frame.put_pixel(x, 32, image::Rgb([255; 3]));
+    }
     for screen in ["empty", "saved"] {
-        for x in 10..54 {
-            frame.put_pixel(x, 32, image::Rgb([255; 3]));
-        }
         frame.save(design.join(format!("{screen}.png"))).unwrap();
     }
     let project = f.bundle.join("project.pbxproj");
