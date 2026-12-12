@@ -15,6 +15,7 @@ use std::{
 const EVIDENCE: &str = "Xcode did not produce complete test evidence for the selected tests and simulator. Inspect the private result bundle and log.";
 const MAX_CASES: usize = 200;
 const MAX_FAILURES: usize = 40;
+const MAX_SELECTORS: usize = 32;
 
 #[path = "testing/affected.rs"]
 mod affected;
@@ -57,7 +58,7 @@ pub(crate) fn case_id(raw: &str) -> &str {
 }
 
 pub(crate) fn validate_case(plan: &TestSelection, id: &str) -> Outcome {
-    selected_targets(plan, TestKind::All, Some(id))?;
+    checked_target(plan, TestKind::All, id)?;
     if case_id(id).split('/').count() != 3
         || case_id(id).ends_with('/')
         || case_id(id).contains(['(', ')', '*', '?', '[', ']'])
@@ -73,7 +74,7 @@ pub(crate) fn validate_case(plan: &TestSelection, id: &str) -> Outcome {
 pub(crate) enum Selection<'a> {
     Standard {
         kind: TestKind,
-        only: Option<&'a str>,
+        only: &'a [String],
     },
     Batch {
         ids: &'a [&'a str],
@@ -205,7 +206,7 @@ pub(crate) fn run(
     common: Common,
     role: Role,
     kind: TestKind,
-    only: Option<&str>,
+    only: &[String],
     affected: bool,
 ) -> u8 {
     Report::<ResultFields>::perform("test", &common, |report, deadline| {
@@ -254,10 +255,10 @@ pub(crate) fn execute(
             None,
         ),
         Selection::Affected { kind, targets } => {
-            if targets.is_empty() || !targets.is_subset(&selected_targets(plan, kind, None)?) {
+            if targets.is_empty() || !targets.is_subset(&selected_targets(plan, kind, &[])?) {
                 return Err(evidence_error());
             }
-            (targets, None, true, None)
+            (targets, &[][..], true, None)
         }
         Selection::Batch { ids, run_id, phase } => {
             let mut exact = Exact::default();
@@ -273,7 +274,7 @@ pub(crate) fn execute(
                 return Err(evidence_error());
             }
             report.result.exact = Some(exact);
-            (targets, None, false, Some((ids, run_id, phase)))
+            (targets, &[][..], false, Some((ids, run_id, phase)))
         }
     };
     report.result.simulator_role = rt.role;
@@ -314,8 +315,11 @@ pub(crate) fn execute(
                 ids.iter()
                     .map(|id| format!("-only-testing:{}", case_id(id))),
             );
-    } else if let Some(id) = only {
-        cmd.arg(format!("-only-testing:{id}"));
+    } else if !only.is_empty() {
+        for id in only {
+            let id = if only.len() > 1 { case_id(id) } else { id };
+            cmd.arg(format!("-only-testing:{id}"));
+        }
     } else if filter_targets {
         cmd.args(targets.iter().map(|name| format!("-only-testing:{name}")));
     }
@@ -394,45 +398,86 @@ fn evidence_error() -> Failed {
     Failed::new("test_evidence_unverified", EVIDENCE)
 }
 
+fn no_matching_tests() -> Failed {
+    Failed::blocked(
+        "no_matching_tests",
+        "No enabled target matches the selected test kind and identifier.",
+    )
+}
+
+fn checked_target<'a>(plan: &'a TestSelection, kind: TestKind, id: &str) -> Outcome<&'a str> {
+    if id.len() > 512
+        || id.starts_with('-')
+        || id.contains(['@', ':', '\\'])
+        || id.chars().any(char::is_control)
+        || id
+            .split('/')
+            .any(|s| s.is_empty() || s.trim() != s || matches!(s, "." | ".."))
+    {
+        return Err(Failed::new(
+            "invalid_test_identifier",
+            "Use an exact configured Xcode test identifier: Target[/Suite[/Test]].",
+        ));
+    }
+    plan.targets
+        .get_key_value(id.split('/').next().unwrap())
+        .filter(|(_, actual)| kind == TestKind::All || **actual == kind)
+        .map(|(name, _)| name.as_str())
+        .ok_or_else(no_matching_tests)
+}
+
+fn selects(selector: &str, id: &str) -> bool {
+    case_id(id) == case_id(selector)
+        || (selector.split('/').count() < 3
+            && id
+                .strip_prefix(selector)
+                .is_some_and(|s| s.starts_with('/')))
+}
+
 fn selected_targets<'a>(
     plan: &'a TestSelection,
     kind: TestKind,
-    only: Option<&str>,
+    only: &[String],
 ) -> Outcome<BTreeSet<&'a str>> {
-    let target = if let Some(only) = only {
-        if only.len() > 512
-            || only.starts_with('-')
-            || only.contains(['@', ':', '\\'])
-            || only.chars().any(char::is_control)
-            || only
-                .split('/')
-                .any(|s| s.is_empty() || s.trim() != s || matches!(s, "." | ".."))
-        {
-            return Err(Failed::new(
-                "invalid_test_identifier",
-                "Use an exact configured Xcode test identifier: Target[/Suite[/Test]].",
-            ));
+    let mut targets = BTreeSet::new();
+    if only.is_empty() {
+        for (name, actual) in &plan.targets {
+            if kind == TestKind::All || *actual == kind {
+                targets.insert(name.as_str());
+            }
         }
-        Some(only.split('/').next().unwrap())
-    } else {
-        None
-    };
-    let result: BTreeSet<_> = plan
-        .targets
-        .iter()
-        .filter_map(|(name, actual)| {
-            ((kind == TestKind::All || *actual == kind)
-                && target.is_none_or(|target| name == target))
-            .then_some(name.as_str())
-        })
-        .collect();
-    if result.is_empty() {
-        return Err(Failed::blocked(
-            "no_matching_tests",
-            "No enabled target matches the selected test kind and identifier.",
+        if targets.is_empty() {
+            return Err(no_matching_tests());
+        }
+    }
+    if only.len() > MAX_SELECTORS {
+        return Err(Failed::new(
+            "invalid_test_identifier",
+            "Use at most 32 --only selectors per run.",
         ));
     }
-    Ok(result)
+    for (i, id) in only.iter().enumerate() {
+        if only.len() > 1 {
+            let literal = case_id(id);
+            let depth = literal.split('/').count();
+            if literal.contains(['(', ')', '*', '?', '[', ']'])
+                || (literal != id && depth != 3)
+                || depth > 3
+                || only[..i]
+                    .iter()
+                    .any(|other| selects(other, id) || selects(id, other))
+            {
+                return Err(Failed::new(
+                    "invalid_test_identifier",
+                    "Repeat --only with distinct, non-overlapping literal Target[/Suite[/Test]] selectors.",
+                ));
+            }
+            targets.insert(checked_target(plan, kind, literal)?);
+        } else {
+            targets.insert(checked_target(plan, kind, id)?);
+        }
+    }
+    Ok(targets)
 }
 
 fn read_result<T: serde::de::DeserializeOwned>(
@@ -462,7 +507,7 @@ fn verify_results(
     summary: Summary,
     tree: Tree,
     targets: &BTreeSet<&str>,
-    only: Option<&str>,
+    only: &[String],
     pin: &str,
     fields: &mut ResultFields,
     clean: &mut impl FnMut(&str) -> String,
@@ -518,6 +563,7 @@ fn verify_results(
         targets,
         only,
         observed: BTreeSet::new(),
+        matched: [false; MAX_SELECTORS],
         clean,
         case_counts: Counts::empty(),
     };
@@ -542,6 +588,14 @@ fn verify_results(
                 "Every selected case must pass exactly once in the matching XCResult.",
             ));
         }
+    }
+    // Match raw tree identities before redaction, display limits or failure summaries.
+    if only.len() > 1
+        && (witnessed != summary.counts
+            || !walk.matched[..only.len()].iter().all(|m| *m)
+            || (witnessed.passed == summary.total_test_count && summary.result != "Passed"))
+    {
+        return Err(evidence_error());
     }
     if witnessed.total() == Some(0)
         || walk.observed != *targets
@@ -568,14 +622,21 @@ fn verify_results(
         }
     }
     walk.fields.counts = Some(summary.counts);
+    if only.len() > 1 && witnessed.failed == 0 && witnessed.passed != summary.total_test_count {
+        return Err(Failed::blocked(
+            "test_selection_incomplete",
+            "Skipped or expected-failure cases cannot verify a grouped selection. Inspect the case results.",
+        ));
+    }
     Ok(())
 }
 
 struct TestWalk<'a, 'b, F> {
     fields: &'a mut ResultFields,
     targets: &'a BTreeSet<&'b str>,
-    only: Option<&'a str>,
+    only: &'a [String],
     observed: BTreeSet<&'b str>,
+    matched: [bool; MAX_SELECTORS],
     clean: &'a mut F,
     case_counts: Counts,
 }
@@ -584,13 +645,21 @@ impl<F: FnMut(&str) -> String> TestWalk<'_, '_, F> {
     fn identifier(&mut self, target: &str, raw: &str) -> Outcome<String> {
         // XCResult's identifier is relative to the bundle, even when the suite has the same name.
         let id = format!("{target}/{raw}");
-        if let Some(only) = self.only
-            && id.trim_end_matches("()") != only.trim_end_matches("()")
-            && id
-                .strip_prefix(only)
-                .is_none_or(|tail| !tail.starts_with('/'))
-        {
-            return Err(evidence_error());
+        if let [selector] = self.only {
+            if id.trim_end_matches("()") != selector.trim_end_matches("()")
+                && id
+                    .strip_prefix(selector)
+                    .is_none_or(|s| !s.starts_with('/'))
+            {
+                return Err(evidence_error());
+            }
+        } else if !self.only.is_empty() {
+            let index = self
+                .only
+                .iter()
+                .position(|selector| selects(selector, &id))
+                .ok_or_else(evidence_error)?;
+            self.matched[index] = true;
         }
         Ok((self.clean)(&id))
     }
@@ -725,15 +794,83 @@ mod tests {
             .into(),
         };
         assert_eq!(
-            selected_targets(&plan, TestKind::All, None).unwrap().len(),
+            selected_targets(&plan, TestKind::All, &[]).unwrap().len(),
             2
         );
         assert_eq!(
-            selected_targets(&plan, TestKind::Ui, Some("Screen/Smoke/example")).unwrap(),
+            selected_targets(&plan, TestKind::Ui, &["Screen/Smoke/example".into()]).unwrap(),
             ["Screen"].into()
         );
         for id in ["Screen/Test", "Missing/Test", "Fast/@file", "Fast//Test"] {
-            assert!(selected_targets(&plan, TestKind::Unit, Some(id)).is_err());
+            assert!(selected_targets(&plan, TestKind::Unit, &[id.into()]).is_err());
+        }
+        let first = "Fast/Suite/testA";
+        for id in [
+            "Fast",
+            "Fast/Suite",
+            "Fast/Suite/testA()",
+            "Fast/Suite/*",
+            "Fast/Suite/()",
+            "Fast//Test",
+            "Screen/Other",
+            "Missing/Other",
+        ] {
+            for pair in [[first, id], [id, first]] {
+                assert!(selected_targets(&plan, TestKind::Unit, &pair.map(String::from)).is_err());
+            }
+        }
+        let mut ids: Vec<_> = (0..32).map(|i| format!("Fast/Suite/test{i}")).collect();
+        assert_eq!(
+            selected_targets(&plan, TestKind::Unit, &ids).unwrap(),
+            ["Fast"].into()
+        );
+        ids.push("Fast/Other".into());
+        assert!(selected_targets(&plan, TestKind::Unit, &ids).is_err());
+    }
+
+    #[test]
+    fn grouped_results_require_every_selector_on_the_same_pin_before_redaction() {
+        let check = |second: &str, status: &str, pin: &str| {
+            let device = json!({"deviceId":"primary"});
+            let summary = json!({
+                "result":"Passed", "totalTestCount":2, "passedTests":1 + u8::from(status == "Passed"),
+                "failedTests":0, "skippedTests":u8::from(status == "Skipped"),
+                "expectedFailures":u8::from(status == "Expected Failure"),
+                "devicesAndConfigurations":[{"device":device}], "testFailures":[]
+            });
+            let tree = json!({"devices":[device],"testNodes":[{
+                "name":"UI","nodeType":"UI test bundle","children":[
+                    {"name":"first","nodeType":"Test Case","nodeIdentifier":"Edit/testA()","result":"Passed"},
+                    {"name":"second","nodeType":"Test Case","nodeIdentifier":second,"result":status}
+                ]
+            }]});
+            verify_results(
+                serde_json::from_value(summary).unwrap(),
+                serde_json::from_value(tree).unwrap(),
+                &["UI"].into(),
+                &["UI/Edit".into(), "UI/Editor/testB()".into()],
+                pin,
+                &mut ResultFields::default(),
+                &mut |_| "redacted".into(),
+            )
+        };
+        check("Editor/testB", "Passed", "primary").unwrap();
+        for other in [
+            "Edit/testA",
+            "Edit/testC",
+            "Editor/testB2",
+            "Editor/testB/sub",
+        ] {
+            assert_eq!(
+                check(other, "Passed", "primary").unwrap_err().code,
+                "test_evidence_unverified"
+            );
+        }
+        assert!(check("Editor/testB", "Passed", "peer").is_err());
+        for status in ["Skipped", "Expected Failure"] {
+            let err = check("Editor/testB", status, "primary").unwrap_err();
+            assert!(err.blocked);
+            assert_eq!(err.code, "test_selection_incomplete");
         }
     }
 
@@ -767,7 +904,7 @@ mod tests {
                 serde_json::from_value(summary).unwrap(),
                 serde_json::from_value(tree).unwrap(),
                 &["Target"].into(),
-                None,
+                &[],
                 "pinned",
                 &mut fields,
                 &mut |_| "redacted".into(),
@@ -800,7 +937,7 @@ mod tests {
                 serde_json::from_value(summary.clone()).unwrap(),
                 serde_json::from_value(make(result)).unwrap(),
                 &["Suite"].into(),
-                None,
+                &[],
                 pin,
                 fields,
                 &mut str::to_owned,
@@ -821,12 +958,12 @@ mod tests {
         let device = json!({"deviceId":pin});
         let summary = json!({"result":"Passed","totalTestCount":1,"passedTests":1,"failedTests":0,"skippedTests":0,"expectedFailures":0,"devicesAndConfigurations":[{"device":device}],"testFailures":[]});
         let tree = json!({"devices":[device],"testNodes":[{"name":"Fast","nodeType":"Unit test bundle","children":[{"name":"testExample()","nodeIdentifier":"Suite/testExample()","nodeType":"Test Case","result":"Passed"}]}]});
-        let check = |selector, device| {
+        let check = |selector: &str, device| {
             verify_results(
                 serde_json::from_value(summary.clone()).unwrap(),
                 serde_json::from_value(tree.clone()).unwrap(),
                 &["Fast"].into(),
-                Some(selector),
+                &[selector.into()],
                 device,
                 &mut ResultFields::default(),
                 &mut str::to_owned,
@@ -841,7 +978,7 @@ mod tests {
             serde_json::from_value(summary).unwrap(),
             serde_json::from_value(same_name).unwrap(),
             &["Fast"].into(),
-            Some("Fast/Fast/testExample"),
+            &["Fast/Fast/testExample".into()],
             pin,
             &mut fields,
             &mut str::to_owned,

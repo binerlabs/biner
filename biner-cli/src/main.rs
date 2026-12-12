@@ -208,9 +208,10 @@ enum Action {
         /// Narrow development tests only when changes map unambiguously to test targets.
         #[arg(long, conflicts_with = "only")]
         affected: bool,
-        /// Select one configured target, suite or test identifier.
+        /// Select a target, suite or test. Repeat for up to 32 independent, non-overlapping
+        /// selections in one serial run. All must pass. Cannot combine with --affected.
         #[arg(long, value_name = "TEST-ID")]
-        only: Option<String>,
+        only: Vec<String>,
         /// Use the peer only for an explicit sequential CloudKit QA phase.
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
@@ -348,7 +349,7 @@ fn main() -> ExitCode {
             only,
             simulator,
             affected,
-        } => testing::run(common, simulator, kind, only.as_deref(), affected),
+        } => testing::run(common, simulator, kind, &only, affected),
         Action::Doctor {
             json,
             auth,
