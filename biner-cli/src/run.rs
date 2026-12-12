@@ -61,15 +61,32 @@ pub(crate) fn execute(
         ));
     }
     let rt = Runtime::resolve(host, project, role, !no_build, report, deadline)?;
-    let bundle = rt.bundle_id()?;
-    report.result.bundle_id = Some(bundle.to_owned());
+    rt.bundle_id()?;
     rt.preflight()?;
     let cache = rt.cache()?;
+    launch(&rt, &cache, no_build, launch_args, report).map(|_| ())
+}
+
+pub(crate) struct Product {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+pub(crate) fn launch(
+    rt: &Runtime<'_>,
+    cache: &Cache,
+    no_build: bool,
+    launch_args: &[String],
+    report: &mut Report<ResultFields>,
+) -> Outcome<Product> {
+    let bundle = rt.bundle_id()?;
+    report.result.bundle_id = Some(bundle.to_owned());
+    report.result.simulator_role = rt.role;
     let receipt_path = cache.slot.join("run-product.json");
     report.stage = "product";
     let verified = if no_build {
         let old: Receipt = operation::read_receipt(&receipt_path).map_err(|_| reuse_error())?;
-        let current = verify(&rt, &cache, old.app.clone(), None).map_err(|_| reuse_error())?;
+        let current = verify(rt, cache, old.app.clone(), None).map_err(|_| reuse_error())?;
         if !current.matches(&old) {
             return Err(reuse_error());
         }
@@ -80,11 +97,11 @@ pub(crate) fn execute(
         let mut built = BuildReport::new();
         let compiled = build::compile(
             &rt.xcode,
-            &host.home,
+            &rt.host.home,
             &rt.selected,
             rt.pin(),
-            &cache,
-            deadline.left()?,
+            cache,
+            rt.deadline.left()?,
             &mut built,
         );
         built.redact_destination(&rt.selected.primary_udid);
@@ -103,11 +120,11 @@ pub(crate) fn execute(
         let (app, expected_executable) = match built.app_path {
             Some(path) => (PathBuf::from(path), None),
             None => {
-                let (app, executable) = effective_product(&rt, &cache)?;
+                let (app, executable) = effective_product(rt, cache)?;
                 (app, Some(executable))
             }
         };
-        let verified = verify(&rt, &cache, app, expected_executable.as_deref())?;
+        let verified = verify(rt, cache, app, expected_executable.as_deref())?;
         operation::save_receipt(&receipt_path, &verified)?;
         verified
     };
@@ -148,7 +165,10 @@ pub(crate) fn execute(
     rt.require_active()?;
     report.stage = "launched";
     report.result.launched = true;
-    Ok(())
+    Ok(Product {
+        path: verified.app,
+        sha256: verified.product_sha256,
+    })
 }
 
 fn launch_pid(stdout: &[u8], bundle: &str) -> Option<u32> {

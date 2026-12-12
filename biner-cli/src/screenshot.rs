@@ -13,7 +13,7 @@ use std::{
 };
 
 #[derive(Default, Serialize)]
-struct ResultFields {
+pub(crate) struct ResultFields {
     simulator_role: Role,
     requested_bundle_id: Option<String>,
     foreground_verified: bool,
@@ -35,67 +35,78 @@ pub(crate) fn run(common: Common, role: Role, output: Option<&Path>) -> u8 {
             report,
             deadline,
         )?;
-        report.result.requested_bundle_id = rt.selected.bundle_id.clone();
-        rt.require_active()?;
-        let explicit = output
-            .map(|path| destination(&host.cwd, path))
-            .transpose()?;
-        let parent = match &explicit {
-            Some(path) => path.parent().unwrap().to_owned(),
-            None => build::private_cache(&host.home, &rt.root)?,
-        };
-        let staging = tempfile::Builder::new()
-            .prefix("screen-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&parent)?;
-        let path = staging.path().join("capture.png");
-        report.stage = "capturing";
-        rt.sim_success(
-            &[
-                OsStr::new("io"),
-                rt.pin().as_ref(),
-                OsStr::new("screenshot"),
-                OsStr::new("--type=png"),
-                path.as_os_str(),
-            ],
-            "capture_failed",
-        )?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let meta = operation::owned_path(staging.path(), &path, false)?;
-        let (width, height) = png_dimensions(&mut file, meta.len()).map_err(|_| {
-            Failed::new(
-                "invalid_screenshot",
-                "simctl did not produce a complete supported PNG.",
-            )
-        })?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        build::private_file(&file)?;
-        file.sync_all()?;
-        let captured = operation::now();
-        rt.require_active()?;
-        let published = if let Some(output) = explicit {
-            destination(&host.cwd, &output)?;
-            publish(&path, &output)?;
-            output
-        } else {
-            staging.keep().join("capture.png")
-        };
-        report.stage = "device_captured";
-        report.result.path = Some(build::path_text(&published));
-        report.result.width = Some(width);
-        report.result.height = Some(height);
-        report.result.captured_at_unix = Some(captured);
-        report.artifact("device_screenshot", &published);
-        if !common.json {
-            report.text.push(format!(
-                "{width} × {height} PNG; foreground app not verified"
-            ));
-        }
-        Ok(())
+        capture(&rt, output, !common.json, report).map(|_| ())
     })
+}
+
+pub(crate) fn capture(
+    rt: &Runtime<'_>,
+    output: Option<&Path>,
+    text: bool,
+    report: &mut Report<ResultFields>,
+) -> Outcome<PathBuf> {
+    let host = rt.host;
+    report.result.simulator_role = rt.role;
+    report.result.requested_bundle_id = rt.selected.bundle_id.clone();
+    rt.require_active()?;
+    let explicit = output
+        .map(|path| destination(&host.cwd, path))
+        .transpose()?;
+    let parent = match &explicit {
+        Some(path) => path.parent().unwrap().to_owned(),
+        None => build::private_cache(&host.home, &rt.root)?,
+    };
+    let staging = tempfile::Builder::new()
+        .prefix("screen-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&parent)?;
+    let path = staging.path().join("capture.png");
+    report.stage = "capturing";
+    rt.sim_success(
+        &[
+            OsStr::new("io"),
+            rt.pin().as_ref(),
+            OsStr::new("screenshot"),
+            OsStr::new("--type=png"),
+            path.as_os_str(),
+        ],
+        "capture_failed",
+    )?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let meta = operation::owned_path(staging.path(), &path, false)?;
+    let (width, height) = png_dimensions(&mut file, meta.len()).map_err(|_| {
+        Failed::new(
+            "invalid_screenshot",
+            "simctl did not produce a complete supported PNG.",
+        )
+    })?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    build::private_file(&file)?;
+    file.sync_all()?;
+    let captured = operation::now();
+    rt.require_active()?;
+    let published = if let Some(output) = explicit {
+        destination(&host.cwd, &output)?;
+        publish(&path, &output)?;
+        output
+    } else {
+        staging.keep().join("capture.png")
+    };
+    report.stage = "device_captured";
+    report.result.path = Some(build::path_text(&published));
+    report.result.width = Some(width);
+    report.result.height = Some(height);
+    report.result.captured_at_unix = Some(captured);
+    report.artifact("device_screenshot", &published);
+    if text {
+        report.text.push(format!(
+            "{width} × {height} PNG; foreground app not verified"
+        ));
+    }
+    Ok(published)
 }
 
 fn bad_output() -> Failed {

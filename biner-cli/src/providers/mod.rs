@@ -1,0 +1,183 @@
+pub(crate) mod apple;
+pub(crate) mod cloudflare;
+pub(crate) mod posthog;
+pub(crate) mod revenuecat;
+pub(crate) mod sentry;
+
+use crate::{
+    operation::{self, Deadline, Failed, Outcome},
+    process,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{io::Write, process::Command, time::Duration};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Change {
+    pub kind: String,
+    pub target: String,
+    pub before: Value,
+    pub after: Value,
+}
+#[derive(Default, Serialize)]
+pub(crate) struct Discovery {
+    pub changes: Vec<Change>,
+    pub blockers: Vec<String>,
+    pub evidence: Value,
+}
+
+fn request_allowed(host: &str, path: &str, token: &str) -> bool {
+    let prefix = match host {
+        "api.cloudflare.com" => "/client/v4/",
+        "us.posthog.com" | "eu.posthog.com" => "/api/",
+        _ => return false,
+    };
+    path.starts_with(prefix)
+        && !path.contains([char::from(0), '\\', '#', '@'])
+        && !path.contains("..")
+        && !path.contains("//")
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !token.is_empty()
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+fn bad_response() -> Failed {
+    Failed::new(
+        "provider_response_invalid",
+        "Provider did not return bounded, valid JSON. Check the supported API contract.",
+    )
+}
+pub(crate) fn http(
+    host: &str,
+    path: &str,
+    token: &str,
+    post: Option<&Value>,
+    d: Deadline,
+) -> Outcome<Value> {
+    if !request_allowed(host, path, token) {
+        return Err(Failed::blocked(
+            "unsafe_provider_request",
+            "Use a supported HTTPS API host, scoped path and valid credential.",
+        ));
+    }
+    let mut header = tempfile::NamedTempFile::new()?;
+    writeln!(header, "Authorization: Bearer {token}")?;
+    let body = post
+        .map(|v| -> Outcome<_> {
+            let mut file = tempfile::NamedTempFile::new()?;
+            serde_json::to_writer(&mut file, v).map_err(|_| bad_response())?;
+            Ok(file)
+        })
+        .transpose()?;
+    let retry = post.is_none() || path.ends_with("/query/");
+    for attempt in 0..=2 {
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.current_dir(process::EMPTY)
+            .env_clear()
+            .env("HOME", process::EMPTY)
+            .args([
+                "-q",
+                "--silent",
+                "--globoff",
+                "--proto",
+                "=https",
+                "--noproxy",
+                "*",
+                "--max-filesize",
+                "4194304",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "30",
+                "--header",
+            ])
+            .arg(format!("@{}", header.path().display()))
+            .args(["--write-out", "\n%{response_code}\n%header{retry-after}"]);
+        if let Some(body) = &body {
+            cmd.args([
+                "--header",
+                "Content-Type: application/json",
+                "--data-binary",
+            ])
+            .arg(format!("@{}", body.path().display()));
+        }
+        cmd.arg(format!("https://{host}{path}"));
+        let out = operation::capture(cmd, d, 4 * 1024 * 1024 + 1024)?;
+        if out.truncated {
+            return Err(bad_response());
+        }
+        let mut parts = out.stdout.rsplitn(3, |b| *b == b'\n');
+        let delay = std::str::from_utf8(parts.next().unwrap_or_default())
+            .map_err(|_| bad_response())?
+            .trim();
+        let code = std::str::from_utf8(parts.next().unwrap_or_default())
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or_default();
+        let transient = if out.status.success() {
+            matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+        } else {
+            matches!(out.status.code(), Some(6 | 7 | 28 | 52 | 56))
+        };
+        if retry && transient && attempt < 2 {
+            let seconds = if delay.is_empty() {
+                Some(1 << attempt)
+            } else {
+                delay.parse().ok()
+            };
+            if let Some(wait) = seconds
+                .map(Duration::from_secs)
+                .filter(|wait| d.left().is_ok_and(|left| left > *wait))
+            {
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        if !out.status.success() {
+            return Err(Failed::new(
+                "provider_transport",
+                "HTTPS did not complete. Check connectivity and reconcile any attempted write.",
+            ));
+        }
+        return match code {
+            200..=299 => serde_json::from_slice(parts.next().ok_or_else(bad_response)?)
+                .map_err(|_| bad_response()),
+            401 | 403 | 404 => Err(Failed::blocked(
+                "provider_access_denied",
+                "Verify scoped access to the exact organization and resource. Absence was not proven.",
+            )),
+            409 | 422 => Err(Failed::blocked(
+                "provider_conflict",
+                "Reconcile conflicting resource state and plan again.",
+            )),
+            429 => Err(Failed::blocked(
+                "provider_rate_limited",
+                "Wait for the provider rate limit before requesting fresh evidence.",
+            )),
+            _ => Err(Failed::new(
+                "provider_http",
+                format!("Unexpected HTTP {code}. Verify the scoped endpoint and provider state."),
+            )),
+        };
+    }
+    unreachable!()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn credentials_never_follow_foreign_hosts_or_path_injection() {
+        for (host, path, token) in [
+            ("us.posthog.com.evil", "/api/projects/", "valid"),
+            ("api.cloudflare.com", "/client/v4/../foreign", "valid"),
+            ("eu.posthog.com", "/api/", "key\nX-Fake: bad"),
+            ("us.posthog.com", "https://other.test/api/", "test"),
+        ] {
+            assert!(!request_allowed(host, path, token))
+        }
+        assert!(request_allowed(
+            "api.cloudflare.com",
+            "/client/v4/zones?page=1",
+            "scoped"
+        ));
+    }
+}

@@ -24,8 +24,9 @@ fn isolated_runtime_fixture(name: &str) -> bool {
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     false
 }
@@ -180,7 +181,7 @@ case "$2" in
   {peer}) printf '%s' {peer_booted} > {state} ;;
   *) exit 91 ;;
  esac ;;
- shutdown) [ "$3" = {primary} ] || exit 91; printf '%s' {shut} > {state} ;;
+ shutdown) [ "$3" = {primary} ] || [ "$3" = {peer} ] || exit 91; printf '%s' {shut} > {state} ;;
  bootstatus) ;;
  *) exit 91 ;;
 esac
@@ -195,33 +196,269 @@ printf '%s %s\n' "$2" "$3" >> {ledger}"#,
         ),
     );
     let host = f.host();
-    let ready = |role| {
-        let mut report = Report::<()>::new("run");
-        Runtime::resolve(
-            &host,
-            Some(&f.root),
-            role,
-            false,
-            &mut report,
-            Deadline(Instant::now() + Duration::from_secs(10)),
-        )?
-        .ready()
-    };
-    ready(Role::Primary).unwrap();
-    ready(Role::Peer).unwrap();
+    let mut report = Report::<()>::new("qa");
+    let mut rt = Runtime::resolve(
+        &host,
+        Some(&f.root),
+        Role::Primary,
+        false,
+        &mut report,
+        Deadline(Instant::now() + Duration::from_secs(15)),
+    )
+    .unwrap();
+    let _slot = rt.cache().unwrap();
+    rt.ready().unwrap();
+    rt.switch_cloudkit(Role::Peer).unwrap();
+    rt.switch_cloudkit(Role::Primary).unwrap();
     let expected = format!(
-        "boot {PRIMARY}\nbootstatus {PRIMARY}\nshutdown {PRIMARY}\nboot {PEER}\nbootstatus {PEER}\n"
+        "boot {PRIMARY}\nbootstatus {PRIMARY}\nshutdown {PRIMARY}\nboot {PEER}\nbootstatus {PEER}\nshutdown {PEER}\nboot {PRIMARY}\nbootstatus {PRIMARY}\n"
     );
     assert_eq!(fs::read_to_string(&ledger).unwrap(), expected);
     for state_value in [
+        make("Shutdown", "Booted"),
         make("Booted", "Booted"),
         make("Unknown", "Shutdown"),
         make("Booting", "Booted"),
     ] {
         write(&state, state_value.to_string());
-        assert!(ready(Role::Primary).is_err());
+        assert!(rt.ready().is_err());
+        assert!(rt.switch_cloudkit(Role::Peer).is_err());
     }
     assert_eq!(fs::read_to_string(&ledger).unwrap(), expected);
+}
+
+#[test]
+fn qa_builds_once_collects_before_tests_and_reuses_only_current_evidence() {
+    if !isolated_runtime_fixture(
+        "qa_builds_once_collects_before_tests_and_reuses_only_current_evidence",
+    ) {
+        return;
+    }
+    use crate::{
+        operation::{Deadline, Report},
+        qa,
+    };
+    let (_tmp, f) = Fixture::new();
+    f.migrated();
+    // No global git configuration, real checkout, developer identities or hooks.
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        assert!(
+            Command::new("/usr/bin/git")
+                .env_clear()
+                .env("HOME", &f.home)
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(&f.root)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    write(
+        &f.root.join("biner.toml"),
+        "schema_version=1\nscope='app'\n[app]\nbundle_id='com.fixture.app'\napple_team_override='TESTTEAM01'\n",
+    );
+    let config_file = f.root.join("biner.automation.toml");
+    let contract = r#"schema_version=1
+scope="app"
+[qa]
+journey=["Support/Journey/testSave"]
+[[qa.screens]]
+id="empty"
+launch_args=["--fixture","Empty List"]
+reference="Design/empty.png"
+required=true
+[[qa.screens]]
+id="saved"
+launch_args=["--fixture","Saved List"]
+reference="Design/saved.png"
+required=true
+"#;
+    write(&config_file, contract);
+    let png=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01IDAT\x01\x00\x00\x00\x00\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    for screen in ["empty", "saved"] {
+        write(&f.root.join(format!("Design/{screen}.png")), png);
+    }
+    let project = f.bundle.join("project.pbxproj");
+    write(
+        &project,
+        fs::read_to_string(&project)
+            .unwrap()
+            .replace(
+                "com.apple.product-type.framework",
+                "com.apple.product-type.bundle.ui-testing",
+            )
+            .replace(
+                "name = \"Second App\";",
+                "name = \"Second App\"; buildConfigurationList = TARGET_CONFIGS;",
+            )
+            .replace(
+                "SUPPORTED_PLATFORMS = macosx; IPHONEOS_DEPLOYMENT_TARGET = \"99\";",
+                TARGET_SETTINGS,
+            ),
+    );
+    write(
+        &f.bundle.join(SHARED),
+        format!(
+            r#"<Scheme>
+        <BuildAction><BuildActionEntries><BuildActionEntry buildForRunning="YES" buildForArchiving="YES">
+            <BuildableReference BlueprintIdentifier="{APP_ID}" BlueprintName="{TARGET}" ReferencedContainer="container:{BUNDLE}"/>
+        </BuildActionEntry></BuildActionEntries></BuildAction>
+        <TestAction buildConfiguration="Debug"><Testables><TestableReference skipped="NO">
+            <BuildableReference BlueprintIdentifier="{LIBRARY_ID}" BlueprintName="Support" ReferencedContainer="container:{BUNDLE}"/>
+        </TestableReference></Testables></TestAction><ArchiveAction buildConfiguration="Release"/>
+    </Scheme>"#
+        ),
+    );
+    let ledger = f.base.join("events");
+    let host = f.host();
+    let deadline = Deadline(Instant::now() + Duration::from_secs(60));
+    let invoke = |plan: bool, candidate: Option<&Path>, visual: Option<&Path>| {
+        let project = config::automation(Some(&f.root), &host).unwrap();
+        let mut report = Report::new("qa");
+        let result = qa::perform(
+            &host,
+            &project,
+            deadline,
+            &mut report,
+            plan,
+            candidate,
+            visual,
+        );
+        (result, report)
+    };
+    let (status, planned) = invoke(true, None, None);
+    status.unwrap();
+    assert!(
+        planned.result.blockers.is_empty(),
+        "{:?}",
+        planned.result.blockers
+    );
+    assert!(!f.home.join("Library/Caches/biner").exists());
+    assert_eq!(f.spawns(), 0);
+    write(
+        &config_file,
+        contract.replace("[qa]", "[qa]\npurchase_mode='storekit_testing'"),
+    );
+    assert_eq!(
+        invoke(false, None, None).0.unwrap_err().code,
+        "purchase_qa_unverified"
+    );
+    assert_eq!(f.spawns(), 0);
+    write(&config_file, contract);
+    let app=f.home.join(format!("Library/Developer/CoreSimulator/Devices/{PRIMARY}/data/Containers/Bundle/Application/{PEER}/Fixture.app"));
+    fs::create_dir_all(f.home.join("Library/Logs/DiagnosticReports")).unwrap();
+    let device = json!({"deviceId":PRIMARY});
+    let configuration = json!({"configurationId":"one","configurationName":"Default"});
+    let summary = json!({"result":"Passed","totalTestCount":1,"passedTests":1,"failedTests":0,"skippedTests":0,"expectedFailures":0,
+        "devicesAndConfigurations":[{"device":device,"testPlanConfiguration":configuration,"passedTests":1,"failedTests":0,"skippedTests":0,"expectedFailures":0}],"testFailures":[]});
+    let url = "test://Support/Journey/testSave";
+    let tests = json!({"devices":[device],"testPlanConfigurations":[configuration],"testNodes":[{"nodeType":"Test Plan","name":"Fixture Scheme","result":"Passed","children":[
+        {"nodeType":"UI test bundle","name":"Support","children":[{"nodeType":"Test Case","name":"testSave","nodeIdentifier":"Journey/testSave()","nodeIdentifierURL":url,"result":"Passed"}]}]}]});
+    let manifest = json!([{"testIdentifier":"Journey/testSave()","testIdentifierURL":url,"attachments":[
+        {"exportedFileName":"proof.json","suggestedHumanReadableName":"biner-qa.json","isAssociatedWithFailure":false,"configurationName":"Default","deviceId":PRIMARY}]}]);
+    let assertion = json!({"schema_version":1,"run_id":"%s","phase":"primary","test_id":"Support/Journey/testSave",
+        "identity":{"bundle_id":"com.fixture.app","version":"1.0","build_number":"2","platform":"IOS"},
+        "observation":{"kind":"journey","property":"saved list","expected":"groceries","observed":"groceries"}});
+    f.native(&format!(r#"case "${{11}}" in
+ build)
+  printf 'build\n' >> {ledger}
+  app="${{10}}/Build/Products/Debug-iphonesimulator/Fixture.app"
+  /bin/mkdir -p "$app"
+  printf '%s' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.fixture.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array><key>CFBundleExecutable</key><string>Fixture</string><key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleVersion</key><string>2</string></dict></plist>' > "$app/Info.plist"
+  printf executable > "$app/Fixture"
+  /bin/chmod 700 "$app/Fixture"
+  printf "Validate %s (in target '%s' from project '%s')\n" "$app" '{TARGET}' '{PROJECT}' ;;
+ -parallel-testing-enabled)
+  [ "${{12}}" = NO ] && [ "${{14}}" = 1 ] && [ "${{16}}" = 1 ] && [ "${{17}}" = -resultBundlePath ] || exit 92
+  [ "${{19}}" = -only-testing:Support/Journey/testSave ] && [ "${{20}}" = test ] && [ "$#" = 20 ] || exit 92
+  [ "$TEST_RUNNER_BINER_QA_PHASE" = primary ]
+  printf 'test\n' >> {ledger}
+  /bin/mkdir "${{18}}"
+  printf {assertion} "$TEST_RUNNER_BINER_QA_RUN_ID" > "${{18}}/proof.json" ;;
+ *) exit 91 ;;
+esac"#,ledger=shell_path(&ledger),assertion=shell_quote(&assertion.to_string())));
+    let active = inventory(
+        vec![
+            self::device(PRIMARY, "Booted"),
+            self::device(PEER, "Shutdown"),
+        ],
+        vec![runtime("27.0", "arm64")],
+    );
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ vtool:*) printf ' platform IOSSIMULATOR\n' ;;
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ simctl:install) /bin/mkdir -p {app}; /bin/cp "$4/Info.plist" "$4/Fixture" {app} ;;
+ simctl:launch) [ "$4" = {PRIMARY} ] && [ "$6" = --fixture ] || exit 91
+  printf '%s\n' "$7" >> {ledger}; printf '%s: 4321\n' "$5" ;;
+ simctl:io) [ "$4" = screenshot ] && [ "$5" = --type=png ] || exit 91
+  printf 'capture\n' >> {ledger}; /bin/cp {png} "$6" ;;
+ simctl:get_app_container) printf '%s\n' {app} ;;
+ simctl:spawn) printf 'logs\n' >> {ledger}; printf '%s\n' '{{"finished":1,"count":0}}' ;;
+ xcresulttool:get) case "$4" in
+    summary) printf '%s' {summary} ;;
+    tests) printf '%s' {tests} ;;
+    *) exit 91 ;;
+ esac ;;
+ xcresulttool:export)
+  [ "$3" = attachments ] && [ "$5" = 0.5.0 ] && [ "$7" = '{url}' ] || exit 91
+  printf '%s' {manifest} > "${{11}}/manifest.json"
+  /bin/cp "$9/proof.json" "${{11}}/proof.json" ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            ledger = shell_path(&ledger),
+            app = shell_path(&app),
+            png = shell_path(&f.root.join("Design/empty.png")),
+            tests = shell_quote(&tests.to_string()),
+            summary = shell_quote(&summary.to_string()),
+            manifest = shell_quote(&manifest.to_string())
+        ),
+    );
+    let (outcome, partial) = invoke(false, None, None);
+    assert_eq!(outcome.unwrap_err().code, "visual_qa_missing");
+    let candidate = partial.result.candidate.unwrap();
+    let proof: Value = crate::operation::read_receipt(&candidate).unwrap();
+    assert_eq!(
+        fs::read_to_string(&ledger).unwrap(),
+        "build\nEmpty List\ncapture\nSaved List\ncapture\nlogs\ntest\n"
+    );
+    assert_eq!(f.spawns(), 2);
+    let comparisons:Vec<_>=proof["captures"].as_array().unwrap().iter().map(|screen|json!({
+        "id":screen["id"],"reference_sha256":screen["reference_sha256"],"capture_sha256":screen["capture_sha256"],"status":"PASS",
+        "evidence":{"source":"visual_test","components":"Row spacing verified","icons":"Exported icons verified",
+            "typography":"Body metrics verified","shadows":"Shadow radius verified","motion":"Animation timing verified","edge_states":"Empty state verified"}
+    })).collect();
+    let visual = f.base.join("comparison.json");
+    crate::operation::save_receipt(&visual,&json!({"schema_version":1,"source_lineage":format!("sha256:{}",proof["lineage"]["sha256"].as_str().unwrap()),"screens":comparisons})).unwrap();
+    invoke(false, Some(&candidate), Some(&visual)).0.unwrap();
+    invoke(false, Some(&candidate), None).0.unwrap();
+    write(
+        &f.root.join("App Sources/Edited.swift"),
+        "let changed = true",
+    );
+    assert_eq!(
+        invoke(false, Some(&candidate), None).0.unwrap_err().code,
+        "qa_evidence_mismatch"
+    );
+    assert_eq!(f.spawns(), 2);
 }
 
 #[test]

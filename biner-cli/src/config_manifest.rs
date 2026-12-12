@@ -163,7 +163,7 @@ pub(super) fn file_role(root: &Path) -> FileRole {
     }
 }
 
-fn studio_root<'a>(root: &'a Path, home: Option<&Path>) -> Option<&'a Path> {
+pub(super) fn studio_root<'a>(root: &'a Path, home: Option<&Path>) -> Option<&'a Path> {
     for path in root.ancestors().skip(1).take(16) {
         if path.parent().is_none() {
             break;
@@ -209,6 +209,14 @@ pub(super) fn load(
     }
     .map_err(|_| "Required biner.toml must be a readable regular file, not a symbolic link.")
     .and_then(|text| toml::from_str(&text).map_err(|_| APP_INVALID))?;
+    validate_table(root, home, table)
+}
+
+pub(super) fn validate_table(
+    root: &Path,
+    home: Option<&Path>,
+    table: Table,
+) -> Result<(Pins, Toggles), &'static str> {
     if !table.contains_key("schema_version") && !table.contains_key("scope") {
         let legacy: LegacyFile = table.try_into().map_err(|_| APP_INVALID)?;
         let pins = legacy_rules(root, "AGENTS.md")?
@@ -493,6 +501,11 @@ fn machine_config(
     resolved(machine.app_secrets_backup_root)?;
     Ok(Studio {
         workflow_file: policy.workflow_file,
+        domain: policy.domain,
+        cloudflare_zone: policy.cloudflare_zone,
+        primary_research_storefront: policy.primary_research_storefront,
+        posthog_host: policy.posthog_host,
+        bundle_id_prefix: policy.bundle_id_prefix,
         sentry_org: policy.sentry_org,
         shared_env_file: resolved(machine.shared_env_file)?,
         asc_private_key_path: resolved(machine.asc_private_key_path)?,

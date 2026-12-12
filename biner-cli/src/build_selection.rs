@@ -32,6 +32,7 @@ pub(crate) struct BuildSelection {
     pub minimum: Vec<u32>,
     pub bundle_id: Option<String>,
     pub cloudkit_peer: Option<String>,
+    pub entitlements_file: Option<String>,
     pub scheme_file: PathBuf,
     scheme_owner: PathBuf,
     project_members: Vec<PathBuf>,
@@ -235,9 +236,12 @@ pub(crate) fn resolve_simulator(
         .flatten()
         .collect::<Vec<_>>();
     ids.extend(
-        [settings, gen_settings]
-            .into_iter()
-            .filter_map(|s| s.product_bundle_identifier.filter(|id| !expression(id))),
+        [
+            settings.product_bundle_identifier,
+            gen_settings.product_bundle_identifier,
+        ]
+        .into_iter()
+        .filter_map(|id| id.filter(|value| !expression(value))),
     );
     let bundle_error =
         "Reconcile the declared app bundle identifier with the Debug build settings.";
@@ -259,6 +263,7 @@ pub(crate) fn resolve_simulator(
         minimum,
         bundle_id,
         cloudkit_peer,
+        entitlements_file: settings.code_sign_entitlements,
         scheme_file: native.scheme_file,
         scheme_owner: native.scheme_owner,
         project_members: native.members,
@@ -420,6 +425,7 @@ pub(crate) struct DistributionSelection {
     pub asc_disabled: bool,
     pub purchase_qa: bool,
     pub cloudkit_qa: bool,
+    pub entitlements_file: Option<String>,
     pub private_pins: [Option<String>; 2],
 }
 
@@ -521,6 +527,7 @@ pub(crate) fn resolve_distribution(
         asc_disabled: toggles.values()[0] == Some(false),
         purchase_qa,
         cloudkit_qa,
+        entitlements_file: settings.code_sign_entitlements,
         private_pins: [
             studio.primary_simulator_udid,
             studio.icloud_peer_simulator_udid,

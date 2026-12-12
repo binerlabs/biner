@@ -185,7 +185,39 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn preflight(&self) -> Outcome {
-        self.snapshot(None).map(|_| ())
+        self.available().map(|_| ())
+    }
+
+    fn available(&self) -> Outcome<bool> {
+        let (active, _) = self.snapshot(None)?;
+        if active.is_some() && !is_pin(active.as_deref(), self.pin()) {
+            return Err(Failed::blocked(
+                "other_pin_active",
+                "The other pin is active. Only a managed CloudKit QA transition may switch devices.",
+            ));
+        }
+        Ok(active.is_some())
+    }
+
+    /// The caller owns both the simulator lock and this run's selected build slot.
+    pub fn switch_cloudkit(&mut self, next: Role) -> Outcome {
+        let peer = self.selected.cloudkit_peer.as_deref().ok_or_else(|| {
+            Failed::blocked("peer_unavailable", "Verify a distinct CloudKit peer pin.")
+        })?;
+        if next == self.role || peer.eq_ignore_ascii_case(&self.selected.primary_udid) {
+            return Err(Failed::new(
+                "invalid_transition",
+                "Expected two distinct CloudKit roles.",
+            ));
+        }
+        let inventory = self.inventory()?;
+        self.verify_pin(&inventory, peer)?;
+        self.verify_pin(&inventory, &self.selected.primary_udid)?;
+        self.require_active()?;
+        self.sim_success(&["shutdown", self.pin()], "shutdown_failed")?;
+        self.transition(self.pin(), "Shutting Down", false)?;
+        self.role = next;
+        self.boot()
     }
 
     pub fn require_active(&self) -> Outcome {
@@ -224,21 +256,26 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn ready(&self) -> Outcome {
-        let (active, _) = self.snapshot(None)?;
-        if !is_pin(active.as_deref(), self.pin()) {
-            if let Some(other) = active {
-                self.sim_success(&["shutdown", &other], "shutdown_failed")?;
-                self.transition(&other, "Shutting Down", false)?;
-            }
-            if self.snapshot(None)?.0.is_some() {
-                return Err(Failed::new(
-                    "simulator_race",
-                    "A simulator booted before Biner could boot the selected device.",
-                ));
-            }
-            self.sim_success(&["boot", self.pin()], "boot_failed")?;
-            self.transition(self.pin(), "Booting", true)?;
+        if self.available()? {
+            self.await_boot()
+        } else {
+            self.boot()
         }
+    }
+
+    fn boot(&self) -> Outcome {
+        if self.snapshot(None)?.0.is_some() {
+            return Err(Failed::new(
+                "simulator_race",
+                "A simulator booted before Biner could boot the selected device.",
+            ));
+        }
+        self.sim_success(&["boot", self.pin()], "boot_failed")?;
+        self.transition(self.pin(), "Booting", true)?;
+        self.await_boot()
+    }
+
+    fn await_boot(&self) -> Outcome {
         self.sim_success(&["bootstatus", self.pin()], "boot_not_ready")?;
         self.require_active()
     }

@@ -35,18 +35,22 @@ pub(crate) struct Cli {
 
 impl Cli {
     pub fn verify(ctx: &Context<'_>) -> Outcome<Self> {
-        let scoped_config = config::asc_config(&ctx.root);
+        Self::verify_root(&ctx.root, ctx.deadline)
+    }
+
+    pub fn verify_root(root: &Path, deadline: Deadline) -> Outcome<Self> {
+        let scoped_config = config::asc_config(root);
         if config::secret(&scoped_config) != config::Secret::Safe
             || scoped_config
                 .parent()
-                .is_none_or(|p| operation::owned_path(&ctx.root, p, true).is_err())
+                .is_none_or(|p| operation::owned_path(root, p, true).is_err())
         {
             return Err(Failed::blocked(
                 "asc_credentials_unavailable",
                 "Configure the project's owner-only .asc/config.json. Global accounts and Keychain are not used.",
             ));
         }
-        let executable = process::Tools::new(Some(&ctx.root))
+        let executable = process::Tools::new(Some(root))
             .resolve("asc")
             .filter(|p| trusted(p))
             .map(Path::to_owned)
@@ -62,8 +66,7 @@ impl Cli {
         };
         let mut version = cli.command(false);
         version.env_remove("ASC_CONFIG_PATH").arg("--version");
-        let version =
-            operation::capture(version, ctx.deadline.capped(Duration::from_secs(5)), 8192)?;
+        let version = operation::capture(version, deadline.capped(Duration::from_secs(5)), 8192)?;
         if !version.status.success()
             || version.truncated
             || std::str::from_utf8(&version.stdout)
@@ -88,7 +91,12 @@ impl Cli {
 
     fn command(&self, mutate: bool) -> Command {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.args(["-p", READ_WRITE_GUARD])
+        self.configure(&mut cmd, mutate, READ_WRITE_GUARD);
+        cmd
+    }
+
+    fn configure(&self, cmd: &mut Command, mutate: bool, guard: &str) {
+        cmd.args(["-p", guard])
             .arg(&self.executable)
             .current_dir(process::EMPTY)
             .env_clear()
@@ -109,7 +117,70 @@ impl Cli {
         if !mutate {
             cmd.arg("--read-only");
         }
-        cmd
+    }
+
+    pub fn file_call(
+        &self,
+        mutate: bool,
+        args: &[&OsStr],
+        output_dir: &Path,
+        d: Deadline,
+    ) -> Outcome<Response> {
+        let meta = output_dir.symlink_metadata()?;
+        let path = output_dir.to_str().ok_or_else(contract)?;
+        if !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o077 != 0
+            || output_dir.canonicalize()? != output_dir
+            || path.contains(['"', '\\'])
+            || path.chars().any(char::is_control)
+        {
+            return Err(contract());
+        }
+        let guard = format!(
+            r#"(version 1) (allow default) (deny file-write* (require-all (require-not (literal "/dev/null")) (require-not (subpath "{path}"))))"#
+        );
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        self.configure(&mut cmd, mutate, &guard);
+        cmd.env("TMPDIR", output_dir);
+        if args.first() == Some(&OsStr::new("cloudkit")) {
+            if mutate {
+                return Err(contract());
+            }
+            let token = std::env::var("CLOUDKIT_MANAGEMENT_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Failed::blocked(
+                        "cloudkit_credentials_missing",
+                        "Provide a scoped CloudKit management token.",
+                    )
+                })?;
+            cmd.env_remove("ASC_CONFIG_PATH")
+                .env("CLOUDKIT_MANAGEMENT_TOKEN", token);
+        }
+        if args.starts_with(&[OsStr::new("analytics"), OsStr::new("sales")]) {
+            let number = std::env::var("ASC_VENDOR_NUMBER")
+                .ok()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| {
+                    Failed::blocked(
+                        "vendor_number_missing",
+                        "Provide the verified numeric ASC vendor number.",
+                    )
+                })?;
+            cmd.env("ASC_VENDOR_NUMBER", number);
+        }
+        cmd.args(args);
+        let out = operation::capture_with_stderr(cmd, d, 4 * 1024 * 1024, 64 * 1024)?;
+        if out.truncated {
+            return Err(contract());
+        }
+        Ok(Response {
+            code: out.status.code().ok_or_else(contract)?,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
     }
 }
 
@@ -134,7 +205,7 @@ impl Transport for Cli {
     }
 }
 
-fn trusted(executable: &Path) -> bool {
+pub(crate) fn trusted(executable: &Path) -> bool {
     executable.is_absolute()
         && executable.ancestors().all(|p| {
             p.symlink_metadata().is_ok_and(|m| {
@@ -163,7 +234,7 @@ struct ApiErrorBody {
     http_status: Option<u16>,
 }
 
-fn response_failure(response: &Response) -> Failed {
+pub(crate) fn response_failure(response: &Response) -> Failed {
     let status = std::str::from_utf8(&response.stderr)
         .ok()
         .and_then(|s| {
@@ -355,7 +426,7 @@ impl<T: Transport> Asc<T> {
         self.0.call(mutate, &args, deadline)
     }
 
-    fn parse<R: serde::de::DeserializeOwned>(
+    pub(crate) fn parse<R: serde::de::DeserializeOwned>(
         &mut self,
         mutate: bool,
         args: &[impl AsRef<OsStr>],
@@ -383,27 +454,28 @@ impl<T: Transport> Asc<T> {
         team: &str,
         d: Deadline,
     ) -> Outcome<String> {
+        self.bind_bundle(&identity.bundle_id, declared, team, d)
+    }
+
+    pub fn bind_bundle(
+        &mut self,
+        bundle_id: &str,
+        declared: Option<&str>,
+        team: &str,
+        d: Deadline,
+    ) -> Outcome<String> {
         let fail = || {
             Failed::blocked(
                 "asc_app_team_mismatch",
                 "ASC did not prove the exact app ID, bundle ID and developer team under the scoped account.",
             )
         };
-        let apps = self.list(
-            &[
-                "apps",
-                "list",
-                "--bundle-id",
-                &identity.bundle_id,
-                "--paginate",
-            ],
-            d,
-        )?;
+        let apps = self.list(&["apps", "list", "--bundle-id", bundle_id, "--paginate"], d)?;
         let [app] = apps.as_slice() else {
             return Err(fail());
         };
         let app_id = app.id("apps")?;
-        if app.attributes["bundleId"] != identity.bundle_id
+        if app.attributes["bundleId"] != bundle_id
             || !app_id.bytes().all(|b| b.is_ascii_digit())
             || declared.is_some_and(|id| id != app_id)
         {
@@ -414,7 +486,7 @@ impl<T: Transport> Asc<T> {
                 "bundle-ids",
                 "list",
                 "--identifier",
-                &identity.bundle_id,
+                bundle_id,
                 "--include",
                 "app",
                 "--paginate",
@@ -425,7 +497,7 @@ impl<T: Transport> Asc<T> {
             return Err(fail());
         };
         binding.id("bundleIds")?;
-        if binding.attributes["identifier"] != identity.bundle_id
+        if binding.attributes["identifier"] != bundle_id
             || binding.attributes["seedId"] != team
             || !matches!(
                 binding.attributes["platform"].as_str(),
@@ -439,6 +511,15 @@ impl<T: Transport> Asc<T> {
     }
 
     pub fn version(&mut self, app: &str, identity: &Identity, d: Deadline) -> Outcome<Version> {
+        self.version_observation(app, identity, d).map(|(v, _)| v)
+    }
+
+    pub fn version_observation(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        d: Deadline,
+    ) -> Outcome<(Version, String)> {
         let versions = self.list(
             &[
                 "versions",
@@ -496,16 +577,19 @@ impl<T: Transport> Asc<T> {
                 }
             })
             .transpose()?;
-        Ok(Version {
-            id: id.into(),
-            state: VersionState::parse(state),
-            release,
-            earliest_release_date: row.attributes["earliestReleaseDate"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            attached,
-        })
+        Ok((
+            Version {
+                id: id.into(),
+                state: VersionState::parse(state),
+                release,
+                earliest_release_date: row.attributes["earliestReleaseDate"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                attached,
+            },
+            state.into(),
+        ))
     }
 
     pub fn builds(

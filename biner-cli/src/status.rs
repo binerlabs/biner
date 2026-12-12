@@ -1,0 +1,334 @@
+use crate::{
+    archive::Identity,
+    aso,
+    build::{self, BuildHost},
+    config::{self, AutomationProject, Service},
+    operation::{self, Common, Deadline, Failed, Outcome, Report},
+    plan,
+    providers::{self, Discovery},
+    release_asc::{Asc, BuildState, Cli, Transport, VersionState},
+    setup,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    #[command(flatten)]
+    common: Common,
+    /// Include scoped fresh provider reads, without reconciliation or writes.
+    #[arg(long)]
+    auth: bool,
+    /// Inspect only this integration.
+    #[arg(long, value_enum)]
+    service: Option<Service>,
+}
+#[derive(Default, Serialize)]
+struct Fields {
+    observations: Vec<Observation>,
+    last_delivery: Option<Value>,
+}
+#[derive(Serialize)]
+struct Observation {
+    service: &'static str,
+    origin: &'static str,
+    status: &'static str,
+    observed_at: Option<u64>,
+    freshness: &'static str,
+    evidence: Value,
+    reason: Option<String>,
+    next_action: Option<String>,
+}
+#[derive(Deserialize)]
+struct Binding {
+    target: String,
+    schema_version: u8,
+    root: PathBuf,
+    fingerprint: String,
+    observed_at: u64,
+    status: String,
+}
+fn historical(base: &Path, p: &AutomationProject, s: Service, fp: &str) -> Option<Observation> {
+    let file = base
+        .join("bindings")
+        .join(format!("{}.json", setup::name(s)));
+    operation::owned_path(base, &file, false).ok()?;
+    let binding: Binding = operation::read_receipt(&file).ok()?;
+    if binding.schema_version != 1
+        || binding.root != p.root
+        || s == Service::OpenAso
+        || binding.target != setup::target(p, s)
+        || binding.fingerprint != fp
+        || !matches!(binding.status.as_str(), "PASS" | "BLOCKED")
+        || binding.observed_at > operation::now()
+    {
+        return None;
+    }
+    Some(Observation {
+        service: setup::name(s),
+        origin: "local_receipt",
+        status: "NOT_TESTED",
+        observed_at: Some(binding.observed_at),
+        freshness: "historical",
+        evidence: json!({"previous_status":binding.status}),
+        reason: Some("Historical readiness is not a current provider observation.".into()),
+        next_action: Some("Use status --auth to refresh.".into()),
+    })
+}
+fn build_status(state: BuildState) -> &'static str {
+    match state {
+        BuildState::Processing => "PROCESSING",
+        BuildState::Invalid => "INVALID",
+        BuildState::Ready => "VALID",
+    }
+}
+// ASC CLI 7.16.0 internal/itunes/lookup.go App, not the iTunes Search API wire payload.
+fn public_match(row: &Value, id: &str, identity: &Identity, country: &str) -> bool {
+    row["appId"].as_u64().is_some_and(|n| n.to_string() == id)
+        && row["country"]
+            .as_str()
+            .is_some_and(|cc| cc.eq_ignore_ascii_case(country))
+        && row["bundleId"] == identity.bundle_id
+        && row["version"] == identity.version
+}
+fn apple<T: Transport>(asc: &mut Asc<T>, p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let identity = p.identity()?;
+    let team = p
+        .team()
+        .ok_or_else(|| Failed::blocked("team_missing", "Declare the Apple team."))?;
+    let app = asc.bind_app(&identity, p.asc_id().as_deref(), team, d)?;
+    let (version, raw) = asc.version_observation(&app, &identity, d)?;
+    let build = asc.builds(&app, &identity, d)?;
+    let upload = asc
+        .uploads(&app, &identity, d)?
+        .map(|id| asc.upload_state(&id, &identity, d))
+        .transpose()?;
+    let attached = version.attached.as_deref().is_some_and(|id| {
+        build
+            .as_ref()
+            .is_some_and(|b| b.id == id && b.state == BuildState::Ready)
+    });
+    let mut blockers = Vec::new();
+    if version.attached.is_some() && !attached {
+        blockers.push("The version attachment is not the verified requested build.".into())
+    }
+    if let Some(id) = upload.as_ref().and_then(|u| u.build_id.as_ref())
+        && build.as_ref().is_none_or(|b| &b.id != id)
+    {
+        blockers.push("Reconcile the upload and exact build relationship.".into())
+    }
+    let country = p
+        .studio
+        .primary_research_storefront
+        .as_deref()
+        .unwrap_or("us");
+    let mut public = None;
+    let delivery = match version.state {
+        VersionState::Released if !attached || !blockers.is_empty() => {
+            blockers.push("Confirm the exact released version's build relationship before checking public availability.".into());
+            "UNKNOWN"
+        }
+        VersionState::Released => {
+            let viewed = asc.parse::<Value>(
+                false,
+                &[
+                    "apps",
+                    "public",
+                    "view",
+                    "--app",
+                    &app,
+                    "--country",
+                    country,
+                ],
+                d,
+            );
+            public = Some(
+                json!({"origin":"public","country":country,"observed_at":operation::now(),"matches":viewed.as_ref().ok().map(|row|public_match(row,&app,&identity,country))}),
+            );
+            if viewed.is_ok_and(|row| public_match(&row, &app, &identity, country)) {
+                "PUBLICLY_AVAILABLE"
+            } else {
+                blockers.push("The selected public storefront did not confirm this exact app, bundle and version.".into());
+                "UNKNOWN"
+            }
+        }
+        VersionState::InReview => "IN_REVIEW",
+        VersionState::Approved => "APPROVED",
+        VersionState::Submitted => "SUBMITTED",
+        VersionState::Distributing => "DISTRIBUTING",
+        _ if matches!(
+            raw.as_str(),
+            "REJECTED" | "METADATA_REJECTED" | "DEVELOPER_REJECTED"
+        ) =>
+        {
+            "REJECTED"
+        }
+        _ if attached => "ATTACHED",
+        _ if build
+            .as_ref()
+            .is_some_and(|b| b.state == BuildState::Processing)
+            || upload
+                .as_ref()
+                .is_some_and(|u| u.state == BuildState::Processing) =>
+        {
+            "PROCESSING"
+        }
+        _ if upload
+            .as_ref()
+            .is_some_and(|u| u.state == BuildState::Ready)
+            || build.as_ref().is_some_and(|b| b.state == BuildState::Ready) =>
+        {
+            "UPLOADED"
+        }
+        _ => "UNKNOWN",
+    };
+    let raw = raw
+        .chars()
+        .all(|c| c.is_ascii_uppercase() || c == '_')
+        .then_some(raw)
+        .filter(|v| v.len() <= 64);
+    Ok(Discovery {
+        blockers,
+        evidence: json!({"app_id":app,"identity":identity,"version_id":version.id,"version_state":raw,"release_mode":version.release,"earliest_release_date":version.earliest_release_date,"attached_build":version.attached,"requested_build_attached":attached,"build":build.map(|b|json!({"id":b.id,"state":build_status(b.state)})),"upload":upload.map(|u|json!({"id":u.id,"state":build_status(u.state)})),"delivery_state":delivery,"storefront":public}),
+        ..Default::default()
+    })
+}
+fn observe(host: &BuildHost, p: &AutomationProject, s: Service, d: Deadline) -> Outcome<Discovery> {
+    if p.disabled(s) {
+        return Err(Failed::blocked(
+            "disabled",
+            "The integration is disabled. Reconcile app policy before requesting scoped reads.",
+        ));
+    }
+    match s {
+        Service::Asc => apple(&mut Asc(Cli::verify_root(&p.root, d)?), p, d),
+        Service::Cloudflare => providers::cloudflare::status(p, d),
+        Service::OpenAso => {
+            aso::readiness(host, d)?;
+            Ok(Discovery {
+                evidence: json!({"server":"openaso","version":"0.7.0","explore_keywords":true}),
+                ..Default::default()
+            })
+        }
+        _ => setup::inspect(p, s, d),
+    }
+}
+fn cache(host: &BuildHost, p: &AutomationProject) -> Option<PathBuf> {
+    let base = build::existing_cache(&host.home, &p.root).ok()??;
+    let project = base
+        .join("automation-v1")
+        .join(plan::hash(p.root.as_os_str().as_encoded_bytes()));
+    operation::owned_path(&base, &project, true).ok()?;
+    Some(project)
+}
+pub(crate) fn run(args: Args) -> u8 {
+    Report::<Fields>::perform("status", &args.common, |r, d| {
+        let host = plan::host()?;
+        let p = config::automation(args.common.project.as_deref(), &host)?;
+        r.project_path = Some(build::path_text(&p.root));
+        let base = cache(&host, &p);
+        let mut failure: Option<Failed> = None;
+        if args.service.is_none_or(|s| s == Service::Asc)
+            && let Some(base) = &base
+        {
+            r.result.last_delivery = crate::ship::historical(&p, base, d)?;
+        }
+        for s in Service::ALL.into_iter().filter(|s| {
+            args.service
+                .map_or_else(|| p.enabled(*s), |selected| selected == *s)
+        }) {
+            d.left()?;
+            let mut row = Observation {
+                service: setup::name(s),
+                origin: "local",
+                observed_at: Some(operation::now()),
+                freshness: "current_configuration",
+                status: "NOT_TESTED",
+                evidence: json!({"enabled":p.enabled(s),"binding_declared":p.integrations[s as usize].binding.is_some(),"id_declared":p.integrations[s as usize].id.is_some()}),
+                reason: Some("Local declarations do not verify remote state.".into()),
+                next_action: Some("Use status --auth for scoped discovery.".into()),
+            };
+            if let Some(base) = &base
+                && s != Service::OpenAso
+                && let Ok(fp) = setup::fingerprint(&p, d, s)
+                && let Some(old) = historical(base, &p, s, &fp)
+            {
+                r.result.observations.push(old)
+            }
+            if args.auth {
+                row.origin = if s == Service::OpenAso {
+                    "local_mcp"
+                } else {
+                    "authenticated"
+                };
+                row.freshness = "fresh";
+                row.evidence = Value::Null;
+                match observe(&host, &p, s, d) {
+                    Ok(observed) => {
+                        row.evidence = observed.evidence;
+                        row.status = if observed.blockers.is_empty() && observed.changes.is_empty()
+                        {
+                            "PASS"
+                        } else {
+                            failure.get_or_insert_with(||Failed::blocked("provider_not_ready","Inspect the blocked service observations and their suggested actions."));
+                            "BLOCKED"
+                        };
+                        row.reason =
+                            (!observed.blockers.is_empty()).then(|| observed.blockers.join("; "));
+                        row.next_action = if !observed.changes.is_empty() {
+                            Some("Review setup --plan --auth for the outstanding changes.".into())
+                        } else {
+                            row.reason.clone()
+                        };
+                    }
+                    Err(e) => {
+                        row.status = if e.blocked { "BLOCKED" } else { "FAIL" };
+                        row.freshness = "unavailable";
+                        row.reason = Some(e.code.into());
+                        row.next_action = Some(e.message.clone());
+                        if failure.as_ref().is_none_or(|old| old.blocked && !e.blocked) {
+                            failure = Some(e)
+                        }
+                    }
+                }
+                row.observed_at = Some(operation::now());
+            }
+            r.text.push(format!(
+                "{}: {} ({}) {}",
+                row.service,
+                row.status,
+                row.origin,
+                row.next_action.as_deref().unwrap_or_default()
+            ));
+            r.result.observations.push(row);
+        }
+        r.stage = "observed";
+        failure.map_or(Ok(()), Err)
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_availability_requires_exact_storefront_bundle_app_and_version() {
+        let identity = Identity {
+            bundle_id: "org.example.app".into(),
+            version: "1.2".into(),
+            build_number: "2".into(),
+            platform: crate::archive::Platform::Ios,
+        };
+        let row = json!({"appId":123,"version":"1.2","country":"GB","bundleId":"org.example.app"});
+        assert!(public_match(&row, "123", &identity, "gb"));
+        for (k, v) in [
+            ("appId", json!(124)),
+            ("version", json!("1.1")),
+            ("country", json!("US")),
+            ("bundleId", json!("org.example.other")),
+        ] {
+            let mut other = row.clone();
+            other[k] = v;
+            assert!(!public_match(&other, "123", &identity, "gb"))
+        }
+    }
+}

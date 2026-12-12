@@ -1,0 +1,557 @@
+use super::*;
+use crate::{
+    archive::Platform,
+    config::{Integration, Selection},
+    release_asc::{Response, Transport},
+};
+use image::{ImageBuffer, Rgb};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn deadline() -> Deadline {
+    Deadline(Instant::now() + Duration::from_secs(60))
+}
+
+fn file(path: &Path, value: &Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+fn localized() -> (Value, Value) {
+    (
+        json!({"name":"Field Notes", "subtitle":"A private notebook", "privacyPolicyUrl":"https://notes.example/privacy/"}),
+        json!({"description":"Notes for the field. https://notes.example/eula/", "keywords":"notebook,writing", "marketingUrl":"https://notes.example/", "supportUrl":"https://notes.example/support/", "promotionalText":"Keep notes together."}),
+    )
+}
+
+fn project(root: &Path, review: &Path) -> AutomationProject {
+    let spec = plan::Spec::parse(&format!(
+        r#"schema_version=1
+scope="app"
+[release]
+version="1.0"
+build_number="1"
+[metadata]
+eula_url="https://notes.example/eula/"
+review_file="{}"
+"#,
+        review.display()
+    ))
+    .unwrap();
+    AutomationProject {
+        root: root.into(), explicit_bundle: None, site: None, site_expected: false, findings: vec![], spec,
+        app: toml::from_str("name='Field Notes'\nprimary_locale='en-US'\nbundle_id='com.example.notes'\nasc_app_id='123'\napple_team_override='EXAMPLETEAM'").unwrap(),
+        studio: Default::default(), integrations: std::array::from_fn(|_| Integration { selection: Selection::Enabled, binding: None, id: None, conflict: false }),
+    }
+}
+
+#[test]
+fn inventory_decodes_artwork_checks_version_and_rejects_links_and_invalid_privacy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("project");
+    let dir = root.join("app-store");
+    let private = home.join("review.json");
+    let p = project(&root, &private);
+    file(
+        &private,
+        &json!({"contactFirstName":"PRIVATE_SENTINEL", "contactLastName":"Reviewer", "contactEmail":"review@example.org", "contactPhone":"+1 408 555 0100", "demoAccountRequired":false}),
+    );
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+    let (info, text) = localized();
+    for locale in ["id", "en-US"] {
+        file(&dir.join(format!("metadata/app-info/{locale}.json")), &info);
+        file(
+            &dir.join(format!("metadata/version/1.0/{locale}.json")),
+            &text,
+        );
+    }
+    file(
+        &dir.join("metadata/categories.json"),
+        &json!({"primaryCategory":"PRODUCTIVITY"}),
+    );
+    let declaration = dir.join("APP_PRIVACY.json");
+    let privacy =
+        json!({"schemaVersion":1, "dataUsages":[{"dataProtections":["DATA_NOT_COLLECTED"]}]});
+    file(&declaration, &privacy);
+    let shot = dir.join("screen.png");
+    let image = ImageBuffer::from_pixel(1179, 2556, Rgb([17u8, 32, 64]));
+    image.save(&shot).unwrap();
+    let bytes = fs::read(&shot).unwrap();
+    let manifest_path = dir.join("ASSET_MANIFEST.json");
+    let mut manifest = json!({"app":"Field Notes", "bundleId":"com.example.notes", "ascAppId":"123", "version":"1.0", "build":1,
+        "candidateSource":"a".repeat(40), "locale":"en-US", "design":{"approval":"creative review #42"},
+        "screenshots":{"iphone":{"directory":"app-store", "cliDeviceType":"IPHONE_61", "ascDisplayType":"APP_IPHONE_61", "width":1179, "height":2556,
+            "files":[{"ordinal":1, "file":"screen.png", "sha256":plan::hash(&bytes)}]}}});
+    file(&manifest_path, &manifest);
+    let mut r = ResultFields::default();
+    input::collect(&p, deadline(), None, &mut r).unwrap();
+    assert_eq!(r.inventory.locales, ["en-US", "id"]);
+    assert!(r.blockers.is_empty());
+    assert!(
+        !serde_json::to_string(&r)
+            .unwrap()
+            .contains("PRIVATE_SENTINEL")
+    );
+    let collect = || input::collect(&p, deadline(), None, &mut ResultFields::default());
+    manifest["build"] = json!(2);
+    file(&manifest_path, &manifest);
+    assert!(collect().is_err());
+    manifest["build"] = json!(1);
+    let mut corrupt = bytes.clone();
+    corrupt[40] ^= 0xff;
+    fs::write(&shot, &corrupt).unwrap();
+    manifest["screenshots"]["iphone"]["files"][0]["sha256"] = json!(plan::hash(&corrupt));
+    file(&manifest_path, &manifest);
+    assert!(collect().is_err());
+    fs::remove_file(&shot).unwrap();
+    fs::write(home.join("outside.png"), &bytes).unwrap();
+    symlink(home.join("outside.png"), &shot).unwrap();
+    manifest["screenshots"]["iphone"]["files"][0]["sha256"] = json!(plan::hash(&bytes));
+    file(&manifest_path, &manifest);
+    assert!(collect().is_err());
+    fs::remove_file(&shot).unwrap();
+    fs::write(&shot, &bytes).unwrap();
+    file(
+        &declaration,
+        &json!({"schemaVersion":1,"dataUsages":[{"category":"CONTACTS", "dataProtections":["DATA_NOT_COLLECTED"]}]}),
+    );
+    assert!(collect().is_err());
+    file(&declaration, &privacy);
+    fs::set_permissions(private, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(collect().is_err());
+}
+
+#[test]
+fn keywords_use_bytes_and_eula_must_match_exactly() {
+    let (info, copy) = localized();
+    let info = serde_json::from_value(info).unwrap();
+    let mut copy: input::Fields = serde_json::from_value(copy).unwrap();
+    let eula = "https://notes.example/eula/";
+    copy.insert("keywords".into(), json!("字".repeat(34)));
+    assert!(input::localization(&info, &copy, eula).is_err());
+    copy.insert("keywords".into(), json!("字".repeat(33)));
+    input::localization(&info, &copy, eula).unwrap();
+    copy.insert(
+        "description".into(),
+        json!("Notes https://notes.example/eula/other"),
+    );
+    assert_eq!(
+        input::localization(&info, &copy, eula).unwrap_err().code,
+        "metadata_eula_missing"
+    );
+}
+
+#[test]
+fn display_alias_orientation_and_wrong_dimensions() {
+    assert!(media::device_size("IPHONE_69", "APP_IPHONE_67", 2868, 1320));
+    assert!(!media::device_size(
+        "IPHONE_69",
+        "APP_IPHONE_67",
+        2868,
+        1321
+    ));
+    assert!(!media::device_size(
+        "IPHONE_61",
+        "APP_IPHONE_67",
+        1179,
+        2556
+    ));
+}
+
+// Sanitized JSON:API envelopes, ASC 7.16.0 internal/cli/{localizations,
+// apps,app_events} and internal/asc/{app_info_resolution,review_details}.go.
+#[derive(Default)]
+struct Store {
+    updated: bool,
+    writes: usize,
+    ambiguous: bool,
+    conflict: bool,
+    event: bool,
+    reversed: bool,
+    screenshots: Option<Value>,
+}
+
+fn link(kind: &str, id: &str) -> Value {
+    json!({"data":{"type":kind, "id":id}})
+}
+
+impl Transport for Store {
+    fn call(&mut self, mutate: bool, args: &[&OsStr], _: Deadline) -> Outcome<Response> {
+        let words = args.iter().map(|s| s.to_str().unwrap()).collect::<Vec<_>>();
+        assert!(!words.iter().any(|s| matches!(
+            *s,
+            "submit" | "delete" | "--confirm" | "--replace" | "--publish-start"
+        )));
+        if mutate {
+            assert_eq!(
+                words,
+                [
+                    "localizations",
+                    "update",
+                    "--app",
+                    "123",
+                    "--id",
+                    "L1",
+                    "--keywords",
+                    "notebook,writing"
+                ]
+            );
+            self.writes += 1;
+            self.updated = !self.ambiguous;
+            return Err(Failed::new("timeout", "Lost response"));
+        }
+        let app = link("apps", "123");
+        let version = json!({"type":"appStoreVersions", "id":"V1", "attributes":{"platform":"IOS", "versionString":if self.conflict {"1.1"} else {"1.0"}, "releaseType":"MANUAL", "appVersionState":"PREPARE_FOR_SUBMISSION"}, "relationships":{"app":app,"appStoreReviewDetail":link("appStoreReviewDetails", "R1")}});
+        let (mut name, mut copy) = localized();
+        name["locale"] = json!("en-US");
+        copy["locale"] = json!("en-US");
+        if !self.updated {
+            copy["keywords"] = json!("notebook");
+        }
+        let reply = match words.as_slice() {
+            ["apps", "list", ..] => {
+                json!({"data":[{"type":"apps","id":"123","attributes":{"bundleId":"com.example.notes"}}]})
+            }
+            ["bundle-ids", "list", ..] => {
+                json!({"data":[{"type":"bundleIds","id":"B","attributes":{"identifier":"com.example.notes","platform":"IOS","seedId":"EXAMPLETEAM"},"relationships":{"app":app}}]})
+            }
+            ["versions", "list", ..] => json!({"data":[version]}),
+            ["api", "GET", "/v1/appStoreVersions/V1/relationships/build"] => json!({"data":null}),
+            ["versions", "view", ..] => json!({"data":version}),
+            ["localizations", "supported-locales", "--version", "V1"] => {
+                json!({"versionId":"V1","locales":[{"locale":"en-US"}]})
+            }
+            ["apps", "view", ..] => {
+                json!({"data":{"type":"apps","id":"123","attributes":{"bundleId":"com.example.notes","primaryLocale":"en-US"}}})
+            }
+            ["apps", "info", "list", ..] => {
+                json!({"data":[{"type":"appInfos","id":"I1","attributes":{"state":"PREPARE_FOR_SUBMISSION"},"relationships":{"app":app,"primaryCategory":link("appCategories", "PRODUCTIVITY")}}]})
+            }
+            ["categories", "list", ..] => {
+                json!({"data":[{"type":"appCategories","id":"PRODUCTIVITY"}]})
+            }
+            ["localizations", "list", "--app", ..] => {
+                json!({"data":[{"type":"appInfoLocalizations","id":"N1","attributes":name}]})
+            }
+            ["localizations", "list", "--version", ..] => {
+                let mut items = vec![
+                    json!({"type":"appStoreVersionLocalizations","id":"L1","attributes":copy,"relationships":{"appStoreVersion":link("appStoreVersions","V1")}}),
+                    json!({"type":"appStoreVersionLocalizations","id":"L2","attributes":{"locale":"es-ES"},"relationships":{"appStoreVersion":link("appStoreVersions","V1")}}),
+                ];
+                if self.reversed {
+                    items.reverse();
+                }
+                json!({"data":items})
+            }
+            ["review", "details-for-version", "--version-id", "V1"] => {
+                json!({"data":{"type":"appStoreReviewDetails","id":"R1","attributes":{"demoAccountRequired":false,"notes":"PRIVATE_SENTINEL"}}})
+            }
+            [
+                "localizations",
+                "screenshot-sets",
+                "list",
+                "--localization-id",
+                "L1",
+                "--paginate",
+            ] => {
+                json!({"data":[{"type":"appScreenshotSets", "id":"S", "attributes":{"screenshotDisplayType":"APP_IPHONE_61"}}]})
+            }
+            ["screenshots", "list", "--set-id", "S", "--paginate"] => {
+                self.screenshots.clone().unwrap()
+            }
+            ["app-events", "list", "--app", "123", "--paginate"] if self.event => {
+                json!({"data":[]})
+            }
+            other => panic!("Unexpected ASC call {other:?}"),
+        };
+        Ok(Response {
+            code: 0,
+            stdout: serde_json::to_vec(&reply).unwrap(),
+            stderr: vec![],
+        })
+    }
+}
+
+fn target() -> Target {
+    Target {
+        app: "123".into(),
+        team: "EXAMPLETEAM".into(),
+        identity: Identity {
+            bundle_id: "com.example.notes".into(),
+            version: "1.0".into(),
+            build_number: "1".into(),
+            platform: Platform::Ios,
+        },
+    }
+}
+
+fn content() -> input::Inputs {
+    let (name, text) = localized();
+    input::Inputs {
+        primary: "en-US".into(),
+        categories: BTreeMap::from([("primaryCategory".into(), json!("PRODUCTIVITY"))]),
+        review: BTreeMap::from([("notes".into(), json!("PRIVATE_SENTINEL"))]),
+        locales: BTreeMap::from([(
+            "en-US".into(),
+            (
+                serde_json::from_value(name).unwrap(),
+                serde_json::from_value(text).unwrap(),
+            ),
+        )]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn diff_is_stable_and_only_scoped_updates_are_reconciled_after_lost_responses() {
+    let target = target();
+    let input = content();
+    for ambiguous in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = plan::host().unwrap();
+        host.home = tmp.path().canonicalize().unwrap();
+        let root = host.home.join("app");
+        fs::create_dir(&root).unwrap();
+        let mut asc = Asc(Store {
+            ambiguous,
+            ..Default::default()
+        });
+        let session = remote::Session {
+            host: &host,
+            root: &root,
+            target: &target,
+            input: &input,
+            deadline: deadline(),
+        };
+        let scan = remote::inspect(&mut asc, &target, &input, deadline()).unwrap();
+        let digest = plan::digest(&scan.changes).unwrap();
+        assert!(
+            !serde_json::to_string(&scan.changes)
+                .unwrap()
+                .contains("PRIVATE_SENTINEL")
+        );
+        asc.0.reversed = true;
+        let again = remote::inspect(&mut asc, &target, &input, deadline()).unwrap();
+        assert_eq!(digest, plan::digest(&again.changes).unwrap());
+        assert_eq!(asc.0.writes, 0);
+        let mut r = ResultFields {
+            changes: scan.changes,
+            ..Default::default()
+        };
+        let outcome = session.reconcile(&mut asc, &scan.version, &mut r);
+        if ambiguous {
+            assert_eq!(outcome.unwrap_err().code, "mutation_unresolved");
+            assert!(session.reconcile(&mut asc, &scan.version, &mut r).is_err());
+        } else {
+            outcome.unwrap();
+            assert!(
+                remote::inspect(&mut asc, &target, &input, deadline())
+                    .unwrap()
+                    .changes
+                    .is_empty()
+            );
+        }
+        assert_eq!(asc.0.writes, 1);
+        asc.0.conflict = true;
+        assert!(remote::inspect(&mut asc, &target, &input, deadline()).is_err());
+    }
+}
+
+#[test]
+fn only_a_verified_screenshot_prefix_allows_an_append() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let p = project(&root, &root.join("unused"));
+    let mut files = vec![];
+    let mut shots = vec![];
+    for n in 1..=2u8 {
+        let path = root.join(format!("{n}.png"));
+        ImageBuffer::from_pixel(1179, 2556, Rgb([n, 24, 48]))
+            .save(&path)
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        files.push(json!({"file":format!("{n}.png"),"sha256":plan::hash(&bytes),"ordinal":n}));
+        use md5::{Digest, Md5};
+        shots.push(json!({"type":"appScreenshots", "id":n.to_string(), "attributes":{"sourceFileChecksum":crate::archive_fs::hex(&Md5::digest(&bytes)), "fileSize":bytes.len(), "assetDeliveryState":{"state":"COMPLETE"}, "imageAsset":{"width":1179,"height":2556}}}));
+    }
+    fs::create_dir(root.join("screens")).unwrap();
+    for n in 1..=2 {
+        fs::rename(
+            root.join(format!("{n}.png")),
+            root.join(format!("screens/{n}.png")),
+        )
+        .unwrap();
+    }
+    let manifest: media::Manifest = serde_json::from_value(json!({"app":"Field Notes", "bundleId":"com.example.notes", "ascAppId":"123", "version":"1.0", "build":1,
+        "candidateSource":"a".repeat(40), "locale":"en-US", "design":{"approval":"artwork reference"},
+        "screenshots":{"phone":{"directory":"screens", "cliDeviceType":"IPHONE_61", "ascDisplayType":"APP_IPHONE_61", "width":1179, "height":2556, "files":files}}})).unwrap();
+    let mut input = content();
+    input.assets.insert(
+        "en-US".into(),
+        manifest
+            .validate(&p, &mut input::Inventory::default(), deadline())
+            .unwrap(),
+    );
+    let mut asc = Asc(Store {
+        updated: true,
+        screenshots: Some(json!({"data":[shots[0]]})),
+        ..Default::default()
+    });
+    let scan = remote::inspect(&mut asc, &target(), &input, deadline()).unwrap();
+    let actions = serde_json::to_value(scan.changes).unwrap();
+    assert_eq!(actions[0]["operation"], "append");
+    assert_eq!(actions[0]["fields"], json!([files[1]["sha256"]]));
+    asc.0.screenshots = Some(json!({"data":shots}));
+    assert!(
+        remote::inspect(&mut asc, &target(), &input, deadline())
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    shots.reverse();
+    asc.0.screenshots = Some(json!({"data":shots}));
+    assert!(remote::inspect(&mut asc, &target(), &input, deadline()).is_err());
+    assert_eq!(asc.0.writes, 0);
+}
+
+struct DraftTransport {
+    store: Store,
+    created: bool,
+}
+
+impl Transport for DraftTransport {
+    fn call(&mut self, mutate: bool, args: &[&OsStr], d: Deadline) -> Outcome<Response> {
+        let words: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
+        let reply = match words.as_slice() {
+            [
+                "app-events",
+                "create",
+                "--app",
+                "123",
+                "--event-type",
+                "CHALLENGE",
+                "--deep-link",
+                "notes://launch",
+                "--primary-locale",
+                "en-US",
+                "--name",
+                "Spring",
+            ] => {
+                assert!(mutate && !self.created);
+                self.created = true;
+                return Err(Failed::new("timeout", "Lost write response"));
+            }
+            ["app-events", "list", "--app", "123", "--paginate"] if self.created => {
+                assert!(!mutate);
+                json!({"data":[{"type":"appEvents","id":"E1","attributes":{"referenceName":"Spring","badge":"CHALLENGE","eventState":"DRAFT","deepLink":"notes://launch","primaryLocale":"en-US"}}]})
+            }
+            [
+                "app-events",
+                "localizations",
+                "list",
+                "--event-id",
+                "E1",
+                "--include",
+                "appEvent",
+                "--paginate",
+            ] => {
+                assert!(!mutate);
+                json!({"data":[]})
+            }
+            _ => return self.store.call(mutate, args, d),
+        };
+        Ok(Response {
+            code: 0,
+            stdout: serde_json::to_vec(&reply).unwrap(),
+            stderr: vec![],
+        })
+    }
+}
+
+#[test]
+fn draft_selector_is_separate_from_storefront_changes() {
+    let mut asc = Asc(Store {
+        event: true,
+        ..Default::default()
+    });
+    let mut input = input::Inputs::default();
+    let event = input::Event {
+        key: "launch".into(),
+        reference_name: "Spring".into(),
+        badge: "CHALLENGE".into(),
+        deep_link: "notes://launch".into(),
+        primary_locale: "en-US".into(),
+        localizations: BTreeMap::from([("en-US".into(), BTreeMap::new())]),
+    };
+    let art = media::EventAssets {
+        key: event.key.clone(),
+        deep_link: event.deep_link.clone(),
+        id: None,
+        localization_id: None,
+        images: Default::default(),
+    };
+    input.assets.insert(
+        "en-US".into(),
+        media::Assets {
+            event: Some(art),
+            ..Default::default()
+        },
+    );
+    input.event = Some(event);
+    input
+        .event
+        .as_mut()
+        .unwrap()
+        .localizations
+        .get_mut("en-US")
+        .unwrap()
+        .insert("name".into(), json!("Spring Notes"));
+    let plan = remote::inspect(&mut asc, &target(), &input, deadline()).unwrap();
+    let diff = serde_json::to_value(&plan.changes).unwrap();
+    // A newly observed parent must not authorize writing its children.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut host = plan::host().unwrap();
+    host.home = tmp.path().canonicalize().unwrap();
+    let root = host.home.join("app");
+    fs::create_dir(&root).unwrap();
+    let target = target();
+    let session = remote::Session {
+        host: &host,
+        root: &root,
+        target: &target,
+        input: &input,
+        deadline: deadline(),
+    };
+    let mut transport = Asc(DraftTransport {
+        store: Store {
+            event: true,
+            ..Default::default()
+        },
+        created: false,
+    });
+    let mut result = ResultFields {
+        changes: plan.changes,
+        ..Default::default()
+    };
+    assert_eq!(
+        session
+            .reconcile(&mut transport, &plan.version, &mut result)
+            .unwrap_err()
+            .code,
+        "metadata_replan"
+    );
+    assert_eq!(result.verified["event:launch"], ["E1"]);
+    assert_eq!(diff[0]["selector"], "event:launch");
+    assert_eq!(
+        diff[0]["fields"],
+        json!(["badge", "deepLink", "primaryLocale", "referenceName"])
+    );
+    assert_eq!(asc.0.writes, 0);
+}

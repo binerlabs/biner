@@ -359,7 +359,11 @@ fn command_line_and_environment_schema() {
         f.call(&["--version"]).stdout,
         concat!("biner ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
     );
-    for args in [&[][..], &["deploy"], &["doctor", "--project"]] {
+    for args in [
+        &[][..],
+        &["deploy", "--plan", "--execute"],
+        &["doctor", "--project"],
+    ] {
         let out = f.call(args);
         assert_eq!(exit(&out), 2);
         assert!(out.stdout.is_empty());
