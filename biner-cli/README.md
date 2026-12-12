@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.11.0
+# Biner Labs CLI 0.11.1
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.11.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.11.1. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -621,6 +621,8 @@ required = true
 ```
 
 Use real project-specific case IDs and supported non-secret arguments. Select at least one case per enabled test target, one journey and one required screen. Use distinct `Target/Suite/Method` IDs across phases (512 cases and 24 KiB total, up to 32 screens). The plan only resolves declarations; inspect `result.blockers` even when exit is 0. Normal execution acquires the simulator and build locks once, builds incrementally for the primary, revalidates that same product for each subsequent fixture, captures the device, checks attributed logs/crashes, then runs the explicit cases with parallel testing disabled. Native test actions can rebuild. Captures do not prove foreground or parity. Log summaries describe limited local coverage, not crash absence. Optional tests run in a separate final batch. Only managed CloudKit transitions may shut down the current pin. If another pin is already booted, resolve it before starting. Unknown states or foreign devices stop the operation.
+
+Starting in 0.11.1, QA samples up to eight frames per launch within the command deadline. It waits past uniform launch surfaces and compares the interior of successive frames three seconds apart, tolerating small animations. If content keeps moving, the last nonblank frame at the limit still requires review. A blank final frame fails with `capture_failed`. Only the selected original PNG is published. This is a timing heuristic, not a foreground, loading-state, accessibility or visual check. Inspect the actual content before approval. Standalone `screenshot` remains immediate.
 
 If the journey or screen list is missing, `qa --plan` still lists known purchase and CloudKit prerequisites from the app configuration. A false requirement flag in a blocked plan is not an exemption: native targets and entitlements may add requirements once they resolve. Keep the candidate in its original run directory. Candidates without a matching run ID must be recollected.
 

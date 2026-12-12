@@ -786,9 +786,15 @@ reference="Design/saved.png"
 required=true
 "#;
     write(&config_file, contract);
-    let png=b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01IDAT\x01\x00\x00\x00\x00\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    let design = f.root.join("Design");
+    fs::create_dir_all(&design).unwrap();
+    let mut frame = image::RgbImage::new(64, 64);
+    frame.save(design.join("launch.png")).unwrap();
     for screen in ["empty", "saved"] {
-        write(&f.root.join(format!("Design/{screen}.png")), png);
+        for x in 10..54 {
+            frame.put_pixel(x, 32, image::Rgb([255; 3]));
+        }
+        frame.save(design.join(format!("{screen}.png"))).unwrap();
     }
     let project = f.bundle.join("project.pbxproj");
     write(
@@ -907,7 +913,11 @@ esac"#,ledger=shell_path(&ledger),assertion=shell_quote(&assertion.to_string()))
  simctl:launch) [ "$4" = {PRIMARY} ] && [ "$6" = --fixture ] || exit 91
   printf '%s\n' "$7" >> {ledger}; printf '%s: 4321\n' "$5" ;;
  simctl:io) [ "$4" = screenshot ] && [ "$5" = --type=png ] || exit 91
-  printf 'capture\n' >> {ledger}; /bin/cp {png} "$6" ;;
+  if ! /usr/bin/grep -q '^launch-frame$' {ledger}; then
+    printf 'launch-frame\n' >> {ledger}; /bin/cp {blank} "$6"
+  else
+    printf 'capture\n' >> {ledger}; /bin/cp {png} "$6"
+  fi ;;
  simctl:get_app_container) printf '%s\n' {app} ;;
  simctl:spawn) printf 'logs\n' >> {ledger}; printf '%s\n' '{{"finished":1,"count":0}}' ;;
  xcresulttool:get) case "$4" in
@@ -924,7 +934,8 @@ esac"#,
             active = shell_quote(&active.to_string()),
             ledger = shell_path(&ledger),
             app = shell_path(&app),
-            png = shell_path(&f.root.join("Design/empty.png")),
+            blank = shell_path(&design.join("launch.png")),
+            png = shell_path(&design.join("empty.png")),
             tests = shell_quote(&tests.to_string()),
             summary = shell_quote(&summary.to_string()),
             manifest = shell_quote(&manifest.to_string())
@@ -936,7 +947,11 @@ esac"#,
     let proof: Value = crate::operation::read_receipt(&candidate).unwrap();
     assert_eq!(
         fs::read_to_string(&ledger).unwrap(),
-        "build\nEmpty List\ncapture\nSaved List\ncapture\nlogs\ntest\n"
+        "build\nEmpty List\nlaunch-frame\ncapture\ncapture\nSaved List\ncapture\ncapture\nlogs\ntest\n"
+    );
+    assert_eq!(
+        proof["captures"][0]["capture_sha256"],
+        crate::plan::hash(&fs::read(design.join("empty.png")).unwrap())
     );
     assert_eq!(f.spawns(), 2);
     let comparisons:Vec<_>=proof["captures"].as_array().unwrap().iter().map(|screen|json!({

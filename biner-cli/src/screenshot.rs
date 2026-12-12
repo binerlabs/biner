@@ -35,7 +35,7 @@ pub(crate) fn run(common: Common, role: Role, output: Option<&Path>) -> u8 {
             report,
             deadline,
         )?;
-        capture(&rt, output, !common.json, report).map(|_| ())
+        capture(&rt, output, !common.json, report, |_| Ok(true)).map(|_| ())
     })
 }
 
@@ -44,6 +44,7 @@ pub(crate) fn capture(
     output: Option<&Path>,
     text: bool,
     report: &mut Report<ResultFields>,
+    mut accept: impl FnMut(&mut fs::File) -> Outcome<bool>,
 ) -> Outcome<PathBuf> {
     let host = rt.host;
     report.result.simulator_role = rt.role;
@@ -62,27 +63,35 @@ pub(crate) fn capture(
         .tempdir_in(&parent)?;
     let path = staging.path().join("capture.png");
     report.stage = "capturing";
-    rt.sim_success(
-        &[
-            OsStr::new("io"),
-            rt.pin().as_ref(),
-            OsStr::new("screenshot"),
-            OsStr::new("--type=png"),
-            path.as_os_str(),
-        ],
-        "capture_failed",
-    )?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    let meta = operation::owned_path(staging.path(), &path, false)?;
-    let (width, height) = png_dimensions(&mut file, meta.len()).map_err(|_| {
-        Failed::new(
-            "invalid_screenshot",
-            "simctl did not produce a complete supported PNG.",
-        )
-    })?;
+    let (file, (width, height)) = loop {
+        rt.sim_success(
+            &[
+                OsStr::new("io"),
+                rt.pin().as_ref(),
+                OsStr::new("screenshot"),
+                OsStr::new("--type=png"),
+                path.as_os_str(),
+            ],
+            "capture_failed",
+        )?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let meta = operation::owned_path(staging.path(), &path, false)?;
+        let size = png_dimensions(&mut file, meta.len()).map_err(|_| {
+            Failed::new(
+                "invalid_screenshot",
+                "simctl did not produce a complete supported PNG.",
+            )
+        })?;
+        if accept(&mut file)? {
+            break (file, size);
+        }
+        // Discard only our unpublished probe, never an existing capture.
+        fs::remove_file(&path)?;
+        rt.require_active()?;
+    };
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     build::private_file(&file)?;
     file.sync_all()?;

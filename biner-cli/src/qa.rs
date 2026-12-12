@@ -8,7 +8,7 @@ use crate::{
     operation::{self, Common, Deadline, Failed, Outcome, Report, Role},
     plan, run,
     runtime::Runtime,
-    screenshot, testing,
+    testing,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -17,10 +17,10 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    time::Duration,
 };
 
 mod audit;
+mod settle;
 mod visual;
 
 #[derive(clap::Args)]
@@ -800,9 +800,7 @@ fn collect(
         }
         report.stage = "capture";
         let _capture = crate::profile::phase("qa_screen_capture");
-        // A settling interval only; foreground and parity require independent visual review.
-        std::thread::sleep(d.left()?.min(Duration::from_secs(1)));
-        match screenshot::capture(&rt, None, false, &mut Report::new("screenshot")) {
+        match settle::capture(&rt, d) {
             Ok(path) => {
                 record.capture_sha256 = Some(archive_fs::digest_file(&path, d)?);
                 report.artifact("device_screenshot", &path);
@@ -1865,7 +1863,7 @@ mod tests {
     fn test_store_evidence_requires_the_bound_configuration_and_an_active_session() {
         let dir = tempfile::tempdir().unwrap();
         let app: config::App = toml::from_str("revenuecat_project_id='project'").unwrap();
-        let d = Deadline(std::time::Instant::now() + Duration::from_secs(2));
+        let d = Deadline(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let verify =
             |store: &ActiveStore, mode| store.verify(&app, Some(mode), dir.path(), d, "product");
         let path = dir.path().join("QA.storekit");
