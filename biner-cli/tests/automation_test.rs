@@ -20,6 +20,78 @@ fn stored_sessions_are_never_implicit_or_available_to_write_commands() {
 }
 
 #[test]
+fn session_distinguishes_untrusted_tools_from_missing_tools_without_running_them() {
+    let t = studio();
+    let root = t.path().join("app");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("biner.toml"), "schema_version=1\nscope='app'\n[app]\nname='Reader'\nslug='reader'\nposthog_host_override='https://eu.posthog.com'\nposthog_org_id='00000000-0000-4000-8000-000000000001'\nposthog_project_id='42'\n[integrations]\nposthog=true\n").unwrap();
+    let bin = t.path().join("private-sentinel");
+    fs::create_dir(&bin).unwrap();
+    let marker = t.path().join("ran");
+    for (installed, expected) in [
+        (false, "No eligible posthog-cli"),
+        (true, "Found posthog-cli"),
+    ] {
+        if installed {
+            let tool = bin.join("posthog-cli");
+            fs::write(&tool, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_biner"))
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", t.path())
+            .args([
+                "status",
+                "--service",
+                "posthog",
+                "--auth",
+                "--cli-session",
+                "--json",
+                "--project",
+            ])
+            .arg(root.canonicalize().unwrap())
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", doc["failure"]);
+        assert_eq!(doc["failure"]["code"], "cli_session_unsupported");
+        assert!(
+            doc["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+        assert!(!doc.to_string().contains("private-sentinel"));
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
+fn targeted_session_checks_never_expand_scope_or_use_disabled_integrations() {
+    let t = studio();
+    let root = t.path().join("app");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("biner.toml"), "schema_version=1\nscope='app'\n[app]\nname='Reader'\nslug='reader'\n[integrations]\nrevenuecat=false\ncloudkit=false\nposthog=true\n").unwrap();
+    for (check, service) in [
+        ("revenuecat-catalog", "revenuecat"),
+        ("cloudkit-association", "cloudkit"),
+    ] {
+        let doc = run(
+            &root,
+            "status",
+            &["--check", check, "--auth", "--cli-session"],
+            3,
+        );
+        let rows = doc["result"]["observations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["service"], service);
+        assert_eq!(rows[0]["reason"], "disabled");
+        assert_eq!(rows[0]["freshness"], "unavailable");
+    }
+}
+
+#[test]
 fn setup_local_plan_is_read_only_and_auth_is_explicit() {
     let t = studio();
     let root = t.path().join("app");
@@ -141,6 +213,17 @@ fn automation_parser_rejects_invalid_scopes_before_effects() {
         &["aso", "--execute"],
         &["status", "--execute"],
         &["status", "--service", "unknown"],
+        &["status", "--check", "cloudkit-association", "--auth"],
+        &["status", "--check", "revenuecat-catalog", "--cli-session"],
+        &[
+            "status",
+            "--check",
+            "revenuecat-catalog",
+            "--service",
+            "asc",
+            "--cli-session",
+            "--auth",
+        ],
         &["qa", "--plan", "--candidate", "candidate.json"],
         &["init", "--timeout", "0"],
         &["config", "migrate"],

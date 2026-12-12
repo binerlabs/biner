@@ -129,17 +129,12 @@ impl<'a> Cli<'a> {
                     "Provide a scoped RevenueCat v2 RC_API_KEY in the environment.",
                 )
             })?;
-        let unsupported = || {
-            Failed::blocked(
-                "revenuecat_contract_unsupported",
-                "Use the trusted native RevenueCat CLI 1.0.1 outside the app on PATH.",
-            )
-        };
-        let executable = process::Tools::new(Some(&p.root))
-            .resolve("rc")
-            .filter(|path| release_asc::trusted(path))
-            .ok_or_else(unsupported)?
-            .to_owned();
+        let executable = release_asc::trusted_tool(
+            &mut process::Tools::new(Some(&p.root)),
+            "rc",
+            "revenuecat_contract_unsupported",
+        )?
+        .to_owned();
         let mut version = command(&executable);
         version.args(["version", "--json", "--no-input"]);
         let output = operation::capture(version, deadline.capped(Duration::from_secs(5)), 8192)?;
@@ -147,7 +142,10 @@ impl<'a> Cli<'a> {
             || output.truncated
             || envelope(&output.stdout)?["version"] != "1.0.1"
         {
-            return Err(unsupported());
+            return Err(Failed::blocked(
+                "revenuecat_contract_unsupported",
+                "The version check failed. Use the native RevenueCat CLI rc 1.0.1.",
+            ));
         }
         Ok(Self {
             executable,
@@ -262,7 +260,12 @@ impl BoundApp<'_> {
                     "--no-input",
                     "--no-color",
                 ]);
-                envelope_data(session.json(&argv)?)
+                let response = session.json(&argv)?;
+                if args.starts_with(&["api", "GET"]) {
+                    Ok(response)
+                } else {
+                    envelope_data(response)
+                }
             }
         }
     }
@@ -279,6 +282,12 @@ impl BoundApp<'_> {
         if !allowed {
             return Err(contract());
         }
+        self.read(args)
+    }
+}
+
+impl Reader for BoundApp<'_> {
+    fn get(&self, args: &[&str]) -> Outcome<Value> {
         self.read(args)
     }
 }
@@ -494,6 +503,34 @@ pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Disc
     })
 }
 
+pub(crate) fn session_catalog(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
+    let (approved, hash) = catalog(p)?.ok_or_else(missing_catalog)?;
+    let bound = binding(p, d, true)?;
+    let mut diff = Diff::default();
+    Graph {
+        api: &bound,
+        project: bound.project,
+        apple: bound.app,
+        app: &p.app,
+    }
+    .reconcile(&approved, &mut diff)?;
+    let mut result = Discovery {
+        evidence: json!({
+            "project_id":bound.project,"apple_app_id":bound.app,"bundle_id":p.app.bundle_id,
+            "app_store_verified":true,"catalog_sha256":hash,"catalog_ids":diff.ids,
+            "apple_mappings_verified":diff.pending.is_empty(),
+            "current_offering_verified":diff.current,"test_store_mappings_verified":diff.test_store,
+            "asc_products":"NOT_TESTED","sdk":"NOT_TESTED","purchases":"NOT_TESTED"
+        }),
+        ..Discovery::default()
+    };
+    diff.report_gaps(&mut result);
+    if !diff.pending.is_empty() {
+        result.blockers.push("Reconcile missing Apple catalog resources, labels or links with an authenticated RevenueCat setup plan.".into());
+    }
+    Ok(result)
+}
+
 fn sdk(
     api: &impl Reader,
     project: &str,
@@ -521,6 +558,8 @@ fn sdk(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
+    current_offering: Option<String>,
+    test_store_app_id: Option<String>,
     products: Vec<Product>,
     entitlements: Vec<Mapping>,
     offerings: Vec<Offering>,
@@ -530,6 +569,7 @@ struct Catalog {
 #[serde(deny_unknown_fields)]
 struct Product {
     store_id: String,
+    test_store_id: Option<String>,
     #[serde(rename = "type")]
     kind: String,
     display_name: String,
@@ -580,6 +620,26 @@ impl Catalog {
                     && m.store_ids.iter().collect::<BTreeSet<_>>().len() == m.store_ids.len()
             })
         };
+        let mut test_ids = BTreeSet::new();
+        if self
+            .test_store_app_id
+            .as_deref()
+            .is_some_and(|s| !id(s) || Some(s) == app.revenuecat_apple_app_id.as_deref())
+            || self
+                .products
+                .iter()
+                .any(|p| match (&self.test_store_app_id, &p.test_store_id) {
+                    (Some(_), Some(key)) => !release_asc::identifier(key) || !test_ids.insert(key),
+                    (None, None) => false,
+                    _ => true,
+                })
+            || self
+                .current_offering
+                .as_ref()
+                .is_some_and(|key| !self.offerings.iter().any(|o| &o.lookup_key == key))
+        {
+            return Err(invalid());
+        }
         if stores.is_empty()
             || stores.len() != self.products.len()
             || self.products.iter().any(|p| {
@@ -678,6 +738,8 @@ struct Pending {
 #[derive(Default)]
 struct Diff {
     pending: Vec<Pending>,
+    current: Option<bool>,
+    test_store: Option<bool>,
     verified: BTreeSet<String>,
     verified_creates: BTreeMap<String, String>,
     ids: BTreeMap<&'static str, BTreeSet<String>>,
@@ -685,6 +747,15 @@ struct Diff {
 }
 
 impl Diff {
+    fn report_gaps(&self, result: &mut Discovery) {
+        if self.current == Some(false) {
+            result.blockers.push("Verify the approved current offering in RevenueCat. Biner does not switch live offerings.".into());
+        }
+        if self.test_store == Some(false) {
+            result.blockers.push("Reconcile missing Test Store products or links on the pinned Test Store app. Biner does not write Test Store resources.".into());
+        }
+    }
+
     // Positive postconditions, not merely absence from the next diff: removing
     // a parent can also make an attachment disappear from the action list.
     fn verify(&mut self, argv: &[&str]) -> Outcome {
@@ -771,7 +842,77 @@ struct Graph<'a, T> {
     app: &'a App,
 }
 
+#[derive(Default)]
+struct Products {
+    apple: BTreeMap<String, Value>,
+    // Keyed by the corresponding Apple store ID, not by Test Store SKU.
+    test: BTreeMap<String, Value>,
+}
+
 impl<T: Reader> Graph<'_, T> {
+    fn products(&self, catalog: &Catalog, diff: &mut Diff) -> Outcome<Products> {
+        let mut test_skus = BTreeMap::new();
+        if let Some(test) = catalog.test_store_app_id.as_deref() {
+            let detail = self.api.get(&["apps", "show", test])?;
+            if test == self.apple
+                || resource_id(&detail, "app")? != test
+                || detail["project_id"] != self.project
+                || detail["type"] != "test_store"
+                || !detail["app_store"].is_null()
+            {
+                return Err(conflict());
+            }
+            for product in &catalog.products {
+                test_skus.insert(
+                    product.test_store_id.as_deref().ok_or_else(invalid)?,
+                    product,
+                );
+            }
+        }
+        let mut products = Products::default();
+        let mut ids = BTreeSet::new();
+        for item in list(
+            self.api,
+            &["products", "list"],
+            &format!("/v2/projects/{}/products", self.project),
+        )? {
+            let rid = resource_id(&item, "product")?;
+            if !ids.insert(rid.to_owned()) {
+                return Err(conflict());
+            }
+            let owner = item["app_id"]
+                .as_str()
+                .filter(|s| id(s))
+                .ok_or_else(contract)?;
+            if owner != self.apple && Some(owner) != catalog.test_store_app_id.as_deref() {
+                continue;
+            }
+            let sku = item["store_identifier"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(contract)?;
+            if owner == self.apple {
+                if products.apple.insert(sku.to_owned(), item).is_some() {
+                    return Err(conflict());
+                }
+            } else if let Some(desired) = test_skus.get(sku)
+                && (item["state"] != "active"
+                    || item["type"] != desired.kind
+                    || products
+                        .test
+                        .insert(desired.store_id.clone(), item)
+                        .is_some())
+            {
+                return Err(conflict());
+            }
+        }
+        diff.test_store = catalog
+            .test_store_app_id
+            .as_ref()
+            .map(|_| products.test.len() == catalog.products.len());
+        Ok(products)
+    }
+
     fn index(&self, kind: &str, args: &[&str], path: &str) -> Outcome<BTreeMap<String, Value>> {
         let mut by_key = BTreeMap::new();
         let mut ids = BTreeSet::new();
@@ -784,22 +925,10 @@ impl<T: Reader> Graph<'_, T> {
             if !ids.insert(rid.to_owned()) {
                 return Err(conflict());
             }
-            let key = match kind {
-                "product" => {
-                    if !item["app_id"].as_str().is_some_and(id) {
-                        return Err(contract());
-                    }
-                    if item["app_id"] != self.apple {
-                        continue;
-                    }
-                    &item["store_identifier"]
-                }
-                "entitlement" | "offering" if item["project_id"] != self.project => {
-                    return Err(conflict());
-                }
-                _ => &item["lookup_key"],
-            };
-            let key = key
+            if matches!(kind, "entitlement" | "offering") && item["project_id"] != self.project {
+                return Err(conflict());
+            }
+            let key = item["lookup_key"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(contract)?;
@@ -816,13 +945,18 @@ impl<T: Reader> Graph<'_, T> {
         kind: &str,
         parent: &str,
         mapping: &Mapping,
-        products: &BTreeMap<String, Value>,
+        products: &Products,
+        test_app: Option<&str>,
     ) -> Outcome {
-        let mut missing: BTreeSet<_> = mapping
-            .store_ids
-            .iter()
-            .filter_map(|store| products.get(store)?.get("id")?.as_str())
-            .collect();
+        let mut missing = BTreeMap::new();
+        for store in &mapping.store_ids {
+            for product in [products.apple.get(store), products.test.get(store)]
+                .into_iter()
+                .flatten()
+            {
+                missing.insert(resource_id(product, "product")?, product);
+            }
+        }
         for entry in list(
             self.api,
             &[kind, "products", parent],
@@ -838,22 +972,30 @@ impl<T: Reader> Graph<'_, T> {
                 .as_str()
                 .filter(|s| id(s))
                 .ok_or_else(contract)?;
-            if owner != self.apple {
+            if owner != self.apple && Some(owner) != test_app {
+                if missing.contains_key(rid) {
+                    return Err(conflict());
+                }
                 continue;
             }
-            let store = product["store_identifier"].as_str().ok_or_else(contract)?;
-            if !missing.remove(rid)
+            let expected = missing.remove(rid).ok_or_else(conflict)?;
+            if expected["app_id"] != owner
                 || product["state"] != "active"
-                || products
-                    .get(store)
-                    .is_none_or(|p| p["id"] != rid || p["type"] != product["type"])
+                || product["store_identifier"] != expected["store_identifier"]
+                || product["type"] != expected["type"]
                 || (kind == "packages" && entry["eligibility_criteria"] != "all")
             {
                 return Err(conflict());
             }
-            diff.verify(&[kind, "attach", parent, rid])?;
+            if owner == self.apple {
+                diff.verify(&[kind, "attach", parent, rid])?;
+            }
         }
-        for product in missing {
+        for (product, row) in missing {
+            if row["app_id"] != self.apple {
+                diff.test_store = Some(false);
+                continue;
+            }
             diff.push(
                 &[kind, "attach", parent, product],
                 &format!("{parent}/{product}"),
@@ -871,7 +1013,8 @@ impl<T: Reader> Graph<'_, T> {
                 plan::hash(key.as_bytes())
             }
         };
-        let products = self.index("product", &["products", "list"], "products")?;
+        let products = self.products(catalog, diff)?;
+        let test = catalog.test_store_app_id.as_deref();
         for desired in &catalog.products {
             let key = &desired.store_id;
             let create = [
@@ -886,7 +1029,7 @@ impl<T: Reader> Graph<'_, T> {
                 "--display-name",
                 &desired.display_name,
             ];
-            if let Some(row) = products.get(key) {
+            if let Some(row) = products.apple.get(key) {
                 if row["type"] != desired.kind || row["state"] != "active" {
                     return Err(conflict());
                 }
@@ -926,12 +1069,24 @@ impl<T: Reader> Graph<'_, T> {
                 if row["display_name"] == entry.display_name {
                     diff.verify_create(&create, &ent)?;
                 }
-                self.links(diff, "entitlements", &ent, entry, &products)?;
+                self.links(diff, "entitlements", &ent, entry, &products, test)?;
             } else {
+                diff.test_store = test.map(|_| false);
                 diff.push(&create, &key_label(&entry.lookup_key), Value::Null)?;
             }
         }
         let offerings = self.index("offering", &["offerings", "list"], "offerings")?;
+        if let Some(key) = &catalog.current_offering {
+            let mut current = None;
+            for (lookup, row) in &offerings {
+                if row["is_current"].as_bool().ok_or_else(contract)?
+                    && current.replace(lookup).is_some()
+                {
+                    return Err(conflict());
+                }
+            }
+            diff.current = Some(current == Some(key));
+        }
         for offering in &catalog.offerings {
             let create = [
                 "offerings",
@@ -942,6 +1097,7 @@ impl<T: Reader> Graph<'_, T> {
                 &offering.display_name,
             ];
             let Some(row) = offerings.get(&offering.lookup_key) else {
+                diff.test_store = test.map(|_| false);
                 diff.push(&create, &key_label(&offering.lookup_key), Value::Null)?;
                 continue;
             };
@@ -982,8 +1138,9 @@ impl<T: Reader> Graph<'_, T> {
                     if row["display_name"] == entry.display_name {
                         diff.verify_create(&create, &pkg)?;
                     }
-                    self.links(diff, "packages", &pkg, entry, &products)?;
+                    self.links(diff, "packages", &pkg, entry, &products, test)?;
                 } else {
+                    diff.test_store = test.map(|_| false);
                     diff.push(
                         &create,
                         &format!("{offer}/{}", key_label(&entry.lookup_key)),
@@ -1111,7 +1268,11 @@ fn discover(
             Value::Null,
         )?;
     }
-    result.evidence = json!({"project_id":project,"apple_app_id":apple.as_ref().map(|a| &a.id),"apple_credentials_configured":credentials,"sdk_verified":sdk_verified,"catalog_verified":catalog_verified,"catalog_ids":diff.ids,"scope_sha256":diff.scope,"verified_requests":diff.verified,"verified_creates":diff.verified_creates});
+    diff.report_gaps(&mut result);
+    result.evidence = json!({"project_id":project,"apple_app_id":apple.as_ref().map(|a| &a.id),"apple_credentials_configured":credentials,"sdk_verified":sdk_verified,
+        "catalog_verified":catalog_verified && diff.current != Some(false) && diff.test_store != Some(false),
+        "current_offering_verified":diff.current,"test_store_mappings_verified":diff.test_store,
+        "catalog_ids":diff.ids,"scope_sha256":diff.scope,"verified_requests":diff.verified,"verified_creates":diff.verified_creates});
     Ok((result, diff.pending))
 }
 
@@ -1378,6 +1539,69 @@ mod tests {
             .store_ids
             .push("com.example.pro".into());
         assert!(desired.validate(&app).is_err());
+    }
+
+    #[test]
+    fn test_store_products_and_current_offering_are_separate_read_only_checks() {
+        let app = App::default();
+        let mut desired = approved();
+        desired.current_offering = Some("default".into());
+        desired.test_store_app_id = Some("appT".into());
+        assert!(desired.validate(&app).is_err());
+        desired.products[0].test_store_id = Some("test_lifetime".into());
+        desired.validate(&app).unwrap();
+        let mut api = data();
+        api.0.insert(
+            "apps show appT",
+            json!({"object":"app","id":"appT","project_id":"projX","type":"test_store"}),
+        );
+        let test = json!({"object":"product","id":"prodT","app_id":"appT","state":"active","store_identifier":"test_lifetime","type":"non_consumable"});
+        let check = |api: &Fixture| -> Outcome<Diff> {
+            let mut diff = Diff::default();
+            Graph {
+                api,
+                app: &app,
+                project: "projX",
+                apple: "appX",
+            }
+            .reconcile(&desired, &mut diff)?;
+            assert!(diff.pending.is_empty());
+            Ok(diff)
+        };
+        assert_eq!(check(&api).unwrap().test_store, Some(false));
+        for key in ["products list", "entitlements products entlX"] {
+            api.0.get_mut(key).unwrap()["items"] = json!([product(), test]);
+        }
+        assert_eq!(check(&api).unwrap().test_store, Some(false));
+        api.0.get_mut("packages products pkgX").unwrap()["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"product":test,"eligibility_criteria":"all"}));
+        let observed = check(&api).unwrap();
+        assert_eq!(
+            (observed.current, observed.test_store),
+            (Some(true), Some(true))
+        );
+        api.0.get_mut("offerings list").unwrap()["items"][0]["is_current"] = json!(false);
+        assert_eq!(check(&api).unwrap().current, Some(false));
+        for (key, pointer, bad) in [
+            ("apps show appT", "/project_id", "other"),
+            ("apps show appT", "/type", "app_store"),
+            ("products list", "/items/1/type", "subscription"),
+            (
+                "packages products pkgX",
+                "/items/1/eligibility_criteria",
+                "other",
+            ),
+            ("entitlements products entlX", "/items/1/id", "other"),
+        ] {
+            let value = std::mem::replace(
+                api.0.get_mut(key).unwrap().pointer_mut(pointer).unwrap(),
+                json!(bad),
+            );
+            assert!(check(&api).is_err());
+            *api.0.get_mut(key).unwrap().pointer_mut(pointer).unwrap() = value;
+        }
     }
 
     #[test]

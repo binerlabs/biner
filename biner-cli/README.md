@@ -125,6 +125,8 @@ Run `xcodegen generate` separately in the app. The empty SwiftUI app and identit
 
 ## Build usage
 
+For an approved Debug build **and** launch use `biner run --project "$APP" --json` once, not `build` then `run --no-build`. `result.build` records the scheme, configuration, `passed`, Xcode exit code and diagnostic counts independently of installation and launch. It is null when no compile was attempted. Check the overall status, `stage`, `installed` and `launched` separately. If incremental output omits the product path, the settings lookup uses the same DerivedData without updating packages or resolving different versions. Compilation itself retains Xcode's normal resolution. Use `build` alone for compile-only work.
+
 ```sh
 biner build --help
 biner build
@@ -354,6 +356,8 @@ With `openaso = true`, doctor verifies that the [Byteform OpenASO](https://opena
 
 ### Authentication
 
+For `project.local_config: UNKNOWN`, distinguish a missing or unsafe base path, a base file unavailable from Git `HEAD`, and unsupported include syntax. Doctor inspects the committed base, not an uncommitted working copy. Check Git access and the reviewed non-secret base before changing syntax. Never commit a private override to make this check pass.
+
 Without `--auth`, doctor does not perform service API reads or open credential files. Project credential checks inspect only presence, ownership and permissions; no files are sourced and no ignored XCConfig values are read. `--auth` adds the following guarded reads only for the exact supported CLI versions:
 
 | CLI | Accepted input | Evidence |
@@ -419,6 +423,12 @@ cloudkit_schema = "CloudKit/approved.ckdb"
 - **CloudKit:** declare `app.cloudkit_container_id`, use a literal Release target entitlement file with CloudKit and that container, and provide `CLOUDKIT_MANAGEMENT_TOKEN` only for management reads. The only write is adding `ICLOUD` to the verified registration when explicitly enabled. The selected team must own the container. An active iOS development or App Store profile for the chosen environment must explicitly allow this app and container; setup inspects its entitlement allowlist, not the signed app. The approved `.ckdb` is validated against **development** and compared byte-for-byte to an export from `development` or `production`. A mismatch requires reconciling that environment separately. No schema import, reset, deployment, container creation or sync test; use `qa` for actual synchronization.
 
 
+If `CLOUDKIT_MANAGEMENT_TOKEN` is missing, `setup --service cloudkit --plan --auth` and `status --service cloudkit --auth` still report `entitlements`, `registration` and `icloud_enabled` after successful scoped ASC checks. The service remains `BLOCKED` with `cloudkit_credentials_missing`. `icloud_enabled` only describes the App ID capability. Container access, profile linkage, schema and sync remain `NOT_TESTED`; verify container association separately in Apple Developer. This partial result never authorizes a change.
+
+For the association alone, `biner status --project "$APP" --auth --cli-session --check cloudkit-association --json` checks Release entitlements, scoped `.asc/config.json` registration and the [ASC 7.16.0 Developer Portal reads](https://github.com/rorkai/App-Store-Connect-CLI/blob/4ec961f/internal/cli/web/web_bundle_ids.go). Set `ASC_WEB_APPLE_ID` privately to the authorized account for the sole existing owner-private file session under `~/.asc/web` (0700 directory, 0600 session). ASC can refresh this local cache on reads. No password, login, Keychain fallback, provider switch, management token or schema input. With multiple sessions, use an authorized scoped Portal read instead; do not delete sessions.
+
+This check matches the configured identifier to a unique visible container on the same team, then requires exactly its resource ID in the selected App ID's enabled CloudKit relationship. A zero relationship total alone is inconclusive. Extra links, incomplete inventory or an unverified target block the check. `container_association: "PASS"` does not verify profile linkage, management access, schema or sync. If association is required and missing, review profile impact, obtain approval for that exact change in Apple Developer and read back. Do not retry generic capability enablement as a linking operation.
+
 #### RevenueCat setup (partial, fixture coverage)
 
 Use the native [RevenueCat CLI 1.0.1](https://github.com/RevenueCat/cli/tree/v1.0.1), a scoped v2 `RC_API_KEY`, and `RC_PROJECT_ID` equal to `[app].revenuecat_project_id`. Give the key read access to the selected project, apps, public SDK keys and catalog, plus write access only for approved changes. `rc` cannot prove the account owner of an environment key for `projects create`; select or create the intended project first. No global login, profile switch or key upload is performed.
@@ -445,13 +455,42 @@ Run `biner setup --service revenuecat --plan --auth --json`. An absent Apple app
 
 Apple key configuration flags and a linked RevenueCat Release SDK with a matching literal `REVENUECAT_API_KEY` in `setup.sdk_config` are separate readiness gates. Missing SDK or Apple credentials can leave setup blocked after a successful catalog write. Configure those bindings separately; key values are never reported. These checks do not prove a purchase, receipt validation or restore.
 
+For a read-only comparison with an existing `rc` session and pinned project and Apple app, run `biner status --project "$APP" --auth --cli-session --check revenuecat-catalog --json`. This checks the declared graph and labels without requiring `RC_API_KEY` or enumerating accounts. It does not verify ASC, SDK configuration, prices, eligibility for a trial or transactions. Plain session status still checks identity only.
+
+Optional catalog fields for both setup and the targeted check: `current_offering` is the approved offering lookup key. `test_store_app_id` pins a distinct Test Store app in the same project and requires a unique `test_store_id` on every product. For example:
+
+```json
+{
+  "current_offering": "default",
+  "test_store_app_id": "appTest",
+  "products": [{"store_id":"com.example.pro","test_store_id":"test_lifetime","type":"non_consumable","display_name":"Lifetime"}],
+  "entitlements": [{"lookup_key":"pro","display_name":"Pro","store_ids":["com.example.pro"]}],
+  "offerings": [{"lookup_key":"default","display_name":"Standard","packages":[{"lookup_key":"$rc_lifetime","display_name":"Lifetime","store_ids":["com.example.pro"]}]}]
+}
+```
+
+Biner checks active Test Store products, types and corresponding entitlement and package links, not Test Store prices or display names. Package links require `eligibility_criteria: "all"`. Inspect `current_offering_verified` and `test_store_mappings_verified`: null means not checked; false blocks readiness. These checks never plan Test Store writes or change the current offering. Omit Test Store fields for local StoreKit-only QA. Use the original catalog format on binaries without `--check`.
+
 
 #### Sentry and PostHog setup
 
 Use `setup --service sentry --plan --auth` or `setup --service posthog --plan --auth` for scoped discovery. Review the exact target and create action before repeating with `--execute --approve <SHA256>`. A matching slug or name without a pinned ID is not a verified binding: review the observed project in that organization, add its quoted numeric ID to `[app]` in `biner.toml`, then repeat discovery. An ambiguous write requires read-back, not another create. No SDK test events, team creation, plan upgrades, account switching or application edits are requested.
 
 - [Sentry CLI](https://cli.sentry.dev/commands/project/) **4.7.0** (standalone `sentry`, not `sentry-cli`): set studio `sentry_org`, app `sentry_project_slug`, and `sentry_project_id` for an existing project. Provide `SENTRY_AUTH_TOKEN` with read access to the org, project and client keys, and to the team if specified. Inherited `SENTRY_ORG` and `SENTRY_PROJECT` must agree. Biner uses a private CLI home, forces the environment credential, and disables telemetry and update checks. Creation requires owner/manager inventory access, permission to create, and explicit `[setup] sentry_team` and `sentry_platform = "apple-ios"` in `biner.automation.toml`. No default alert rules are requested. The [pinned CLI](https://github.com/getsentry/toolkit/tree/cli%404.7.0/packages/cli) handles transient backoff internally, including rate-limit responses before a write is accepted.
-- [PostHog Cloud Projects API](https://posthog.com/docs/api/projects) (not `posthog-cli`): use `https://us.posthog.com` or `https://eu.posthog.com` in studio `posthog_host` or app `posthog_host_override` (the corresponding `.i.posthog.com` SDK origin is also recognized). Set app `posthog_org_id` to the organization UUID and `posthog_project_id` to the existing project ID. `POSTHOG_PERSONAL_API_KEY` requires `organization:read` and `project:read`, plus `project:write` for creation or `query:read` for metrics. New projects require `[setup] posthog_project_name`, an administrator/owner inventory, and existing [plan capacity](https://github.com/PostHog/posthog/blob/master/posthog/project_creation_limits.py). Only the name is sent. Plan changes and demo projects are unsupported.
+- [PostHog Cloud Projects API](https://posthog.com/docs/api/projects): use `https://us.posthog.com` or `https://eu.posthog.com` in studio `posthog_host` or app `posthog_host_override` (the corresponding `.i.posthog.com` SDK origin is also recognized). Set `app.posthog_org_id` to the organization UUID. For an existing project, pin the verified numeric `app.posthog_project_id`. If supplied, `[setup] posthog_project_name` must match exactly, including case.
+
+For a pinned project, use `POSTHOG_PERSONAL_API_KEY` with `project:read` for that project, plus `query:read` for metrics. Choose one check:
+
+```sh
+# Project identity and Release SDK configuration
+biner setup --project "$APP" --service posthog --plan --auth --json
+# Identity only, using an existing trusted CLI session instead of an API key
+biner status --project "$APP" --service posthog --auth --cli-session --json
+```
+
+`setup --plan --auth` and `status --auth` without `--cli-session` use the [explicit project ID](https://posthog.com/docs/api/state-dependent-requests) for the [project detail read](https://github.com/PostHog/posthog/blob/master/posthog/api/project.py#L2410). `read_scope: "project"` checks the returned organization, project IDs, region and project flags, not organization health, membership or capacity. `bound: true` with `sdk_verified: false` means the project matched but Release SDK configuration remains blocked. Neither check verifies event delivery. A denial never triggers an inventory read or a replacement project.
+
+Without a project ID, discovery still needs `organization:read` and `project:read` with organization visibility. Creation also requires `project:write`, `[setup] posthog_project_name`, an administrator/owner inventory, approval and existing [plan capacity](https://github.com/PostHog/posthog/blob/master/posthog/project_creation_limits.py). Only the name is sent. Plan changes and demo projects are unsupported.
 
 **SDK evidence:** `[setup] sdk_config = "Config/Private.xcconfig"` selects a private app-relative 0600 regular file. The iOS app's Release target selected by its shared archive scheme must link the official Swift package product (`Sentry`, `PostHog` or `RevenueCat`) and use this file as its base XCConfig or include it directly from that base with one relative quoted `#include` or `#include?`. Use literal `SENTRY_DSN`, `POSTHOG_API_KEY` (project token), `POSTHOG_HOST` (regional ingestion URL), and `REVENUECAT_API_KEY` (public Apple SDK key) as applicable. In XCConfig use `https:/$()/us.i.posthog.com` or `https:/$()/eu.i.posthog.com`, and the same `https:/$()/` prefix for a DSN; raw `//` starts a comment. Do not put management credentials here. Conditional overrides, arbitrary macros, nested includes, symlinks or unverified links cannot prove readiness. Comparison is in memory; `bound` and `sdk_verified` distinguish project identity from matching static configuration. This does not prove runtime initialization or ingestion. Missing required evidence blocks readiness (exit 3); operational failures exit 1. Integration coverage uses sanitized CLI/API fixtures, not live accounts.
 
@@ -630,15 +669,21 @@ biner status --project "$APP" --json
 biner status --project "$APP" --service asc --auth --json
 biner status --project "$APP" --service cloudflare --auth --json
 biner status --project "$APP" --service sentry --auth --cli-session --json
+biner status --project "$APP" --auth --cli-session --check revenuecat-catalog --json
+biner status --project "$APP" --auth --cli-session --check cloudkit-association --json
 ```
 
 Select an enabled service from the matrix or omit the filter. The local view reports configuration and matching historical evidence, not current credentials or a live release. `--auth` refreshes scoped observations, including local MCP discovery for OpenASO. Inspect `result.observations` by `origin`, `observed_at`, `freshness`, `status` and `reason`, even on a nonzero exit. There is no mutation, background polling or review submission. App Store status uses the declared release identity, version state, build and upload relationships. A released ASC state alone is insufficient: the public view must also match app ID, bundle, version and selected storefront. Missing or contradictory observations are not a public release. Cloudflare reports routing and HTTPS separately.
 
 `upload_attempt_count` includes unused ASC upload slots. When multiple attempts exist, status can identify one completed upload linked to the exact valid build if every other slot is still awaiting upload. Release execution still rejects ambiguous attempts.
 
+**Targeted checks:** Only where `status --help` lists the requested `--check`, use it instead of `--service` with both `--auth` and `--cli-session`. It returns one fresh observation or an error and identifies the narrow scope in `result.check`. A pass applies only to that check, not the entire service. Only `cloudkit-association` opts into Apple web session access. Setup, delivery and ordinary status never use this path.
+
 **Existing CLI sessions (opt-in):** `status --auth --cli-session` and `metrics --cli-session` use the current local CLI sessions for `rc` 1.0.1, standalone `sentry` 4.7.0, `posthog-cli` 0.20.2 and, for status only, `cf` 1.0.0-beta.26. They check the declared IDs against live resources. A session status pass verifies that binding, not SDK configuration, purchase readiness or permission to deploy. Apple and OpenASO behavior is unchanged. Session mode never falls back to API tokens, requests login, switches profiles, or authorizes writes. Without this flag the credential requirements below still apply.
 
 Use verified executables outside the project on `PATH`, including Node for PostHog and Cloudflare. Each executable and every parent directory must belong to the user or root and deny group and other writes. For group-writable package stores, point `PATH` to verified standalone binaries in an owner-only directory instead. Sessions run with a cleared environment and a private working directory. The sandbox permits local writes there and to the current provider's existing state directory: `~/.config/sentry` for the session database, `~/.posthog/api-cli` for the bundled client, or `~/Library/Preferences/cloudflare/config` so `cf` can persist automatic OAuth renewals. Raw replies are not printed. Look for `origin: "cli_session"` in JSON.
+
+When a provider tool is blocked, read `next_action` before changing credentials. A missing eligible executable, an untrusted resolved path (including a writable parent), and a version mismatch require different fixes. Session checks name the rejected executable, including `node` when required. Do not relax shared directory permissions or switch accounts to fix a tool selection error.
 
 ### `metrics` — scoped aggregate reads
 

@@ -11,12 +11,23 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[derive(Serialize)]
+struct BuildSummary {
+    scheme: String,
+    configuration: &'static str,
+    passed: bool,
+    xcodebuild_exit_code: Option<i32>,
+    warning_count: usize,
+    error_count: usize,
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct ResultFields {
     simulator_role: Role,
     bundle_id: Option<String>,
     app_path: Option<String>,
     build_disposition: Option<&'static str>,
+    build: Option<BuildSummary>,
     installed: bool,
     launched: bool,
     pid: Option<u32>,
@@ -111,6 +122,14 @@ pub(crate) fn launch(
         if let Some(path) = &built.log_path {
             report.artifact("build_log", Path::new(path));
         }
+        report.result.build = Some(BuildSummary {
+            scheme: rt.selected.scheme.clone(),
+            configuration: "Debug",
+            passed: compiled.is_ok(),
+            xcodebuild_exit_code: built.xcodebuild_exit_code,
+            warning_count: built.warning_count,
+            error_count: built.error_count,
+        });
         report.diagnostics = built.diagnostics;
         report.diagnostics_truncated = built.diagnostics_truncated;
         report.logs_truncated = built.log_truncated;
@@ -182,7 +201,7 @@ fn launch_pid(stdout: &[u8], bundle: &str) -> Option<u32> {
 fn reuse_error() -> Failed {
     Failed::new(
         "unverified_build",
-        "Run biner run without --no-build to create a compatible verified product receipt.",
+        "Use biner run alone to build and launch. A separate biner build or test invalidates the prior run receipt.",
     )
 }
 
@@ -204,7 +223,14 @@ fn effective_product(rt: &Runtime<'_>, cache: &Cache) -> Outcome<(PathBuf, Strin
             "-derivedDataPath",
         ])
         .arg(&cache.derived)
-        .args(["-showBuildSettings", "-json"]);
+        // The successful build just resolved this scheme's packages. Never
+        // update the dependency graph while locating that exact product.
+        .args([
+            "-showBuildSettings",
+            "-json",
+            "-skipPackageUpdates",
+            "-disableAutomaticPackageResolution",
+        ]);
     let rows: Vec<SettingsRow> = operation::json(
         &operation::capture(command, rt.deadline, 4 * 1024 * 1024)?,
         "build_settings_unverified",

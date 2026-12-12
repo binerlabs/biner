@@ -1611,6 +1611,8 @@ fn local_configs(
 ) {
     let mut state = State::Skipped;
     let mut mandatory = false;
+    let mut unknown =
+        "Base XCConfig path is missing, outside the project or not an .xcconfig file.";
     let rank = |s| match s {
         State::Fail => 4,
         State::Unknown => 3,
@@ -1634,6 +1636,7 @@ fn local_configs(
             continue;
         }
         let Some(text) = committed(&path) else {
+            unknown = "Cannot read the base XCConfig from Git HEAD. Check Git access and the committed non-secret base file. Uncommitted or ignored contents are not inspected.";
             update(State::Unknown);
             continue;
         };
@@ -1648,19 +1651,17 @@ fn local_configs(
                 continue;
             };
             mandatory |= !optional;
-            let Some((include, _)) = rest
+            let Some(include) = rest
                 .trim_start()
                 .strip_prefix('"')
                 .and_then(|s| s.split_once('"'))
+                .map(|(path, _)| Path::new(path))
+                .filter(|path| relative(path))
             else {
+                unknown = "Use a quoted, literal relative #include or #include? path in the committed base XCConfig.";
                 update(State::Unknown);
                 continue;
             };
-            let include = Path::new(include);
-            if !relative(include) {
-                update(State::Unknown);
-                continue;
-            }
             let parent = path.parent().expect("resolved base has parent");
             match secret(&parent.join(include)) {
                 Secret::Safe => (),
@@ -1682,7 +1683,7 @@ fn local_configs(
             State::Skipped => "No base XCConfig references declared.",
             State::Fail => "A mandatory local XCConfig include is missing or unsafe.",
             State::Warn => "An optional local XCConfig include is missing or unsafe.",
-            _ => "Base XCConfig or include syntax could not be verified.",
+            _ => unknown,
         },
     );
 }

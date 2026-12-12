@@ -41,6 +41,9 @@ pub(crate) struct Failed {
     pub message: String,
     #[serde(skip)]
     pub blocked: bool,
+    // Only sanitized, completed checks belong in a partial service observation.
+    #[serde(skip)]
+    pub partial_evidence: Option<Box<serde_json::Value>>,
 }
 
 impl Failed {
@@ -49,6 +52,7 @@ impl Failed {
             code,
             message: message.into(),
             blocked: false,
+            partial_evidence: None,
         }
     }
 

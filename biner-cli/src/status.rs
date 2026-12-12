@@ -13,22 +13,53 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Check {
+    /// Verify the declared RevenueCat catalog, not ASC, SDK credentials or purchases.
+    RevenuecatCatalog,
+    /// Check one App ID's container link with project ASC auth and ASC_WEB_APPLE_ID.
+    CloudkitAssociation,
+}
+
+impl Check {
+    fn label(self) -> &'static str {
+        match self {
+            Self::RevenuecatCatalog => "revenuecat-catalog",
+            Self::CloudkitAssociation => "cloudkit-association",
+        }
+    }
+
+    fn service(self) -> Service {
+        match self {
+            Self::RevenuecatCatalog => Service::RevenueCat,
+            Self::CloudkitAssociation => Service::CloudKit,
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
     common: Common,
     /// Include scoped fresh provider reads, without reconciliation or writes.
+    /// A pinned PostHog project needs project:read, not organization inventory access.
+    /// Check CloudKit evidence even when management access is blocked.
     #[arg(long)]
     auth: bool,
-    /// Use existing CLI sessions for scoped RevenueCat, Sentry, PostHog and Cloudflare reads only.
+    /// Use existing RevenueCat, Sentry, PostHog and Cloudflare sessions, or a specific --check.
     #[arg(long, requires = "auth")]
     cli_session: bool,
     /// Inspect only this integration.
     #[arg(long, value_enum)]
     service: Option<Service>,
+    /// Run only this scoped read via --auth --cli-session. A pass is not full setup readiness.
+    #[arg(long, value_enum, requires = "cli_session", conflicts_with = "service")]
+    check: Option<Check>,
 }
 #[derive(Default, Serialize)]
 struct Fields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<&'static str>,
     observations: Vec<Observation>,
     last_delivery: Option<Value>,
 }
@@ -231,12 +262,7 @@ pub(crate) fn observe(
     d: Deadline,
     cli_session: bool,
 ) -> Outcome<Discovery> {
-    if p.disabled(s) {
-        return Err(Failed::blocked(
-            "disabled",
-            "The integration is disabled. Reconcile app policy before requesting scoped reads.",
-        ));
-    }
+    require_enabled(p, s)?;
     match s {
         Service::Asc => apple(&mut Asc(Cli::verify_root(&p.root, d)?), p, d),
         Service::RevenueCat if cli_session => providers::revenuecat::session_status(p, d),
@@ -254,6 +280,16 @@ pub(crate) fn observe(
         _ => setup::inspect(p, s, d),
     }
 }
+fn require_enabled(p: &AutomationProject, s: Service) -> Outcome {
+    if p.disabled(s) {
+        return Err(Failed::blocked(
+            "disabled",
+            "The integration is disabled. Reconcile app policy before requesting scoped reads.",
+        ));
+    }
+    Ok(())
+}
+
 fn cache(host: &BuildHost, p: &AutomationProject) -> Option<PathBuf> {
     let base = build::existing_cache(&host.home, &p.root).ok()??;
     let project = base
@@ -267,17 +303,23 @@ pub(crate) fn run(args: Args) -> u8 {
         let host = plan::host()?;
         let p = config::automation(args.common.project.as_deref(), &host)?;
         r.project_path = Some(build::path_text(&p.root));
-        let base = cache(&host, &p);
+        r.result.check = args.check.map(Check::label);
+        let selected = args.check.map(Check::service).or(args.service);
+        let base = if args.check.is_none() {
+            cache(&host, &p)
+        } else {
+            None
+        };
         let mut failure: Option<Failed> = None;
-        if args.service.is_none_or(|s| s == Service::Asc)
+        if selected.is_none_or(|s| s == Service::Asc)
             && let Some(base) = &base
         {
             r.result.last_delivery = crate::ship::historical(&p, base, d)?;
         }
-        for s in Service::ALL.into_iter().filter(|s| {
-            args.service
-                .map_or_else(|| p.enabled(*s), |selected| selected == *s)
-        }) {
+        for s in Service::ALL
+            .into_iter()
+            .filter(|s| selected.map_or_else(|| p.enabled(*s), |selected| selected == *s))
+        {
             d.left()?;
             let mut row = Observation {
                 service: setup::name(s),
@@ -305,7 +347,7 @@ pub(crate) fn run(args: Args) -> u8 {
                             | Service::PostHog
                             | Service::Cloudflare
                     );
-                row.origin = if session {
+                row.origin = if session || args.check.is_some() {
                     "cli_session"
                 } else if s == Service::OpenAso {
                     "local_mcp"
@@ -314,7 +356,14 @@ pub(crate) fn run(args: Args) -> u8 {
                 };
                 row.freshness = "fresh";
                 row.evidence = Value::Null;
-                match observe(&host, &p, s, d, session) {
+                let observation = match args.check {
+                    Some(check) => require_enabled(&p, s).and_then(|()| match check {
+                        Check::RevenuecatCatalog => providers::revenuecat::session_catalog(&p, d),
+                        Check::CloudkitAssociation => providers::apple::cloudkit_association(&p, d),
+                    }),
+                    None => observe(&host, &p, s, d, session),
+                };
+                match observation {
                     Ok(observed) => {
                         row.evidence = observed.evidence;
                         row.status = if observed.blockers.is_empty() && observed.changes.is_empty()
@@ -332,9 +381,13 @@ pub(crate) fn run(args: Args) -> u8 {
                             row.reason.clone()
                         };
                     }
-                    Err(e) => {
+                    Err(mut e) => {
                         row.status = if e.blocked { "BLOCKED" } else { "FAIL" };
-                        row.freshness = "unavailable";
+                        if let Some(evidence) = e.partial_evidence.take() {
+                            row.evidence = *evidence;
+                        } else {
+                            row.freshness = "unavailable";
+                        }
                         row.reason = Some(e.code.into());
                         row.next_action = Some(e.message.clone());
                         if failure.as_ref().is_none_or(|old| old.blocked && !e.blocked) {
@@ -346,7 +399,7 @@ pub(crate) fn run(args: Args) -> u8 {
             }
             r.text.push(format!(
                 "{}: {} ({}) {}",
-                row.service,
+                r.result.check.unwrap_or(row.service),
                 row.status,
                 row.origin,
                 row.next_action.as_deref().unwrap_or_default()

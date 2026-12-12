@@ -172,10 +172,11 @@ enum Action {
         simulator: operation::Role,
     },
     /// Build, install and launch the intended iOS app on a pinned simulator.
+    /// No separate build needed. JSON result.build records compilation even if launch fails.
     Run {
         #[command(flatten)]
         common: operation::Common,
-        /// Reuse a verified product from a prior run; does not check source freshness.
+        /// Reuse a verified prior run, not a separate build. Does not check source freshness.
         #[arg(long)]
         no_build: bool,
         /// Pass a literal argument to the Debug app; repeat as --launch-arg=ARG (max 32).

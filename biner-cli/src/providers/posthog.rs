@@ -19,7 +19,7 @@ fn mismatch() -> Failed {
 fn invalid() -> Failed {
     Failed::new(
         "posthog_response_invalid",
-        "PostHog did not return a complete, consistent organization project inventory. Check permissions and repeat discovery.",
+        "PostHog returned incomplete or inconsistent project data. Check the selected region and read permissions.",
     )
 }
 
@@ -107,7 +107,17 @@ impl<'a> Target<'a> {
     }
 
     fn client(&self, d: Deadline) -> Outcome<impl FnMut(&str, Option<&Value>) -> Outcome<Value>> {
-        let token = env::var("POSTHOG_PERSONAL_API_KEY").ok().filter(|s| s.starts_with("phx_") && s.len() > 4 && s.bytes().all(|b| b.is_ascii_graphic())).ok_or_else(|| Failed::blocked("posthog_credentials_missing", "Provide POSTHOG_PERSONAL_API_KEY with organization:read and project:read in the selected region. The SDK token cannot authenticate this operation."))?;
+        let token = env::var("POSTHOG_PERSONAL_API_KEY")
+            .ok()
+            .filter(|s| s.starts_with("phx_") && s.len() > 4 && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(|| {
+                let message = if self.id.is_some() {
+                    "Use POSTHOG_PERSONAL_API_KEY with project:read for the pinned project. For identity only, use status --service posthog --auth --cli-session."
+                } else {
+                    "Bind a verified app.posthog_project_id for a project-scoped read, or provide POSTHOG_PERSONAL_API_KEY with organization:read and project:read for discovery."
+                };
+                Failed::blocked("posthog_credentials_missing", message)
+            })?;
         Ok(move |path: &str, body: Option<&Value>| http(self.host, path, &token, body, d))
     }
 }
@@ -127,17 +137,37 @@ fn project_id(project: &Value, org: &str) -> Outcome<u64> {
 
 fn verify(project: &Value, target: &Target<'_>, expected_id: u64) -> Outcome<()> {
     if project_id(project, target.org)? != expected_id
-        || target.name.is_some_and(|n| project["name"] != n)
+        || (target.id.is_some() && project["api_host"] != target.ingest)
         || project["is_demo"] != false
         || project["is_pending_deletion"] != false
     {
         return Err(mismatch());
     }
+    if target.name.is_some_and(|n| project["name"] != n) {
+        return Err(Failed::blocked(
+            "posthog_target_mismatch",
+            "Verify setup.posthog_project_name against the approved PostHog project name, including case. Do not rename or adopt a project automatically.",
+        ));
+    }
     Ok(())
 }
 
 fn detail(target: &Target<'_>, id: u64, call: &mut Call<'_>) -> Outcome<Value> {
-    let project = call(&format!("{}{id}/", target.projects()), None)?;
+    // Project-scoped keys cannot read organization routes, even for the same ID.
+    let project = if target.id.is_some() {
+        call(&format!("/api/projects/{id}/"), None).map_err(|e| {
+            if e.code == "provider_access_denied" {
+                Failed::blocked(
+                    e.code,
+                    "Check the PostHog region, app.posthog_project_id and project:read access to that project. Denial does not prove absence.",
+                )
+            } else {
+                e
+            }
+        })?
+    } else {
+        call(&format!("{}{id}/", target.projects()), None)?
+    };
     verify(&project, target, id)?;
     Ok(project)
 }
@@ -256,18 +286,24 @@ fn discover(
     call: &mut Call<'_>,
     sdk: impl FnOnce(&str, &str) -> bool,
 ) -> Outcome<Discovery> {
-    let org = call(&format!("/api/organizations/{}/", target.org), None)?;
-    if org["id"] != target.org || org["is_active"] != true || org["is_pending_deletion"] != false {
-        return Err(mismatch());
-    }
     let mut discovery = Discovery {
-        evidence: json!({"host":target.host,"org":target.org,"project_id":null,"bound":false,"sdk_verified":false}),
+        evidence: json!({
+            "host":target.host,"org":target.org,"project_id":null,"bound":false,"sdk_verified":false,
+            "read_scope": if target.id.is_some() { "project" } else { "organization" }
+        }),
         ..Default::default()
     };
     let id = if let Some(id) = target.id {
         id
     } else {
         let name = target.name.ok_or_else(mismatch)?;
+        let org = call(&format!("/api/organizations/{}/", target.org), None)?;
+        if org["id"] != target.org
+            || org["is_active"] != true
+            || org["is_pending_deletion"] != false
+        {
+            return Err(mismatch());
+        }
         let inv = inventory(target, name, call)?;
         let Some(id) = inv.candidate else {
             let limit = capacity(&org, &inv)?;
@@ -378,14 +414,6 @@ pub(crate) fn query(p: &AutomationProject, body: &Value, d: Deadline) -> Outcome
     aggregate(&target, body, &mut client)
 }
 
-fn verify_cli_project(project: &Value, target: &Target<'_>, id: u64) -> Outcome {
-    verify(project, target, id)?;
-    if project["api_host"] != target.ingest {
-        return Err(mismatch());
-    }
-    Ok(())
-}
-
 // The CLI's project-get response includes secrets. Check it here and return
 // only the pinned ID, never the project, even to the status reporter.
 fn project_cli(target: &Target<'_>, root: &Path, d: Deadline) -> Outcome<(Session, String)> {
@@ -406,7 +434,7 @@ fn project_cli(target: &Target<'_>, root: &Path, d: Deadline) -> Outcome<(Sessio
         "project-get",
         &format!(r#"{{"id":{id}}}"#),
     ])?;
-    verify_cli_project(&project, target, id)?;
+    verify(&project, target, id)?;
     Ok((cli, pin))
 }
 
@@ -540,7 +568,7 @@ mod tests {
 
     // Sanitized projects API list/detail and OrganizationSerializer shapes.
     fn row() -> Value {
-        json!({"id":42,"project_id":42,"name":"Reader","organization":ORG,"is_demo":false,"is_pending_deletion":false,"api_token":"phc_private_sentinel"})
+        json!({"id":42,"project_id":42,"name":"Reader","organization":ORG,"is_demo":false,"is_pending_deletion":false,"api_host":"https://eu.i.posthog.com","api_token":"phc_private_sentinel"})
     }
 
     fn get(path: &str, post: Option<&Value>, exists: bool) -> Outcome<Value> {
@@ -564,7 +592,7 @@ mod tests {
 
     #[test]
     fn exact_create_reconciles_without_adoption_or_sdk_token_disclosure() {
-        let mut target = target();
+        let target = target();
         let action = discover(&target, &mut |p, b| get(p, b, false), |_, _| false)
             .unwrap()
             .changes
@@ -598,19 +626,68 @@ mod tests {
                 .code,
             "stale_plan"
         );
+    }
+
+    #[test]
+    fn pinned_project_needs_one_scoped_read_and_separate_sdk_evidence() {
+        let mut target = target();
         target.id = Some(42);
-        let bound = discover(&target, &mut |p, b| get(p, b, true), |key, host| {
-            key == "phc_private_sentinel" && host == "https://eu.i.posthog.com"
-        })
-        .unwrap();
-        assert!(bound.blockers.is_empty() && bound.changes.is_empty());
-        assert!(
-            !serde_json::to_string(&bound)
-                .unwrap()
-                .contains("private_sentinel")
-        );
-        let missing = discover(&target, &mut |p, b| get(p, b, true), |_, _| false).unwrap();
-        assert!(missing.evidence["bound"] == true && !missing.blockers.is_empty());
+        for linked in [true, false] {
+            let mut reads = 0;
+            let found = discover(
+                &target,
+                &mut |path, body| {
+                    assert!(body.is_none());
+                    assert_eq!(path, "/api/projects/42/");
+                    reads += 1;
+                    Ok(row())
+                },
+                |key, host| {
+                    linked && key == "phc_private_sentinel" && host == "https://eu.i.posthog.com"
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, 1);
+            assert!(found.changes.is_empty());
+            assert_eq!(found.evidence["read_scope"], "project");
+            assert_eq!(found.evidence["org"], ORG);
+            assert_eq!(found.evidence["project_id"], "42");
+            assert_eq!(found.evidence["bound"], true);
+            assert_eq!(found.evidence["sdk_verified"], linked);
+            assert_eq!(found.blockers.is_empty(), linked);
+            assert!(
+                !serde_json::to_string(&found)
+                    .unwrap()
+                    .contains("private_sentinel")
+            );
+        }
+    }
+
+    #[test]
+    fn denial_never_switches_scope_or_plans_a_replacement() {
+        for (id, expected) in [(Some(42), "/api/projects/42/"), (None, DETAIL)] {
+            let mut target = target();
+            target.id = id;
+            let mut calls = 0;
+            let error = discover(
+                &target,
+                &mut |path, body| {
+                    assert!(body.is_none());
+                    assert_eq!(path, expected);
+                    calls += 1;
+                    Err(Failed::blocked("provider_access_denied", "Denied"))
+                },
+                |_, _| panic!("No verified project"),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert!(error.blocked);
+            assert_eq!(error.code, "provider_access_denied");
+            if id.is_some() {
+                assert!(error.message.contains("project:read"));
+            }
+        }
     }
 
     #[test]
@@ -686,8 +763,7 @@ mod tests {
         let mut target = target();
         target.id = Some(42);
         let mut project = row();
-        project["api_host"] = json!(target.ingest);
-        verify_cli_project(&project, &target, 42).unwrap();
+        verify(&project, &target, 42).unwrap();
         for (field, other) in [
             ("api_host", json!("https://us.i.posthog.com")),
             ("organization", json!("foreign")),
@@ -699,12 +775,12 @@ mod tests {
         ] {
             let mut wrong = project.clone();
             wrong[field] = other;
-            let failure = verify_cli_project(&wrong, &target, 42).unwrap_err();
+            let failure = verify(&wrong, &target, 42).unwrap_err();
             assert!(!failure.message.contains("private_sentinel"));
         }
         project["id"] = json!(43);
         project["project_id"] = json!(43);
-        assert!(verify_cli_project(&project, &target, 42).is_err());
+        assert!(verify(&project, &target, 42).is_err());
     }
 
     #[test]
@@ -776,12 +852,14 @@ mod tests {
                 assert_eq!(sent, &body);
                 Ok(json!({"results":[[0]]}))
             } else {
-                get(path, b, true)
+                assert_eq!(path, "/api/projects/42/");
+                Ok(row())
             }
         })
         .unwrap();
         assert_eq!(r["results"][0][0], 0);
         for field in [
+            "api_host",
             "organization",
             "project_id",
             "id",
@@ -790,7 +868,9 @@ mod tests {
             "name",
         ] {
             let failed = aggregate(&target, &body, &mut |path, b| {
-                let mut project = get(path, b, true)?;
+                assert_eq!(path, "/api/projects/42/");
+                assert!(b.is_none());
+                let mut project = row();
                 project[field] = Value::Null;
                 Ok(project)
             });
