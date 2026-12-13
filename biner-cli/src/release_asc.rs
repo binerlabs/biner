@@ -7,6 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -355,6 +356,19 @@ pub(crate) struct Draft {
     pub version: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReviewItem {
+    pub id: String,
+    pub version: Option<String>,
+    ready_iap_version: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Readiness<'a> {
+    AttachOnly,
+    Submit(&'a [ReviewItem]),
+}
+
 #[derive(Deserialize)]
 struct Linked {
     #[serde(rename = "type")]
@@ -379,6 +393,15 @@ impl Resource {
         } else {
             Err(contract())
         }
+    }
+
+    fn review_relation(&self, field: &str, kind: &str) -> Outcome<Option<&str>> {
+        // ASC can represent an empty to-one review relationship with both fields blank.
+        let data = &self.relationships[field]["data"];
+        if data["type"] == "" && data["id"] == "" {
+            return Ok(None);
+        }
+        self.relation(field, kind)
     }
 
     fn relation(&self, field: &str, kind: &str) -> Outcome<Option<&str>> {
@@ -794,7 +817,7 @@ impl<T: Transport> Asc<T> {
         version: &Version,
         identity: &Identity,
         ipa: &Path,
-        attach_only: bool,
+        scope: Readiness<'_>,
         d: Deadline,
     ) -> Outcome<Vec<String>> {
         let args = [
@@ -826,6 +849,7 @@ impl<T: Transport> Asc<T> {
         let checks = validation.checks.unwrap_or_default();
         let mut codes = Vec::new();
         let mut ready_iaps: Option<Vec<Resource>> = None;
+        let mut staged_iaps = None;
         let mut errors = 0;
         let mut warnings = 0;
         for check in checks {
@@ -841,13 +865,21 @@ impl<T: Transport> Asc<T> {
             {
                 continue;
             }
-            // A ready IAP can wait for submission; verify it under this app before attaching.
-            if attach_only && let Some(id) = check.iap_status_warning_id() {
-                let ready = match &ready_iaps {
-                    Some(ready) => ready,
-                    None => ready_iaps.insert(
-                        self.parse::<Data<Vec<Resource>>>(
-                            false,
+            if let Some(id) = check.iap_status_warning_id() {
+                let review_ready = match scope {
+                    Readiness::AttachOnly => true,
+                    Readiness::Submit(items) => {
+                        let staged = match &staged_iaps {
+                            Some(staged) => staged,
+                            None => staged_iaps.insert(self.staged_ready_iaps(items, d)?),
+                        };
+                        staged.contains(id)
+                    }
+                };
+                if review_ready {
+                    let ready = match &ready_iaps {
+                        Some(ready) => ready,
+                        None => ready_iaps.insert(self.list(
                             &[
                                 "iap",
                                 "list",
@@ -858,15 +890,14 @@ impl<T: Transport> Asc<T> {
                                 "--paginate",
                             ],
                             d,
-                        )?
-                        .data,
-                    ),
-                };
-                if ready.iter().any(|item| {
-                    item.id("inAppPurchases").ok() == Some(id)
-                        && item.attributes["state"] == "READY_TO_SUBMIT"
-                }) {
-                    continue;
+                        )?),
+                    };
+                    if ready.iter().any(|item| {
+                        item.id("inAppPurchases").ok() == Some(id)
+                            && item.attributes["state"] == "READY_TO_SUBMIT"
+                    }) {
+                        continue;
+                    }
                 }
             }
             if !identifier(&check.id) {
@@ -966,14 +997,14 @@ impl<T: Transport> Asc<T> {
                 Ok(Draft {
                     id: row.id("reviewSubmissions")?.into(),
                     version: row
-                        .relation("appStoreVersionForReview", "appStoreVersions")?
+                        .review_relation("appStoreVersionForReview", "appStoreVersions")?
                         .map(str::to_owned),
                 })
             })
             .collect()
     }
 
-    pub fn items(&mut self, draft: &str, d: Deadline) -> Outcome<Vec<(String, Option<String>)>> {
+    pub fn items(&mut self, draft: &str, d: Deadline) -> Outcome<Vec<ReviewItem>> {
         let rows = self.list(
             &[
                 "review",
@@ -982,20 +1013,66 @@ impl<T: Transport> Asc<T> {
                 "--submission",
                 draft,
                 "--include",
-                "appStoreVersion",
+                "appStoreVersion,inAppPurchaseVersion",
                 "--paginate",
             ],
             d,
         )?;
-        rows.iter()
+        let mut items = rows
+            .iter()
             .map(|row| {
-                Ok((
-                    row.id("reviewSubmissionItems")?.into(),
-                    row.relation("appStoreVersion", "appStoreVersions")?
+                let version = row.review_relation("appStoreVersion", "appStoreVersions")?;
+                let iap = row.review_relation("inAppPurchaseVersion", "inAppPurchaseVersions")?;
+                if version.is_some() && iap.is_some() {
+                    return Err(contract());
+                }
+                Ok(ReviewItem {
+                    id: row.id("reviewSubmissionItems")?.into(),
+                    version: version.map(str::to_owned),
+                    ready_iap_version: iap
+                        .filter(|_| row.attributes["state"] == "READY_FOR_REVIEW")
                         .map(str::to_owned),
-                ))
+                })
             })
-            .collect()
+            .collect::<Outcome<Vec<_>>>()?;
+        items.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(items)
+    }
+
+    fn staged_ready_iaps(
+        &mut self,
+        items: &[ReviewItem],
+        d: Deadline,
+    ) -> Outcome<BTreeSet<String>> {
+        let mut parents = BTreeSet::new();
+        for id in items
+            .iter()
+            .filter_map(|item| item.ready_iap_version.as_deref())
+        {
+            let version: Data<Resource> = self.parse(
+                false,
+                &[
+                    "iap",
+                    "versions",
+                    "view",
+                    "--version-id",
+                    id,
+                    "--include",
+                    "inAppPurchase",
+                ],
+                d,
+            )?;
+            let row = version.data;
+            if !version.errors.is_null() || row.id("inAppPurchaseVersions")? != id {
+                return Err(contract());
+            }
+            if row.attributes["state"] == "READY_FOR_REVIEW"
+                && let Some(parent) = row.relation("inAppPurchase", "inAppPurchases")?
+            {
+                parents.insert(parent.to_owned());
+            }
+        }
+        Ok(parents)
     }
 
     pub fn create_draft(&mut self, app: &str, d: Deadline) -> Outcome<String> {

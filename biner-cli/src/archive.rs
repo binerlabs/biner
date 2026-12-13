@@ -12,7 +12,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs::{OpenOptions, Permissions},
+    collections::BTreeMap,
+    fs::{self, OpenOptions, Permissions},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -650,6 +651,19 @@ pub(crate) fn export_ipa<T: Serialize + Default>(
     report: &mut Report<T>,
 ) -> Outcome<Ipa> {
     let export = private_attempt(attempt, "export-")?.keep();
+    let signing = if receipt.archive_signing == Signing::Distribution {
+        let properties = archive_properties(&archive.join("Info.plist"), ctx.deadline)?;
+        let (app, _) =
+            archive_payload(archive, &properties, &receipt.identity, &ctx.selected.team)?;
+        Some(export_signing(
+            ctx,
+            &export,
+            &app,
+            &receipt.identity.bundle_id,
+        )?)
+    } else {
+        None
+    };
     let opts = export.join("ExportOptions.plist");
     let mut file = OpenOptions::new()
         .write(true)
@@ -657,7 +671,11 @@ pub(crate) fn export_ipa<T: Serialize + Default>(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&opts)?;
-    write!(file, "{}", export_options(&ctx.selected.team))?;
+    write!(
+        file,
+        "{}",
+        export_options(&ctx.selected.team, signing.as_ref())
+    )?;
     file.sync_all()?;
     let output = export.join("output");
     let mut xcode = ctx.xcode.export_command(&ctx.host.home);
@@ -686,8 +704,111 @@ pub(crate) fn export_ipa<T: Serialize + Default>(
     Ok(ipa)
 }
 
-fn export_options(team: &str) -> String {
-    format!(
+struct ExportSigning {
+    certificate: String,
+    profiles: BTreeMap<String, String>,
+}
+
+fn export_signing(
+    ctx: &Context<'_>,
+    stage: &Path,
+    app: &Path,
+    bundle: &str,
+) -> Outcome<ExportSigning> {
+    let mut display = Command::new("/usr/bin/codesign");
+    display
+        .env_clear()
+        .current_dir(stage)
+        .args(["--display", "--extract-certificates", "--"])
+        .arg(app);
+    if !operation::capture(display, ctx.deadline, 0)?
+        .status
+        .success()
+    {
+        return Err(check_signing());
+    }
+    let leaf = stage.join("codesign0");
+    operation::owned_path(stage, &leaf, false).map_err(|_| check_signing())?;
+    let mut digest = Command::new("/usr/bin/shasum");
+    digest
+        .env_clear()
+        .current_dir(process::EMPTY)
+        .args(["-a", "1", "--"])
+        .arg(leaf);
+    let output = operation::capture(digest, ctx.deadline, 2048)?;
+    let certificate = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|line| line.split_ascii_whitespace().next())
+        .filter(|hash| {
+            output.status.success()
+                && !output.truncated
+                && hash.len() == 40
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(check_signing)?
+        .to_owned();
+
+    let mut profiles = BTreeMap::new();
+    let mut bundles = vec![(app.to_path_buf(), bundle.to_owned())];
+    while let Some((path, bundle)) = bundles.pop() {
+        let plist = stage.join(format!("profile-{}.plist", profiles.len()));
+        verify_distribution_profile(ctx, stage, &path, &bundle, &plist)?;
+        let uuid = profile_field(&plist, "UUID", ctx.deadline)?
+            .filter(|uuid| {
+                uuid.len() == 36
+                    && uuid.bytes().enumerate().all(|(i, byte)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            byte == b'-'
+                        } else {
+                            byte.is_ascii_hexdigit()
+                        }
+                    })
+            })
+            .ok_or_else(check_signing)?;
+        if profiles.insert(bundle, uuid).is_some() {
+            return Err(check_signing());
+        }
+        for directory in ["PlugIns", "Extensions", "Watch", "AppClips"] {
+            let directory = path.join(directory);
+            if let Err(error) = directory.symlink_metadata()
+                && error.kind() == io::ErrorKind::NotFound
+            {
+                continue;
+            }
+            operation::owned_path(&path, &directory, true).map_err(|_| check_signing())?;
+            for entry in fs::read_dir(directory)? {
+                let child = entry?.path();
+                if !matches!(
+                    child.extension().and_then(|e| e.to_str()),
+                    Some("app" | "appex")
+                ) {
+                    continue;
+                }
+                operation::owned_path(&path, &child, true).map_err(|_| check_signing())?;
+                let info = child.join("Info.plist");
+                operation::owned_path(&child, &info, false).map_err(|_| check_signing())?;
+                let id = profile_field(&info, "CFBundleIdentifier", ctx.deadline)?
+                    .filter(|id| {
+                        id.contains('.')
+                            && id.split('.').all(|part| {
+                                !part.is_empty()
+                                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            })
+                    })
+                    .ok_or_else(check_signing)?;
+                bundles.push((child, id));
+            }
+        }
+    }
+    Ok(ExportSigning {
+        certificate,
+        profiles,
+    })
+}
+
+fn export_options(team: &str, signing: Option<&ExportSigning>) -> String {
+    use std::fmt::Write as _;
+    let mut options = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -695,8 +816,24 @@ fn export_options(team: &str) -> String {
 <key>destination</key><string>export</string>
 <key>teamID</key><string>{team}</string>
 <key>manageAppVersionAndBuildNumber</key><false/>
-</dict></plist>"#
-    )
+"#
+    );
+    if let Some(signing) = signing {
+        writeln!(options, "<key>signingStyle</key><string>manual</string>").unwrap();
+        writeln!(
+            options,
+            "<key>signingCertificate</key><string>{}</string>",
+            signing.certificate
+        )
+        .unwrap();
+        writeln!(options, "<key>provisioningProfiles</key><dict>").unwrap();
+        for (bundle, profile) in &signing.profiles {
+            writeln!(options, "<key>{bundle}</key><string>{profile}</string>").unwrap();
+        }
+        writeln!(options, "</dict>").unwrap();
+    }
+    options.push_str("</dict></plist>");
+    options
 }
 
 pub(crate) fn verify_ipa(
@@ -712,27 +849,41 @@ pub(crate) fn verify_ipa(
     if class != Signing::Distribution {
         return Err(check_signing());
     }
+    verify_distribution_profile(
+        ctx,
+        stage.path(),
+        &app,
+        &expected.bundle_id,
+        &stage.path().join("profile.plist"),
+    )?;
+    archive_fs::digest_file(ipa, ctx.deadline)
+}
+
+fn verify_distribution_profile(
+    ctx: &Context<'_>,
+    stage: &Path,
+    app: &Path,
+    bundle: &str,
+    output: &Path,
+) -> Outcome {
     let profile = app.join("embedded.mobileprovision");
-    operation::owned_path(&app, &profile, false).map_err(|_| check_signing())?;
-    let output = stage.path().join("profile.plist");
+    operation::owned_path(app, &profile, false).map_err(|_| check_signing())?;
     let mut cms = Command::new("/usr/bin/security");
     cms.env_clear()
         .current_dir(process::EMPTY)
         .args(["cms", "-D", "-i"])
         .arg(profile)
         .arg("-o")
-        .arg(&output);
+        .arg(output);
     if !operation::capture(cms, ctx.deadline, 0)?.status.success() {
         return Err(check_signing());
     }
-    operation::owned_path(stage.path(), &output, false).map_err(|_| check_signing())?;
-    let value = |key| profile_field(&output, key, ctx.deadline);
+    operation::owned_path(stage, output, false).map_err(|_| check_signing())?;
+    let value = |key| profile_field(output, key, ctx.deadline);
     if value("TeamIdentifier.0")?.as_deref() != Some(ctx.selected.team.as_str())
         || value("TeamIdentifier.1")?.is_some()
-        || !value("Entitlements.application-identifier")?.is_some_and(|v| {
-            v.split_once('.')
-                .is_some_and(|(_, b)| b == expected.bundle_id)
-        })
+        || !value("Entitlements.application-identifier")?
+            .is_some_and(|v| v.split_once('.').is_some_and(|(_, id)| id == bundle))
         || value("Entitlements.get-task-allow")?
             .as_deref()
             .is_some_and(|v| v != "false")
@@ -744,7 +895,7 @@ pub(crate) fn verify_ipa(
     {
         return Err(check_signing());
     }
-    archive_fs::digest_file(ipa, ctx.deadline)
+    Ok(())
 }
 
 fn profile_active(date: &str) -> bool {
@@ -868,9 +1019,35 @@ mod tests {
             altered["buildSettings"][key] = json!(value);
             assert!(check(json!([altered])).is_err(), "accepted {key}");
         }
-        let options = export_options(&selection.team);
+        let options = export_options(&selection.team, None);
         assert!(options.contains("<key>destination</key><string>export</string>"));
         assert!(!options.contains("upload") && !options.contains("provisioning"));
+
+        let signing = ExportSigning {
+            certificate: "0123456789abcdef0123456789abcdef01234567".into(),
+            profiles: BTreeMap::from([
+                (
+                    selection.bundle_id.clone(),
+                    "12345678-1234-1234-1234-1234567890ab".into(),
+                ),
+                (
+                    "test.example.app.widget".into(),
+                    "23456789-1234-1234-1234-1234567890ab".into(),
+                ),
+            ]),
+        };
+        let options = export_options(&selection.team, Some(&signing));
+        assert!(options.contains("<key>destination</key><string>export</string>"));
+        assert!(options.contains("<key>manageAppVersionAndBuildNumber</key><false/>"));
+        assert!(options.contains("<key>signingStyle</key><string>manual</string>"));
+        assert!(options.contains(&format!(
+            "<key>signingCertificate</key><string>{}</string>",
+            signing.certificate
+        )));
+        for (id, profile) in signing.profiles {
+            assert!(options.contains(&format!("<key>{id}</key><string>{profile}</string>")));
+        }
+        assert!(!options.contains("upload"));
     }
 
     #[cfg(target_os = "macos")]

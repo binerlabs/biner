@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.12.3
+# Biner Labs CLI 0.12.5
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.12.3. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.12.5. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -325,7 +325,9 @@ Write actions require the app's owner-only scoped `.asc/config.json` and ASC CLI
 
 The version-level lock serializes Biner writes. Local intent records and fresh remote reads prevent blind retries and prevent accepting a same-number build without upload provenance. Check ASC before recovery from an uncertain mutation; Biner will not clear an ambiguous intent or submit a different build. A normal resume uses the same archive, QA evidence and authorization flags. `PROCESSING` is not an attached build, `SUBMITTED`/`IN_REVIEW` is not approval, and `DISTRIBUTING` is not public availability. Apple can publish an automatic or scheduled version according to its existing settings after approval; Biner does not change those settings. An independently running ASC client or the web UI is outside Biner's lock, so avoid concurrent edits to the same version.
 
-For upload and attachment only, an IAP state warning is non-blocking when a fresh read confirms the exact item is `READY_TO_SUBMIT` under the selected app. Other readiness findings still block. Submission keeps the full readiness and review-item checks.
+With a distribution-signed archive, export uses the archived signing certificate and bundled App Store provisioning profile UUIDs. Keep those profiles and the matching signing identity installed locally. Biner does not create or update provisioning during export and still verifies the exported IPA before upload.
+
+A `READY_TO_SUBMIT` IAP state warning is non-blocking for upload and attachment only when a fresh read confirms that exact purchase under the selected app. Submission also requires the exact app version in the selected draft and a separately approved review item for a version of that same purchase; both the IAP review item and its purchase version must be `READY_FOR_REVIEW`. Biner rechecks draft membership before submitting. Other readiness findings still block.
 
 For app workflow integration: use `run`, `test`, `logs` and `screenshot` for local QA; record only observed results. Use `archive` and a local `release` plan for a proposed delivery, then add only the flags authorized for that artifact and version.
 

@@ -10,6 +10,9 @@ const BUILD: &str = "build-1";
 const TEAM: &str = "TESTTEAM01";
 const BUNDLE: &str = "test.example.app";
 const DRAFT: &str = "draft-1";
+const IAP: &str = "iap-1";
+const IAP_VERSION: &str = "iap-version-1";
+const IAP_ITEM: &str = "iap-review-item-1";
 
 fn identity() -> Identity {
     Identity {
@@ -41,6 +44,14 @@ fn proof(archive_sha256: String) -> QaEvidence {
     }
 }
 
+struct StagedIap {
+    parent: Option<&'static str>,
+    version_state: &'static str,
+    item_state: &'static str,
+    disappear_after_lookup: bool,
+    hidden: bool,
+}
+
 struct Fake {
     mutations: Vec<&'static str>,
     mode: &'static str,
@@ -57,6 +68,7 @@ struct Fake {
     missing_metadata: bool,
     iap_status_warning: bool,
     ready_iap_id: Option<&'static str>,
+    staged_iap: Option<StagedIap>,
     malformed: bool,
     cancel_upload: bool,
     cancel_submit: bool,
@@ -82,6 +94,7 @@ impl Default for Fake {
             missing_metadata: false,
             iap_status_warning: false,
             ready_iap_id: None,
+            staged_iap: None,
             malformed: false,
             cancel_upload: false,
             cancel_submit: false,
@@ -216,7 +229,7 @@ impl Transport for Fake {
                         "id":"iap.review_readiness.needs_attention",
                         "severity":"warning",
                         "resourceType":"inAppPurchaseV2",
-                        "resourceId":"iap-1",
+                        "resourceId":IAP,
                         "field":"state",
                     }));
                 }
@@ -238,6 +251,23 @@ impl Transport for Fake {
                 json!({"data":self.ready_iap_id.iter().map(|id| {
                     json!({"type":"inAppPurchases","id":id,"attributes":{"state":"READY_TO_SUBMIT"}})
                 }).collect::<Vec<_>>()})
+            }
+            [
+                "iap",
+                "versions",
+                "view",
+                "--version-id",
+                IAP_VERSION,
+                "--include",
+                "inAppPurchase",
+            ] => {
+                let iap = self.staged_iap.as_mut().expect("staged version");
+                iap.hidden = iap.disappear_after_lookup;
+                json!({"data":{
+                    "type":"inAppPurchaseVersions","id":IAP_VERSION,
+                    "attributes":{"state":iap.version_state},
+                    "relationships":{"inAppPurchase":{"data":iap.parent.map(|id| linked("inAppPurchases",id))}}
+                }})
             }
             [
                 "builds",
@@ -281,7 +311,12 @@ impl Transport for Fake {
             }
             ["review", "submissions-list", "--app", APP, ..] => {
                 if self.draft {
-                    json!({"data":[{"type":"reviewSubmissions","id":DRAFT,"attributes":{"platform":"IOS","state":"READY_FOR_REVIEW"},"relationships":{"app":app_link,"appStoreVersionForReview":{"data":self.item.then(|| linked("appStoreVersions",VERSION))}}}]})
+                    let version = if self.item {
+                        linked("appStoreVersions", VERSION)
+                    } else {
+                        linked("", "")
+                    };
+                    json!({"data":[{"type":"reviewSubmissions","id":DRAFT,"attributes":{"platform":"IOS","state":"READY_FOR_REVIEW"},"relationships":{"app":app_link,"appStoreVersionForReview":{"data":version}}}]})
                 } else {
                     json!({"data":[]})
                 }
@@ -299,10 +334,33 @@ impl Transport for Fake {
                 self.draft = true;
                 json!({"data":linked("reviewSubmissions",DRAFT)})
             }
-            ["review", "items", "list", "--submission", DRAFT, ..] => {
+            [
+                "review",
+                "items",
+                "list",
+                "--submission",
+                DRAFT,
+                "--include",
+                "appStoreVersion,inAppPurchaseVersion",
+                "--paginate",
+            ] => {
                 let mut data = Vec::new();
                 if self.item {
-                    data.push(json!({"type":"reviewSubmissionItems","id":"item-1","relationships":{"appStoreVersion":{"data":linked("appStoreVersions",VERSION)}}}));
+                    data.push(
+                        json!({"type":"reviewSubmissionItems","id":"item-1","relationships":{
+                            "appStoreVersion":{"data":linked("appStoreVersions",VERSION)},
+                            "inAppPurchaseVersion":{"data":linked("","")}
+                        }}),
+                    );
+                }
+                if let Some(iap) = self.staged_iap.as_ref().filter(|iap| !iap.hidden) {
+                    data.push(json!({"type":"reviewSubmissionItems","id":IAP_ITEM,
+                        "attributes":{"state":iap.item_state},
+                        "relationships":{
+                            "appStoreVersion":{"data":linked("","")},
+                            "inAppPurchaseVersion":{"data":linked("inAppPurchaseVersions",IAP_VERSION)}
+                        }
+                    }));
                 }
                 if self.unrelated_review_item {
                     data.push(linked("reviewSubmissionItems", "foreign-item"));
@@ -451,6 +509,25 @@ impl Fixture {
         self.deliver(mode, Some(&approval), report)
     }
 
+    fn with_staged_iap() -> Self {
+        let mut f = Self::new();
+        f.drive(Mode::Attach).0.unwrap();
+        f.asc.0.draft = true;
+        f.asc.0.item = true;
+        f.asc.0.iap_status_warning = true;
+        f.asc.0.ready_iap_id = Some(IAP);
+        f.asc.0.staged_iap = Some(StagedIap {
+            parent: Some(IAP),
+            version_state: "READY_FOR_REVIEW",
+            item_state: "READY_FOR_REVIEW",
+            disappear_after_lookup: false,
+            hidden: false,
+        });
+        f.qa.approved_existing_review_item_ids
+            .insert(IAP_ITEM.into());
+        f
+    }
+
     fn drive(&mut self, mode: Mode) -> (Outcome, &'static str) {
         let mut report = Report::new("release");
         let outcome = self.deliver(mode, None, &mut report);
@@ -545,7 +622,7 @@ fn ready_iap_waits_for_submission_without_blocking_attach_only() {
     assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
     assert!(f.asc.0.mutations.is_empty());
 
-    f.asc.0.ready_iap_id = Some("iap-1");
+    f.asc.0.ready_iap_id = Some(IAP);
     f.asc.0.missing_metadata = true;
     assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
     assert!(f.asc.0.mutations.is_empty());
@@ -557,6 +634,61 @@ fn ready_iap_waits_for_submission_without_blocking_attach_only() {
     assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
 
     assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+}
+
+#[test]
+fn submits_the_approved_draft_when_the_ready_iap_warning_matches_its_staged_version() {
+    let mut f = Fixture::with_staged_iap();
+    let (result, stage) = f.drive(Mode::Submit);
+    result.unwrap();
+    assert_eq!(stage, "SUBMITTED");
+    assert!(f.drive(Mode::Submit).0.is_ok());
+    assert_eq!(f.asc.0.mutations, ["upload", "attach", "submit"]);
+}
+
+#[test]
+fn staged_iap_does_not_relax_approval_membership_or_other_readiness_checks() {
+    let mut f = Fixture::with_staged_iap();
+    f.qa.approved_existing_review_item_ids.clear();
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_review_items_conflict");
+    f.qa.approved_existing_review_item_ids
+        .insert(IAP_ITEM.into());
+
+    f.asc.0.item = false;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    f.asc.0.item = true;
+    f.asc.0.ready_iap_id = Some("other-app-purchase");
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    f.asc.0.ready_iap_id = Some(IAP);
+
+    for (parent, version_state, item_state) in [
+        (None, "READY_FOR_REVIEW", "READY_FOR_REVIEW"),
+        (
+            Some("different-purchase"),
+            "READY_FOR_REVIEW",
+            "READY_FOR_REVIEW",
+        ),
+        (Some(IAP), "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW"),
+        (Some(IAP), "READY_FOR_REVIEW", "REJECTED"),
+    ] {
+        let iap = f.asc.0.staged_iap.as_mut().unwrap();
+        iap.parent = parent;
+        iap.version_state = version_state;
+        iap.item_state = item_state;
+        assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    }
+    f.asc.0.staged_iap.as_mut().unwrap().item_state = "READY_FOR_REVIEW";
+    f.asc.0.missing_metadata = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+}
+
+#[test]
+fn review_membership_drift_after_iap_validation_blocks_submission() {
+    let mut f = Fixture::with_staged_iap();
+    f.asc.0.staged_iap.as_mut().unwrap().disappear_after_lookup = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_review_items_conflict");
     assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
 }
 

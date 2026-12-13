@@ -2,7 +2,10 @@ use crate::{
     archive::{self, Context, Identity, Receipt},
     archive_fs, build,
     operation::{self, Common, Deadline, Failed, Outcome, Report},
-    release_asc::{self, Asc, BuildState, Cli, ReleaseType, Transport, Version, VersionState},
+    release_asc::{
+        self, Asc, BuildState, Cli, Readiness, ReleaseType, ReviewItem, Transport, Version,
+        VersionState,
+    },
     runtime,
 };
 use serde::{Deserialize, Serialize};
@@ -949,7 +952,7 @@ impl<T: Transport> Engine<'_, T> {
     fn readiness(
         &mut self,
         version: &Version,
-        mode: Mode,
+        scope: Readiness<'_>,
         report: &mut Report<ResultFields>,
     ) -> Outcome {
         report.result.readiness_blockers = self.asc.readiness(
@@ -957,7 +960,7 @@ impl<T: Transport> Engine<'_, T> {
             version,
             self.identity,
             self.ipa,
-            mode == Mode::Attach,
+            scope,
             self.deadline,
         )?;
         if !report.result.readiness_blockers.is_empty() {
@@ -1016,6 +1019,11 @@ impl<T: Transport> Engine<'_, T> {
             ));
         }
         let d = self.deadline;
+        let delivery_readiness = if mode == Mode::Attach {
+            Readiness::AttachOnly
+        } else {
+            Readiness::Submit(&[])
+        };
         let uploads = self.asc.uploads(self.app, self.identity, d)?;
         let builds = self.asc.builds(self.app, self.identity, d)?;
         let upload_id = if let Some(id) = self.journal.state.upload_id.clone() {
@@ -1034,7 +1042,7 @@ impl<T: Transport> Engine<'_, T> {
             if mode == Mode::Publish || version.state != VersionState::Editable {
                 return Err(ineligible());
             }
-            self.readiness(&version, mode, report)?;
+            self.readiness(&version, delivery_readiness, report)?;
             // Reconcile both server resources again immediately before upload, after validation and export.
             version = self.fresh_version(report)?;
             if version.state != VersionState::Editable
@@ -1075,7 +1083,7 @@ impl<T: Transport> Engine<'_, T> {
             if self.journal.state.attachment_started.is_some() {
                 return Err(uncertain());
             }
-            self.readiness(&version, mode, report)?;
+            self.readiness(&version, delivery_readiness, report)?;
             version = self.fresh_version(report)?;
             if version.state != VersionState::Editable || version.attached.is_some() {
                 return Err(attach_conflict());
@@ -1189,7 +1197,6 @@ impl<T: Transport> Engine<'_, T> {
             report.stage = observed_stage(state).ok_or_else(uncertain)?;
             return Ok(());
         }
-        self.readiness(version, Mode::Submit, report)?;
         let drafts = self.asc.drafts(self.app, d)?;
         let draft = if let Some(stored) = self.journal.state.draft_id.as_deref() {
             let matches: Vec<_> = drafts.iter().filter(|draft| draft.id == stored).collect();
@@ -1199,35 +1206,49 @@ impl<T: Transport> Engine<'_, T> {
             if draft.version.as_deref().is_some_and(|id| id != version.id) {
                 return Err(review_conflict());
             }
-            draft.id.clone()
+            Some(draft.id.clone())
         } else {
             if self.journal.state.draft_started.is_some() {
                 return Err(uncertain());
             }
             match drafts.as_slice() {
                 [draft] if draft.version.as_deref().is_none_or(|id| id == version.id) => {
-                    draft.id.clone()
+                    Some(draft.id.clone())
                 }
-                [] if self.qa.approved_existing_review_item_ids.is_empty() => {
-                    self.require_version(build, report)?;
-                    self.local_integrity()?;
-                    self.journal.state.draft_started = Some(operation::now());
-                    self.journal.persist()?;
-                    self.asc.create_draft(self.app, d)?
-                }
+                [] if self.qa.approved_existing_review_item_ids.is_empty() => None,
                 _ => return Err(review_conflict()),
             }
+        };
+        let permitted = &self.qa.approved_existing_review_item_ids;
+        let items = draft
+            .as_deref()
+            .map(|id| self.asc.items(id, d))
+            .transpose()?
+            .unwrap_or_default();
+        let selected = approved_items(&items, &version.id, permitted)?;
+        if !selected {
+            self.readiness(version, Readiness::Submit(&[]), report)?;
+        }
+        let draft = if let Some(id) = draft {
+            id
+        } else {
+            self.require_version(build, report)?;
+            self.local_integrity()?;
+            self.journal.state.draft_started = Some(operation::now());
+            self.journal.persist()?;
+            let id = self.asc.create_draft(self.app, d)?;
+            self.journal.state.draft_id = Some(id.clone());
+            self.journal.persist()?;
+            if !self.asc.items(&id, d)?.is_empty() {
+                return Err(review_conflict());
+            }
+            id
         };
         if self.journal.state.draft_id.is_none() {
             self.journal.state.draft_id = Some(draft.clone());
             self.journal.persist()?;
         }
-        let items = self.asc.items(&draft, d)?;
-        if !approved_items(
-            &items,
-            &version.id,
-            &self.qa.approved_existing_review_item_ids,
-        )? {
+        if !selected {
             if self.journal.state.item_started.is_some() {
                 return Err(uncertain());
             }
@@ -1238,12 +1259,20 @@ impl<T: Transport> Engine<'_, T> {
             self.asc.add_version_item(&draft, &version.id, d)?;
         }
         let current = self.require_version(build, report)?;
-        self.readiness(&current, Mode::Submit, report)?;
+        let items = if selected {
+            items
+        } else {
+            self.asc.items(&draft, d)?
+        };
         if !approved_items(
-            &self.asc.items(&draft, d)?,
+            &items,
             &version.id,
             &self.qa.approved_existing_review_item_ids,
         )? {
+            return Err(review_conflict());
+        }
+        self.readiness(&current, Readiness::Submit(&items), report)?;
+        if self.asc.items(&draft, d)? != items {
             return Err(review_conflict());
         }
         self.require_version(build, report)?;
@@ -1314,21 +1343,24 @@ impl<T: Transport> Engine<'_, T> {
 }
 
 fn approved_items(
-    items: &[(String, Option<String>)],
+    items: &[ReviewItem],
     version: &str,
     permitted: &BTreeSet<String>,
 ) -> Outcome<bool> {
     let mut observed = BTreeSet::new();
     let mut selected = false;
-    for (id, target) in items {
-        match target.as_deref() {
+    for item in items {
+        match item.version.as_deref() {
             Some(id) if id == version && !selected => selected = true,
             Some(_) => return Err(review_conflict()),
-            None if permitted.contains(id) && observed.insert(id.clone()) => (),
+            None if permitted.contains(&item.id) && observed.insert(item.id.as_str()) => (),
             None => return Err(review_conflict()),
         }
     }
-    if &observed != permitted {
+    if !observed
+        .into_iter()
+        .eq(permitted.iter().map(String::as_str))
+    {
         return Err(review_conflict());
     }
     Ok(selected)
