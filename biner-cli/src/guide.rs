@@ -22,7 +22,7 @@ pub(crate) struct Args {
     #[arg(long)]
     json: bool,
 }
-const STEPS: [&[&str]; 16] = [
+const LEGACY_STEPS: [&[&str]; 16] = [
     &[],
     &[],
     &[],
@@ -64,6 +64,29 @@ const STEPS: [&[&str]; 16] = [
     ],
     &["metrics", "portfolio", "status", "aso", "deploy"],
 ];
+// v23.11 separates native QA/archive from binary delivery. Keep the legacy
+// map for existing project-local v23.0–v23.10 copies; this is navigation,
+// not an authorization or a release-readiness check.
+fn step_commands(workflow_minor: u16, step: usize) -> &'static [&'static str] {
+    if workflow_minor >= 11 {
+        match step {
+            9 => &["qa", "test", "logs", "screenshot", "archive", "diagnose"],
+            12 => &[
+                "metadata",
+                "version",
+                "localization",
+                "aso",
+                "assets",
+                "release",
+                "status",
+            ],
+            14 => &["status", "metadata", "version", "release", "ship"],
+            _ => LEGACY_STEPS[step],
+        }
+    } else {
+        LEGACY_STEPS[step]
+    }
+}
 fn source(root: &Path, name: &str) -> Result<String, String> {
     let error = || {
         format!(
@@ -207,7 +230,12 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
         return Err("Unknown compiled command; inspect capabilities.".into());
     }
     let mut steps = Vec::new();
-    for (n, commands) in STEPS.iter().enumerate() {
+    // Index::new has already validated the numeric v23 minor revision.
+    let workflow_minor = w.version[3..]
+        .parse::<u16>()
+        .map_err(|_| "Invalid workflow version.")?;
+    for n in 0..LEGACY_STEPS.len() {
+        let commands = step_commands(workflow_minor, n);
         let i = n + 3;
         let invalid = || {
             format!(
@@ -289,6 +317,30 @@ pub(crate) fn run(args: Args, compact: bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dependency_ordered_mapping_preserves_legacy_projects() {
+        for minor in [0, 7, 10] {
+            assert!(step_commands(minor, 9).contains(&"release"));
+            assert!(step_commands(minor, 9).contains(&"ship"));
+            assert!(!step_commands(minor, 12).contains(&"release"));
+        }
+        for minor in [11, 12] {
+            let qa = step_commands(minor, 9);
+            assert!(qa.contains(&"qa"));
+            assert!(qa.contains(&"archive"));
+            assert!(!qa.contains(&"release"));
+            assert!(!qa.contains(&"ship"));
+            assert!(step_commands(minor, 12).contains(&"metadata"));
+            assert!(step_commands(minor, 12).contains(&"release"));
+            assert!(step_commands(minor, 12).contains(&"status"));
+            assert!(step_commands(minor, 14).contains(&"release"));
+            assert!(step_commands(minor, 14).contains(&"ship"));
+            assert!(!step_commands(minor, 14).contains(&"archive"));
+            for step in (0..16).filter(|step| !matches!(*step, 9 | 12 | 14)) {
+                assert_eq!(step_commands(minor, step), step_commands(10, step));
+            }
+        }
+    }
     #[test]
     fn exact_project_file_freshness_and_ambiguity() {
         let d = tempfile::tempdir().unwrap();
