@@ -1,8 +1,18 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.11 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.12 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
+
+<a id="openaso-mcp"></a>
+
+## Step 0
+
+**Sebelum:**
+
+- **OpenASO, jika MCP belum aktif:** OpenASO → **Settings → MCP Server** → aktifkan **Enable MCP server**. Biarkan OpenASO tetap terbuka saat dipakai.
+
+**Sesudah:** -
 
 <a id="sesudah-step-06-sebelum-step-08"></a>
 
@@ -26,6 +36,7 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 - **Apple, jika perlu sesi web:** Terminal → `asc web auth login` → masukkan kata sandi Apple → selesaikan MFA.
 - **GitHub:** Terminal → `gh auth login` → ikuti petunjuk di browser.
 - **Sentry:** Terminal → `sentry auth login` → buka tautan yang muncul → masukkan kode → izinkan akses.
+- **PostHog:** Terminal → `posthog-cli login` → ikuti petunjuk di browser.
 
 <a id="apple-keys-and-vendor"></a>
 
