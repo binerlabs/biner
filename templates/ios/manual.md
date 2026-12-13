@@ -42,41 +42,11 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 
 **Sesudah:**
 
-- **Jika Apple meminta tindakan bisnis:** [App Store Connect](https://appstoreconnect.apple.com/) → **Business** → pilih badan hukum → selesaikan hanya perjanjian, pajak, atau data rekening yang ditandai.
-- **Jika aplikasi memakai RevenueCat:** setelah aplikasi terdaftar di Apple dan RevenueCat, ikuti pilihan di bawah. Kalau kedua kunci sudah valid dan nomor vendor cocok, lewati semuanya.
-
-### Kunci Apple: pilih satu tindakan per kunci
-
-Tentukan pilihan untuk kunci IAP dan kunci App Store Connect API secara terpisah. **Jangan jalankan A dan B untuk kunci yang sama.**
-
-| Kondisi kunci | Tindakan |
-| --- | --- |
-| Sudah terhubung dan valid | Lewati. |
-| Sudah ada dan bisa dipilih atau diunggah, tetapi belum terhubung | **A saja.** |
-| OMP memastikan kunci belum ada dan kamu menyetujui pembuatannya | **B saja.** |
-| Status belum jelas, kunci tidak valid, atau file lama tidak ditemukan | **Berhenti.** Beri tahu OMP. Jangan buat atau ganti kunci dulu. |
-
-**A. Hubungkan kunci yang sudah ada**
-
-[RevenueCat](https://app.revenuecat.com/) → pilih proyek → **Apps** → pilih aplikasi Apple → buka bagian sesuai jenis kunci:
-
-- **IAP:** **In-app purchase key configuration** → pilih kunci atau unggah `SubscriptionKey_….p8` → **Save**.
-- **API:** **App Store Connect API** → pilih kunci atau unggah `AuthKey_….p8` → **Save**. Jika diminta, cari **Issuer ID** dan **Key ID** di [App Store Connect](https://appstoreconnect.apple.com/) → **Users and Access** → **Integrations** → **App Store Connect API** → **Team Keys**.
-
-**B. Buat kunci baru**
-
-Terminal → jalankan perintah lengkap `rc setup apple` dari OMP → login Apple → selesaikan MFA → konfirmasi hanya kunci yang disetujui. Tolak penggantian kunci lama. CLI langsung mengunggah kunci baru ke RevenueCat, jadi **tidak perlu lanjut ke A**.
-
-### Nomor vendor: hanya jika belum terisi
-
-Kalau hanya nomor vendor yang kosong, **lewati A dan B**. Kalau nomor sudah terisi tetapi berbeda, beri tahu OMP sebelum mengubahnya.
-
-1. [App Store Connect](https://appstoreconnect.apple.com/) → **Payments and Financial Reports** → pilih badan hukum yang sesuai → salin **Vendor #**.
-2. [RevenueCat](https://app.revenuecat.com/) → pilih proyek → **Apps** → pilih aplikasi Apple → **App Store Connect API** → isi **Vendor Number** → **Save**.
-
-### Verifikasi: hanya jika OMP tidak bisa melihat statusnya
-
-RevenueCat → buka kembali aplikasi Apple → **Check credentials** → laporkan status kunci yang diminta dan apakah nomor vendor cocok. Tidak perlu mengirim nomornya.
+- **Jika Apple meminta tindakan bisnis:** [App Store Connect](https://appstoreconnect.apple.com/) → **Business** → selesaikan hanya item yang ditandai.
+- **Kunci Apple di RevenueCat (setelah OMP membuat aplikasinya):** lewati langkah yang slotnya sudah valid.
+  1. Terminal → jalankan `rc setup apple` lengkap dari OMP → login Apple → selesaikan MFA → setujui hanya App Store Connect API key. Ini sekaligus mengisi nomor vendor. Kalau ditawari In-App Purchase key baru, tolak.
+  2. [RevenueCat](https://app.revenuecat.com/) → pilih proyek → **Apps** → aplikasi Apple → **In-app purchase key configuration** → **Select existing key** → pilih **25HZN622RT** → **Save changes**.
+  3. Balas OMP "RC07 selesai".
 
 <a id="saat-step-09-menandatangani-aplikasi"></a>
 
