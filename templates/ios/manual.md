@@ -52,11 +52,14 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 
 ## Step 9
 
-**Sebelum:** -
+**Sebelum:**
+
+- **Jika app memakai CloudKit dan OMP melaporkan `cktool` belum punya token yang valid:** [CloudKit Console](https://icloud.developer.apple.com/) → pastikan tim yang benar terpilih → menu akun → **Settings** → **Tokens** → **Create Management Token** → salin token. Terminal → `xcrun cktool save-token --type management --force` → tempel token di prompt. `--force` menimpa token lama yang sudah kedaluwarsa; tanpa itu token lama tetap dipakai. Balas OMP bahwa token sudah disimpan.
 
 **Sesudah:**
 
 - **Begitu macOS meminta akses Keychain saat penandatanganan:** periksa nama alat dan sertifikat → klik **Allow** jika keduanya sesuai. Jangan tunggu Step 9 selesai. Kalau tidak ada permintaan, lewati.
+- **Jika app memakai CloudKit, setelah OMP mengirim diff skema Development → Production:** [CloudKit Console](https://icloud.developer.apple.com/) → pilih tim dan container yang disebut OMP → **Schema** → **Deploy Schema Changes…** → cocokkan daftar perubahan dengan diff dari OMP → klik **Deploy** dan tunggu konfirmasi sukses. Jangan **Reset** environment apa pun. Balas OMP; OMP membaca balik skema Production sebelum menutup gate.
 
 ## Step 10
 
