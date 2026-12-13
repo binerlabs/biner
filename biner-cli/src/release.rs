@@ -946,10 +946,20 @@ impl<T: Transport> Engine<'_, T> {
         Ok(())
     }
 
-    fn readiness(&mut self, version: &Version, report: &mut Report<ResultFields>) -> Outcome {
-        report.result.readiness_blockers =
-            self.asc
-                .readiness(self.app, version, self.identity, self.ipa, self.deadline)?;
+    fn readiness(
+        &mut self,
+        version: &Version,
+        mode: Mode,
+        report: &mut Report<ResultFields>,
+    ) -> Outcome {
+        report.result.readiness_blockers = self.asc.readiness(
+            self.app,
+            version,
+            self.identity,
+            self.ipa,
+            mode == Mode::Attach,
+            self.deadline,
+        )?;
         if !report.result.readiness_blockers.is_empty() {
             return Err(Failed::blocked(
                 "asc_readiness_blocked",
@@ -1024,7 +1034,7 @@ impl<T: Transport> Engine<'_, T> {
             if mode == Mode::Publish || version.state != VersionState::Editable {
                 return Err(ineligible());
             }
-            self.readiness(&version, report)?;
+            self.readiness(&version, mode, report)?;
             // Reconcile both server resources again immediately before upload, after validation and export.
             version = self.fresh_version(report)?;
             if version.state != VersionState::Editable
@@ -1065,7 +1075,7 @@ impl<T: Transport> Engine<'_, T> {
             if self.journal.state.attachment_started.is_some() {
                 return Err(uncertain());
             }
-            self.readiness(&version, report)?;
+            self.readiness(&version, mode, report)?;
             version = self.fresh_version(report)?;
             if version.state != VersionState::Editable || version.attached.is_some() {
                 return Err(attach_conflict());
@@ -1179,7 +1189,7 @@ impl<T: Transport> Engine<'_, T> {
             report.stage = observed_stage(state).ok_or_else(uncertain)?;
             return Ok(());
         }
-        self.readiness(version, report)?;
+        self.readiness(version, Mode::Submit, report)?;
         let drafts = self.asc.drafts(self.app, d)?;
         let draft = if let Some(stored) = self.journal.state.draft_id.as_deref() {
             let matches: Vec<_> = drafts.iter().filter(|draft| draft.id == stored).collect();
@@ -1228,7 +1238,7 @@ impl<T: Transport> Engine<'_, T> {
             self.asc.add_version_item(&draft, &version.id, d)?;
         }
         let current = self.require_version(build, report)?;
-        self.readiness(&current, report)?;
+        self.readiness(&current, Mode::Submit, report)?;
         if !approved_items(
             &self.asc.items(&draft, d)?,
             &version.id,

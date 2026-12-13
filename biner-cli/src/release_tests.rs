@@ -55,6 +55,8 @@ struct Fake {
     wrong_build: bool,
     auth_error: Option<u16>,
     missing_metadata: bool,
+    iap_status_warning: bool,
+    ready_iap_id: Option<&'static str>,
     malformed: bool,
     cancel_upload: bool,
     cancel_submit: bool,
@@ -78,6 +80,8 @@ impl Default for Fake {
             wrong_build: false,
             auth_error: None,
             missing_metadata: false,
+            iap_status_warning: false,
+            ready_iap_id: None,
             malformed: false,
             cancel_upload: false,
             cancel_submit: false,
@@ -206,11 +210,34 @@ impl Transport for Fake {
                 if self.missing_metadata {
                     checks.push(json!({"id":"metadata.privacy_policy.missing","severity":"error"}));
                 }
+                let errors = checks.len();
+                if self.iap_status_warning {
+                    checks.push(json!({
+                        "id":"iap.review_readiness.needs_attention",
+                        "severity":"warning",
+                        "resourceType":"inAppPurchaseV2",
+                        "resourceId":"iap-1",
+                        "field":"state",
+                    }));
+                }
                 return Ok(reply(
                     i32::from(!checks.is_empty()),
-                    json!({"appId":APP,"versionId":VERSION,"versionString":"1.2.3","platform":"IOS","strict":true,"summary":{"errors":checks.len(),"warnings":0,"blocking":checks.len()},"checks":checks}),
+                    json!({"appId":APP,"versionId":VERSION,"versionString":"1.2.3","platform":"IOS","strict":true,"summary":{"errors":errors,"warnings":checks.len()-errors,"blocking":checks.len()},"checks":checks}),
                     Value::Null,
                 ));
+            }
+            [
+                "iap",
+                "list",
+                "--app",
+                APP,
+                "--state",
+                "READY_TO_SUBMIT",
+                "--paginate",
+            ] => {
+                json!({"data":self.ready_iap_id.iter().map(|id| {
+                    json!({"type":"inAppPurchases","id":id,"attributes":{"state":"READY_TO_SUBMIT"}})
+                }).collect::<Vec<_>>()})
             }
             [
                 "builds",
@@ -506,6 +533,31 @@ fn delivery_resumes_without_replaying_upload_attach_submit_or_publish() {
             "publish"
         ]
     );
+}
+
+#[test]
+fn ready_iap_waits_for_submission_without_blocking_attach_only() {
+    let mut f = Fixture::new();
+    f.asc.0.iap_status_warning = true;
+
+    // A ready purchase for some other item is not enough.
+    f.asc.0.ready_iap_id = Some("other-iap");
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
+    assert!(f.asc.0.mutations.is_empty());
+
+    f.asc.0.ready_iap_id = Some("iap-1");
+    f.asc.0.missing_metadata = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
+    assert!(f.asc.0.mutations.is_empty());
+
+    f.asc.0.missing_metadata = false;
+    let (result, stage) = f.drive(Mode::Attach);
+    result.unwrap();
+    assert_eq!(stage, "BUILD_ATTACHED");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
 }
 
 #[test]

@@ -427,9 +427,27 @@ struct ValidationSummary {
     blocking: usize,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Check {
     id: String,
     severity: String,
+    resource_type: Option<String>,
+    resource_id: Option<String>,
+    field: Option<String>,
+}
+
+impl Check {
+    fn iap_status_warning_id(&self) -> Option<&str> {
+        if self.id == "iap.review_readiness.needs_attention"
+            && self.severity == "warning"
+            && self.resource_type.as_deref() == Some("inAppPurchaseV2")
+            && self.field.as_deref() == Some("state")
+        {
+            self.resource_id.as_deref().filter(|id| identifier(id))
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) struct Asc<T>(pub T);
@@ -776,6 +794,7 @@ impl<T: Transport> Asc<T> {
         version: &Version,
         identity: &Identity,
         ipa: &Path,
+        attach_only: bool,
         d: Deadline,
     ) -> Outcome<Vec<String>> {
         let args = [
@@ -806,6 +825,7 @@ impl<T: Transport> Asc<T> {
         }
         let checks = validation.checks.unwrap_or_default();
         let mut codes = Vec::new();
+        let mut ready_iaps: Option<Vec<Resource>> = None;
         let mut errors = 0;
         let mut warnings = 0;
         for check in checks {
@@ -815,16 +835,45 @@ impl<T: Transport> Asc<T> {
                 "warning" => warnings += 1,
                 _ => return Err(contract()),
             }
-            if !(version.attached.is_none()
+            if version.attached.is_none()
                 && check.id == "build.required.missing"
-                && check.severity == "error")
+                && check.severity == "error"
             {
-                if !identifier(&check.id) {
-                    return Err(contract());
+                continue;
+            }
+            // A ready IAP can wait for submission; verify it under this app before attaching.
+            if attach_only && let Some(id) = check.iap_status_warning_id() {
+                let ready = match &ready_iaps {
+                    Some(ready) => ready,
+                    None => ready_iaps.insert(
+                        self.parse::<Data<Vec<Resource>>>(
+                            false,
+                            &[
+                                "iap",
+                                "list",
+                                "--app",
+                                app,
+                                "--state",
+                                "READY_TO_SUBMIT",
+                                "--paginate",
+                            ],
+                            d,
+                        )?
+                        .data,
+                    ),
+                };
+                if ready.iter().any(|item| {
+                    item.id("inAppPurchases").ok() == Some(id)
+                        && item.attributes["state"] == "READY_TO_SUBMIT"
+                }) {
+                    continue;
                 }
-                if codes.len() < 40 {
-                    codes.push(check.id);
-                }
+            }
+            if !identifier(&check.id) {
+                return Err(contract());
+            }
+            if codes.len() < 40 {
+                codes.push(check.id);
             }
         }
         if errors != validation.summary.errors
