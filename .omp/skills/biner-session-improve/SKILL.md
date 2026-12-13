@@ -58,7 +58,7 @@ The owner's approval authorizes, for this change set only, the edits in `BINER_R
 
 ### 4.1 Working copy
 
-Work in the shared checkout only if it is on `main`, contains no dirty changes in the files you will edit, and no other live session is editing Biner. Otherwise create a dedicated `git worktree` from `origin/main` on a new branch in a sibling directory of `BINER_ROOT`. Run every command against that copy explicitly (`git -C "$WORK" ...`, `cd "$WORK/biner-cli" && cargo ...`); each shell call starts in the app directory. Edit files by absolute path.
+Work in the shared checkout only if it is on `main`, contains no dirty changes in the files you will edit, and no other live session is editing Biner. Otherwise use a fresh `git clone` of `origin` `main` in a sibling directory of `BINER_ROOT`. Do not use a `git worktree` or a directory under `/tmp`: `biner git check` and `biner git release` reject a linked `.git` and untrusted parent directories. Run every command against that copy explicitly (`git -C "$WORK" ...`, `cd "$WORK/biner-cli" && cargo ...`); each shell call starts in the app directory. Edit files by absolute path.
 
 ### 4.2 Implement and verify
 
@@ -77,19 +77,22 @@ Bump the version once before final verification, for every change set: update `b
 Publish through the CLI's own release path, which targets the exact pushed commit with `gh release create`:
 
 1. Write sanitized release notes (what changed, compatibility, verified checks; no app names, session IDs or transcript content) to a new file outside Git.
-2. Produce the local release proof the release command requires: `biner git check --project "$WORK" --trust-reviewed-commit "$SHA" --json` on the pushed `main` SHA.
+2. Produce the local release proof: `biner git check --project "$WORK" --trust-reviewed-commit "$SHA" --json` on the pushed `main` SHA. It needs a clean checkout for its whole run (several minutes); if the shared checkout is or becomes dirty with others' changes, run it in a fresh clone under the home directory instead. Its report lists the bundle (`biner-v<version>-<target>.zip`, `SHA256SUMS`, `biner-manifest.json`, `biner-provenance.json`) and the receipt with `binary_sha256`.
 3. `biner git release --project "$WORK" --version "$VERSION" --notes-file "$NOTES" --plan --auth --actor "$(gh api user --jq .login)" --json`. Review the actor, remote, commit (must equal the pushed `main` SHA), diff and actions, and record the plan's "Owner manifest SHA-256" line; then rerun with `--execute --approve "$DIGEST"` and identical inputs. Use the binary built in 4.2 if the installed one lacks a capability the release needs.
+   If it blocks with `github_cli_unavailable` (for example Homebrew's group-writable `Cellar` makes `gh` untrusted), do not change shared directory permissions. Verify the bundle with `shasum -a 256 -c SHA256SUMS` in the bundle directory, add the manifest SHA-256 to the notes, and publish directly: `gh release create "v$VERSION" --target "$SHA" --title "Biner CLI v$VERSION" --notes-file "$NOTES"` with the four bundle files attached.
 4. Read back the release and tag (`gh release view "v$VERSION"`, `git ls-remote --tags origin "v$VERSION"`) and confirm the tag points at the pushed commit. Never move an existing tag or overwrite an asset; on a lost reply, reconcile the same attempt.
 
 ### 4.5 Global install
 
-Install the released version into the trusted `~/.local/bin/biner` installation using the documented update path (`biner update --plan --tag "v$VERSION" --manifest-sha256 "$PIN" --json`, then `--execute --confirm-idle --approve "$DIGEST"`). Take `$PIN` from the "Owner manifest SHA-256" your own release plan reported for the locally built bundle, never from a file downloaded next to the archive. If the installed binary cannot self-update, use the README's manual replacement procedure with the locally built candidate and its verified SHA-256.
+Install the released version into the trusted `~/.local/bin/biner` installation. If the installed binary is a verified release (`biner capabilities --json` reports `identity.verified_release: true`), use the documented update path (`biner update --plan --tag "v$VERSION" --manifest-sha256 "$PIN" --json`, then `--execute --confirm-idle --approve "$DIGEST"`), taking `$PIN` from the manifest SHA-256 of your own checked bundle, never from a file downloaded next to the archive.
 
-`--confirm-idle` must be true: no other app, OMP or CLI session may be using `biner` (check live peers). If one is, skip the install, report it, and give the owner the exact commands to run later. After installing, verify `command -v biner`, `biner --version` and `biner capabilities --json` report the new version.
+Otherwise (a development or manual install cannot self-update), extract `biner` from the checked bundle ZIP, confirm its SHA-256 equals the receipt's `binary_sha256` and `--version` reports the target, then run the README's manual replacement procedure with that candidate. If `~/.local/bin/biner.previous` already exists, use the versioned backup name `biner.previous.<old-version>`; never overwrite an existing backup.
+
+Either path requires other sessions to be idle with respect to `biner`: no running `biner` process (`pgrep -fl biner`) and `~/.local/bin/.biner-session.lock` not held (`lsof`). If one is busy, skip the install, report it, and give the owner the exact commands to run later. After installing, verify `command -v biner`, `biner --version` and `biner capabilities --json` report the new version.
 
 ### 4.6 Clean up
 
-If a worktree was used, remove it and its local branch after a successful push. Fast-forward the shared checkout to `origin/main` only when it is clean, on `main` and no other session is using it; otherwise report that it is behind (the installed skill follows the shared checkout through its symlink).
+If a separate clone was used, delete it after a successful release, along with the extracted install candidate and the notes file. Fast-forward the shared checkout to `origin/main` only when it is clean, on `main` and no other session is using it; otherwise report that it is behind (the installed skill follows the shared checkout through its symlink).
 
 ## 5. Close out
 
