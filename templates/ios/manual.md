@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Ini daftar tugas rutin yang perlu kamu lakukan sendiri. Ikuti hanya poin yang sesuai dan belum selesai. Tanda **-** berarti tidak ada tugas rutin pada bagian itu. OMP tetap menangani pekerjaan teknis dan verifikasi. Kalau ada tugas khusus untuk aplikasimu, ikuti instruksi OMP di sesi yang sama. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
+Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
 <a id="sesudah-step-06-sebelum-step-08"></a>
 
@@ -18,7 +18,7 @@ Ini daftar tugas rutin yang perlu kamu lakukan sendiri. Ikuti hanya poin yang se
 
 **Sebelum:**
 
-Login hanya kalau OMP memerlukan akses yang belum tersedia ke akun atau tim yang tepat. Kalau akses yang dibutuhkan sudah terverifikasi, lewati.
+Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuanya sudah aktif, lewati.
 
 - **RevenueCat:** Terminal → `rc auth login` → pilih OAuth → izinkan akses di browser.
 - **Apple, jika perlu sesi web:** Terminal → `asc web auth login` → masukkan kata sandi Apple → selesaikan MFA.
@@ -79,7 +79,7 @@ RevenueCat → buka kembali aplikasi Apple → **Check credentials** → laporka
 
 **Sebelum:**
 
-- **Jika OMP belum punya akses ke akun Cloudflare yang diperlukan:** Terminal → `cf auth login` → pilih akun yang benar di browser → izinkan akses.
+- **Jika sesi Cloudflare belum aktif:** Terminal → `cf auth login` → pilih akun yang benar di browser → izinkan akses.
 
 **Sesudah:**
 
