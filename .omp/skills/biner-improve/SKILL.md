@@ -34,7 +34,7 @@ Verify that the masters exist, are nonempty and are the intended approved baseli
 
 ## 1. Invocation and target selection
 
-Invoke this skill explicitly from the local Biner CLI repository, for example `/skill:biner-improve Analyze Chorepuff Step 07`. With no arguments, apply the bounded automatic selection below. Natural-language requests to audit and improve Biner CLI or its canonical application workflow may also select this skill. Do not start an audit merely because a normal application-development task is slow; the owner must request the improvement task. If the current working directory is not within the Biner CLI repository, do not edit another repository. Explain where to invoke the skill instead.
+Invoke this skill explicitly from the local Biner CLI repository, for example `/skill:biner-improve Analyze Chorepuff Step 07`. With no arguments, apply the bounded automatic selection below. Natural-language requests to audit and improve Biner CLI or its canonical application workflow may also select this skill. Do not start an audit merely because a normal application-development task is slow; the owner must request the improvement task. If the current working directory is not within the Biner CLI repository, do not edit another repository. Explain where to invoke the skill instead, or point the owner to `biner-session-improve`, which runs inside a finished app session.
 
 The owner may provide one or more optional selectors as plain-language invocation arguments:
 
