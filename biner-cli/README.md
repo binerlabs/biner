@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.12.1
+# Biner Labs CLI 0.12.2
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.12.1. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.12.2. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -20,7 +20,7 @@ BIN="$PWD/target/release/biner"  # from biner-cli after the local build
 "$BIN" profile --compare "$FIRST_ID" "$SECOND_ID" --json
 ```
 
-Guide reads only the selected root's policy and playbook at the applicable studio-relative names (default `AGENTS.md`, `indiehacker.md`). It reindexes versioned v23 sections on each request. Without `--compact`, a selected step includes its full text. Command lookup and compact mode show dependencies, gates, section ranges and content hashes. Read all applicable shared sections and the complete step. Missing, ambiguous or incompatible markers block extraction: read the indicated local sources directly. No master fallback, template sync or project-context dump. The compiled command map is not authority to change a project's policy.
+Guide reads only the selected root's policy and playbook at the applicable studio-relative names (default `AGENTS.md`, `indiehacker.md`). It reindexes versioned v23 sections on each request. Without `--compact`, a selected step includes its full text. Command lookup and compact mode show dependencies, gates, section ranges and content hashes. Read all applicable shared sections and the complete step. Missing, ambiguous or incompatible markers block extraction: read the indicated local sources directly. No master fallback, template sync or project-context dump. The compiled command map is not authority to change a project's policy. In 0.12.2, guide selects the dependency-ordered map for local workflow v23.11 and later v23 revisions: Step 09 QA/archive, Step 12 metadata and binary delivery, Step 14 final processed attachment, submission and publication. Existing v23.0–v23.10 files retain the legacy map. Older binaries may show the legacy command map for v23.11; read the actual project-local instructions directly. No release readiness, approval, receipt or provider validation has been relaxed.
 
 Use `--json --compact` only for commands in `compact_commands`. The v1 `format: compact` projection includes an execution ID, actual exit code, status, blocking decisions and service/stage outcomes, not full evidence or approval digests. With `--full-report "$PRIVATE_DIR/new.json"` the same invocation also retains the ordinary JSON in a new 0600 file under an existing canonical, owner-only local directory. Keep it outside repositories and delete it when no longer needed. Check `full_report_error`; never replay a write to recover output. For exact changes, diagnostics, approvals and release evidence use full JSON.
 

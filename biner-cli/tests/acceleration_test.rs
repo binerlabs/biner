@@ -131,6 +131,30 @@ fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
     );
     assert_eq!(scoped["workflow"]["steps"].as_array().unwrap().len(), 1);
     assert_eq!(scoped["compiled_contracts"][0]["name"], "setup");
+    let release_args = ["guide", "--command", "release", "--compact", "--json"];
+    let legacy = report(root, &release_args, 0);
+    let legacy_steps = legacy["workflow"]["steps"].as_array().unwrap();
+    assert_eq!(legacy_steps.len(), 2);
+    assert_eq!(legacy_steps[0]["section"], "09 — Phase 9");
+    assert_eq!(legacy_steps[1]["section"], "14 — Phase 14");
+    fs::write(root.join("AGENTS.md"), policy.replace("23.7", "23.11")).unwrap();
+    fs::write(&path, text.replace("23.7", "23.11")).unwrap();
+    let current = report(root, &release_args, 0);
+    assert_eq!(current["workflow_version"], "23.11");
+    let current_steps = current["workflow"]["steps"].as_array().unwrap();
+    assert_eq!(current_steps.len(), 2);
+    assert_eq!(current_steps[0]["section"], "12 — Phase 12");
+    assert_eq!(current_steps[1]["section"], "14 — Phase 14");
+    let qa = report(root, &["guide", "--step", "09", "--json"], 0);
+    let commands = qa["workflow"]["steps"][0]["commands"].as_array().unwrap();
+    assert!(commands.iter().any(|c| c.as_str() == Some("archive")));
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c.as_str(), Some("release" | "ship")))
+    );
+    fs::write(root.join("AGENTS.md"), &policy).unwrap();
+    fs::write(&path, &text).unwrap();
     fs::write(&path, text.replace("content-07", "changed-07")).unwrap();
     assert_ne!(
         report(root, &args, 0)["workflow"]["sha256"],
