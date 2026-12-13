@@ -22,7 +22,8 @@ pub(crate) fn status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
 
 fn inspect_target(p: &AutomationProject, d: Deadline, live: bool) -> Outcome<Discovery> {
     let target = Target::resolve(p)?;
-    let remote = target.observe(&token()?, d)?;
+    let token = token()?;
+    let remote = target.observe(&token, d)?;
     let mut blockers: Vec<String> = Vec::new();
     let mut routes = Vec::new();
     let https = if !live {
@@ -43,9 +44,35 @@ fn inspect_target(p: &AutomationProject, d: Deadline, live: bool) -> Outcome<Dis
             Err(e) => return Err(e),
         }
     };
+    let mut evidence = json!({"status":"NOT_TESTED"});
+    if live {
+        evidence = mailbox(mailbox_contact(p, &target), &mut blockers, |list, page| {
+            let path = match list {
+                MailboxList::Rules => format!("/zones/{}/email/routing/rules", target.zone_id),
+                MailboxList::Addresses => {
+                    format!("/accounts/{}/email/routing/addresses", target.account)
+                }
+            };
+            let path = format!("/client/v4{path}?page={page}&per_page={MAILBOX_PAGE}");
+            let value = match http("api.cloudflare.com", &path, &token, None, d) {
+                Ok(v) => v,
+                Err(e) if e.blocked => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if value["success"] != true {
+                return Ok(None);
+            }
+            value["result"]
+                .as_array()
+                .cloned()
+                .map(Some)
+                .ok_or_else(malformed)
+        })?;
+    }
     Ok(Discovery {
         blockers,
         evidence: json!({
+            "mailbox": evidence,
             "account_verified": true, "zone_verified": true, "worker": target.worker.name,
             "domain": target.domain(), "domain_bound": remote.domain_id.is_some(),
             "deployment_id": remote.deployment_id, "version_id": remote.version_id,
@@ -568,6 +595,132 @@ fn complete_list(v: &Value) -> Outcome<&[Value]> {
         return Err(malformed());
     }
     Ok(rows)
+}
+
+#[derive(Clone, Copy)]
+enum MailboxList {
+    Rules,
+    Addresses,
+}
+
+const MAILBOX_PAGE: usize = 50;
+const MAILBOX_PAGES: u32 = 10;
+
+/// The public contact address, only when Cloudflare Email Routing in the bound zone can route it.
+fn mailbox_contact<'a>(p: &'a AutomationProject, target: &Target) -> Option<&'a str> {
+    let contact = p.app.public_contact_email.as_deref()?;
+    let (_, domain) = contact.rsplit_once('@')?;
+    belongs(&domain.to_ascii_lowercase(), &target.zone).then_some(contact)
+}
+
+/// Read-only Email Routing check for the public contact address. `fetch` returns one
+/// page of rows, or `None` when the read was refused. Destination addresses never
+/// leave this function; the evidence reports counts only.
+fn mailbox(
+    contact: Option<&str>,
+    blockers: &mut Vec<String>,
+    mut fetch: impl FnMut(MailboxList, u32) -> Outcome<Option<Vec<Value>>>,
+) -> Outcome<Value> {
+    let Some(contact) = contact else {
+        return Ok(json!({"status":"N/A"}));
+    };
+    let mut all = |list| -> Outcome<Option<Vec<Value>>> {
+        let mut rows = Vec::new();
+        for page in 1..=MAILBOX_PAGES {
+            let Some(batch) = fetch(list, page)? else {
+                return Ok(None);
+            };
+            if batch.len() > MAILBOX_PAGE {
+                return Err(malformed());
+            }
+            let last = batch.len() < MAILBOX_PAGE;
+            rows.extend(batch);
+            if last {
+                return Ok(Some(rows));
+            }
+        }
+        Err(malformed())
+    };
+    let Some(rules) = all(MailboxList::Rules)? else {
+        return Ok(json!({"contact":contact,"status":"NOT_VERIFIED",
+            "reason":"Email Routing rules could not be read with this access."}));
+    };
+    let mut matched = 0;
+    let mut enabled = 0;
+    let mut destinations: Vec<String> = Vec::new();
+    let mut other_action = false;
+    for rule in &rules {
+        let matchers = rule["matchers"].as_array().ok_or_else(malformed)?;
+        if !matchers.iter().any(|m| {
+            m["type"] == "literal"
+                && m["field"] == "to"
+                && m["value"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(contact))
+        }) {
+            continue;
+        }
+        matched += 1;
+        if rule["enabled"] != true {
+            continue;
+        }
+        enabled += 1;
+        for action in rule["actions"].as_array().ok_or_else(malformed)? {
+            if action["type"] != "forward" {
+                other_action = true;
+                continue;
+            }
+            for to in action["value"].as_array().ok_or_else(malformed)? {
+                let to = to.as_str().ok_or_else(malformed)?.to_ascii_lowercase();
+                if !destinations.contains(&to) {
+                    destinations.push(to);
+                }
+            }
+        }
+    }
+    let mut evidence = json!({"contact":contact,"rules":matched,"enabled_rules":enabled,
+        "destinations":destinations.len()});
+    let status = if matched == 0 {
+        "NOT_ROUTED"
+    } else if enabled == 0 {
+        blockers.push(format!(
+            "The Email Routing rule for {contact} is disabled. Enable it in Cloudflare; Biner does not change mail routing."
+        ));
+        "DISABLED"
+    } else if destinations.is_empty() {
+        "OTHER_ACTION"
+    } else {
+        let Some(addresses) = all(MailboxList::Addresses)? else {
+            evidence["status"] = json!("NOT_VERIFIED");
+            evidence["reason"] =
+                json!("Email Routing destination addresses could not be read with this access.");
+            return Ok(evidence);
+        };
+        let mut confirmed = Vec::new();
+        for address in &addresses {
+            let email = address["email"].as_str().ok_or_else(malformed)?;
+            if address["verified"].as_str().is_some_and(|v| !v.is_empty()) {
+                confirmed.push(email.to_ascii_lowercase());
+            }
+        }
+        let verified = destinations
+            .iter()
+            .filter(|d| confirmed.contains(d))
+            .count();
+        evidence["verified_destinations"] = json!(verified);
+        if verified == destinations.len() && !other_action {
+            "PASS"
+        } else if verified == destinations.len() {
+            "OTHER_ACTION"
+        } else {
+            blockers.push(format!(
+                "A forwarding destination for {contact} is not verified. Confirm the Cloudflare verification email, then rerun status."
+            ));
+            "UNVERIFIED_DESTINATION"
+        }
+    };
+    evidence["status"] = json!(status);
+    Ok(evidence)
 }
 
 fn malformed() -> Failed {

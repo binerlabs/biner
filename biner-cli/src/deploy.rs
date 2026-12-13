@@ -1477,32 +1477,50 @@ pub(crate) fn public_status(
     Ok(pages.into_iter().map(|p| p.path).collect())
 }
 
+/// Public resolver used only when the host resolver cannot resolve the hostname,
+/// for example a negative answer cached before the custom domain existed.
+const PUBLIC_DOH: &str = "https://cloudflare-dns.com/dns-query";
+/// curl's exit code for "Could not resolve host".
+const CURL_UNRESOLVED: i32 = 6;
+
+fn public_curl(domain: &str, path: &str, doh: bool) -> Command {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.env_clear().current_dir(process::EMPTY).args([
+        "-q",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--noproxy",
+        "*",
+        "--max-filesize",
+        "2097152",
+        "--write-out",
+        "\\n%{response_code} %{content_type}",
+    ]);
+    if doh {
+        // TLS still verifies the same hostname; only name resolution changes.
+        cmd.args(["--doh-url", PUBLIC_DOH]);
+    }
+    cmd.arg(format!("https://{domain}{path}"));
+    cmd
+}
+
 fn public_get(domain: &str, path: &str, d: Deadline) -> Outcome<(String, Vec<u8>)> {
     if !route(path) || !cloudflare::hostname(domain) {
         return Err(plan::unresolved());
     }
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.env_clear()
-        .current_dir(process::EMPTY)
-        .args([
-            "-q",
-            "--silent",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--noproxy",
-            "*",
-            "--max-filesize",
-            "2097152",
-            "--write-out",
-            "\\n%{response_code} %{content_type}",
-        ])
-        .arg(format!("https://{domain}{path}"));
-    let mut out = operation::capture(
-        cmd,
-        d.capped(Duration::from_secs(15)),
-        2 * 1024 * 1024 + 256,
-    )?;
+    let fetch = |doh| {
+        operation::capture(
+            public_curl(domain, path, doh),
+            d.capped(Duration::from_secs(15)),
+            2 * 1024 * 1024 + 256,
+        )
+    };
+    let mut out = fetch(false)?;
+    if out.status.code() == Some(CURL_UNRESOLVED) {
+        out = fetch(true)?;
+    }
     if !out.status.success() || out.truncated {
         return Err(pending());
     }
@@ -1979,5 +1997,29 @@ test ! -e dist
         assert_eq!(run().unwrap().pages[2].path, "/support/");
         fs::write(&node.npm, "exit 9").unwrap();
         assert!(matches!(run(),Err(e) if e.code=="astro_build"));
+    }
+
+    #[test]
+    fn unresolved_hosts_retry_through_public_dns_only() {
+        let args = |doh| {
+            public_curl("orchard.example.org", "/privacy/", doh)
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = args(false);
+        assert!(!plain.iter().any(|a| a == "--doh-url"));
+        let doh = args(true);
+        let at = doh.iter().position(|a| a == "--doh-url").unwrap();
+        assert_eq!(doh[at + 1], PUBLIC_DOH);
+        assert!(PUBLIC_DOH.starts_with("https://"));
+        // Everything else, including the HTTPS-only protocol and the URL, is unchanged.
+        let mut same = doh.clone();
+        same.drain(at..=at + 1);
+        assert_eq!(same, plain);
+        assert_eq!(
+            plain.last().unwrap(),
+            "https://orchard.example.org/privacy/"
+        );
     }
 }

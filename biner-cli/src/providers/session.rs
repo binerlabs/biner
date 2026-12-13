@@ -28,6 +28,8 @@ pub(super) struct Session {
     scratch: tempfile::TempDir,
     account: Option<String>,
     deadline: Deadline,
+    /// The exact supported version the CLI reported.
+    version: &'static str,
 }
 
 fn read_failed() -> Failed {
@@ -137,6 +139,26 @@ fn allowed(name: &str, args: &[&str]) -> bool {
                     "1"
                 ]
                 | ["workers", "versions", "get", _, "--worker-id", _]
+                | [
+                    "email-routing",
+                    "rules",
+                    "list-account",
+                    "--zone",
+                    _,
+                    "--page",
+                    _,
+                    "--per-page",
+                    "50"
+                ]
+                | [
+                    "email-routing",
+                    "addresses",
+                    "list",
+                    "--page",
+                    _,
+                    "--per-page",
+                    "50"
+                ]
         ),
         "rc" => {
             let [
@@ -302,7 +324,7 @@ impl Session {
         account: Option<String>,
         deadline: Deadline,
     ) -> Outcome<Self> {
-        let version = version(name, account.is_some())?;
+        let versions = version(name, account.is_some())?;
         let mut tools = process::Tools::new(Some(root));
         let exe =
             release_asc::trusted_tool(&mut tools, name, "cli_session_unsupported")?.to_owned();
@@ -347,8 +369,9 @@ impl Session {
             scratch,
             account,
             deadline,
+            version: "",
         }
-        .checked(version)
+        .checked(versions)
     }
 
     /// A provider-free session over a fixture executable, still behind the
@@ -367,11 +390,12 @@ impl Session {
             scratch,
             account: None,
             deadline,
+            version: "",
         }
         .checked(version(name, false)?)
     }
 
-    fn checked(self, version: &str) -> Outcome<Self> {
+    fn checked(mut self, versions: &[&'static str]) -> Outcome<Self> {
         let name = self.name;
         let out = self.run(&["--version"], read_failed)?;
         let actual = std::str::from_utf8(&out).ok().map(str::trim);
@@ -380,13 +404,22 @@ impl Session {
         } else {
             actual
         };
-        if actual != Some(version) {
+        let Some(version) = versions.iter().find(|v| actual == Some(**v)) else {
             return Err(Failed::blocked(
                 "cli_session_unsupported",
-                format!("The {name} version check failed. Expected version output: {version}."),
+                format!(
+                    "The {name} version check failed. Expected version output: {}.",
+                    versions.join(" or ")
+                ),
             ));
-        }
+        };
+        self.version = version;
         Ok(self)
+    }
+
+    /// The supported CLI version this session verified.
+    pub(super) fn version(&self) -> &'static str {
+        self.version
     }
 
     fn run(&self, args: &[&str], failed: fn() -> Failed) -> Outcome<Vec<u8>> {
@@ -478,16 +511,20 @@ impl Session {
     }
 }
 
-fn version(name: &str, account: bool) -> Outcome<&'static str> {
+fn version(name: &str, account: bool) -> Outcome<&'static [&'static str]> {
     Ok(match name {
-        "asc" if account => release_asc::ASC_VERSION,
-        "rc" => "rc version 1.0.1",
-        "sentry" => "4.7.0",
-        "posthog-cli" => "posthog-cli 0.20.2",
-        "cf" if account => "1.0.0-beta.26",
+        "asc" if account => &[release_asc::ASC_VERSION],
+        "rc" => &["rc version 1.0.1"],
+        "sentry" => &["4.7.0"],
+        "posthog-cli" => &["posthog-cli 0.20.2"],
+        // 1.1.0 is the version deploy pins; its dry runs rename the Worker path parameters.
+        "cf" if account => &[CF_BETA, CF_RELEASE],
         _ => return Err(unsupported()),
     })
 }
+
+pub(super) const CF_BETA: &str = "1.0.0-beta.26";
+pub(super) const CF_RELEASE: &str = "1.1.0";
 
 #[cfg(test)]
 mod tests {

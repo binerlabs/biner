@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.15 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.17 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
@@ -66,7 +66,9 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 **Sebelum:**
 
 - **Jika sesi Cloudflare belum aktif:** Terminal → `cf auth login` → pilih akun yang benar di browser → izinkan akses.
+- **Sekali per studio, jika belum ada token deploy Cloudflare (agar OMP bisa deploy lewat Biner):** dash.cloudflare.com → My Profile → API Tokens → Create Token → Custom token → izin minimal: Account · Account Settings Read, Workers Scripts Edit, Email Routing Addresses Read; Zone · Zone Read, DNS Read, Workers Routes Edit, Email Routing Rules Read; batasi ke akun dan zona studio → simpan token sebagai `CLOUDFLARE_API_TOKEN` di shared env file studio yang sudah ada (jangan kirim lewat chat) → kabari OMP "token Cloudflare tersimpan". Kalau Biner menolak karena izin kurang, OMP menyebut izin persis yang perlu ditambahkan. Tanpa token, OMP memakai fallback `cf` langsung lewat sesi login di atas.
 
 **Sesudah:**
 
 - **Jika kamu menerima email verifikasi penerusan:** buka email di kotak masuk tujuan → klik tautan verifikasi → kabari OMP apakah email uji masuk.
+- **Begitu situs live dan OMP meminta tes mailbox:** dari akun email yang **bukan** alamat tujuan penerusan (Gmail menyembunyikan email yang kamu kirim ke diri sendiri), kirim email ke alamat kontak app dengan subjek yang diberikan OMP → cek kotak masuk tujuan, termasuk Spam dan All Mail → balas "masuk" atau "tidak masuk".
