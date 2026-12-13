@@ -52,6 +52,21 @@ pub(crate) struct ResultFields {
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch: Option<crate::watch::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Observation>,
+}
+
+/// What the launched app shows and logs; each part records `captured` or its failure code.
+#[derive(Default, Serialize)]
+pub(crate) struct Observation {
+    pub screenshot: Option<String>,
+    pub screenshot_status: &'static str,
+    pub logs: Option<crate::logs::ResultFields>,
+    pub logs_status: &'static str,
+    pub accessibility: Option<Vec<crate::ui::Element>>,
+    pub accessibility_status: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accessibility_truncated: bool,
 }
 
 pub(crate) fn parse_launch_arg(value: &str) -> Result<String, &'static str> {
@@ -67,6 +82,7 @@ pub(crate) fn run(
     no_build: bool,
     launch_args: &[String],
     if_changed: bool,
+    observe: bool,
 ) -> u8 {
     Report::perform("run", &common, |report, deadline| {
         let host = runtime::system_host()?;
@@ -81,8 +97,20 @@ pub(crate) fn run(
         } else {
             Mode::Build
         };
-        execute(&host, project, role, mode, launch_args, report, deadline)
+        let launch = Launch {
+            args: launch_args,
+            observe,
+        };
+        execute(&host, project, role, mode, launch, report, deadline)
     })
+}
+
+/// What happens to the app after its product is ready.
+#[derive(Clone, Copy)]
+pub(crate) struct Launch<'a> {
+    pub args: &'a [String],
+    /// Capture a screenshot, accessibility elements and logs after launch.
+    pub observe: bool,
 }
 
 pub(crate) fn validate_launch_args(launch_args: &[String]) -> Outcome {
@@ -100,12 +128,12 @@ pub(crate) fn execute(
     project: Option<&Path>,
     role: Role,
     mode: Mode<'_>,
-    launch_args: &[String],
+    launch: Launch<'_>,
     report: &mut Report<ResultFields>,
     deadline: Deadline,
 ) -> Outcome {
     report.result.simulator_role = role;
-    validate_launch_args(launch_args)?;
+    validate_launch_args(launch.args)?;
     let rt = Runtime::resolve(
         host,
         project,
@@ -117,7 +145,60 @@ pub(crate) fn execute(
     rt.bundle_id()?;
     rt.preflight()?;
     let cache = rt.cache()?;
-    launch_mode(&rt, &cache, mode, launch_args, report).map(|_| ())
+    let started = operation::now();
+    launch_mode(&rt, &cache, mode, launch.args, report)?;
+    if launch.observe {
+        self::observe(&rt, started, report)?;
+    }
+    Ok(())
+}
+
+/// Collects a settled screenshot, accessibility elements and app logs since launch.
+fn observe(rt: &Runtime<'_>, started: u64, report: &mut Report<ResultFields>) -> Outcome {
+    report.stage = "observe";
+    let mut observation = Observation::default();
+    match crate::qa::settle::capture(rt, rt.deadline) {
+        Ok(path) => {
+            report.artifact("device_screenshot", &path);
+            observation.screenshot = Some(build::path_text(&path));
+            observation.screenshot_status = "captured";
+        }
+        Err(e) if interrupted(&e) => return Err(e),
+        Err(e) => observation.screenshot_status = e.code,
+    }
+    let described = crate::ui::Idb::resolve(&rt.root).and_then(|idb| {
+        let session = crate::ui::Session::start(rt, &idb)?;
+        crate::ui::describe(&session, &idb, rt)
+    });
+    match described {
+        Ok((elements, truncated)) => {
+            observation.accessibility = Some(elements);
+            observation.accessibility_truncated = truncated;
+            observation.accessibility_status = "captured";
+        }
+        Err(e) if interrupted(&e) => return Err(e),
+        Err(e) => observation.accessibility_status = e.code,
+    }
+    let minutes = (operation::now().saturating_sub(started) / 60 + 1).min(1440) as u32;
+    let mut log = Report::<crate::logs::ResultFields>::new("logs");
+    let collected = crate::logs::collect(rt, minutes, 50, Some(started), false, &mut log);
+    report.logs_truncated |= log.logs_truncated;
+    let crashed = log.result.coverage().crashes > 0;
+    observation.logs_status = match collected {
+        Ok(()) => "captured",
+        Err(e) if interrupted(&e) => return Err(e),
+        Err(e) => e.code,
+    };
+    observation.logs = Some(log.result);
+    report.result.observation = Some(observation);
+    if crashed {
+        return Err(Failed::new(
+            "app_crashed",
+            "The app crashed after launch; inspect result.observation.logs.crashes.",
+        ));
+    }
+    report.stage = "observed";
+    Ok(())
 }
 
 pub(crate) struct Product {
@@ -266,7 +347,7 @@ fn launch_mode(
         let checked = current_selection(rt, project)
             .and_then(|_| guard.map_or(Ok(()), |guard| guard.check_sources(rt)));
         if let Err(error) = checked {
-            cache.invalidate_run_receipt()?;
+            cache.invalidate_receipts()?;
             return Err(error);
         }
     }

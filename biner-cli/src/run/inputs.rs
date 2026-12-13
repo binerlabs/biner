@@ -428,6 +428,7 @@ pub(crate) struct Guard {
 
 impl Guard {
     pub fn start(rt: &Runtime<'_>) -> Outcome<(Self, ClosedProject)> {
+        let _ = crate::lineage::repair_xcode_shared(&rt.root);
         let snapshot = observe(&rt.root, rt.deadline, Scope::Proof, true)?;
         let graph = ClosedProject::read(rt)?;
         let toolchain = toolchain(rt)?;

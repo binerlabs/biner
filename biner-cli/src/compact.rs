@@ -74,6 +74,8 @@ fn decision(result: &Value) -> Value {
             "build_disposition",
             "source_reuse",
             "source_reuse_detail",
+            "build_reuse",
+            "observation",
             "process_status",
             "installation_disposition",
             "installed",

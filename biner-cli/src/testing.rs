@@ -41,6 +41,21 @@ pub(crate) struct ResultFields {
     /// Names (never values) of variables forwarded to the test runner.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     test_env: Vec<String>,
+    /// Whether built test products were reused, or why they were rebuilt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_reuse: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_reuse_detail: Option<String>,
+}
+
+/// Proves that the test products in the cache slot were built from the current inputs.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct TestReceipt {
+    schema_version: u8,
+    proof: inputs::Proof,
+    test_plan: Option<String>,
+    /// Test targets built by the run that wrote the receipt.
+    targets: BTreeSet<String>,
 }
 
 /// One non-secret `NAME=VALUE` forwarded to the test process as `TEST_RUNNER_NAME`.
@@ -294,7 +309,6 @@ pub(crate) fn execute(
     selection: Selection<'_>,
     report: &mut Report<ResultFields>,
 ) -> Outcome {
-    let deadline = rt.deadline;
     let mut env: &[TestEnv] = &[];
     let (targets, only, filter_targets, batch) = match selection {
         Selection::Standard {
@@ -339,7 +353,165 @@ pub(crate) fn execute(
     rt.preflight()?;
     report.stage = "simulator_ready";
     rt.ready()?;
-    cache.invalidate_run_receipt()?;
+    // QA batches always build so their evidence semantics stay unchanged.
+    let guard = match batch {
+        Some(_) => None,
+        None => match inputs::Guard::start(rt) {
+            Ok((guard, _)) => Some(guard),
+            Err(e) if run::interrupted(&e) => return Err(e),
+            Err(e) => {
+                report.result.build_reuse = Some(e.code);
+                report.result.build_reuse_detail = Some(e.message);
+                None
+            }
+        },
+    };
+    let old = guard
+        .as_ref()
+        .and_then(|_| operation::read_receipt::<TestReceipt>(&cache.test_receipt()).ok());
+    let warm = match (&guard, &old) {
+        (Some(guard), Some(old)) => {
+            if old.schema_version != 1 || old.proof != guard.proof() || old.test_plan != plan.plan {
+                report.result.build_reuse = Some("inputs_changed");
+                false
+            } else if !targets.iter().all(|t| old.targets.contains(*t)) {
+                report.result.build_reuse = Some("selection_not_built");
+                false
+            } else {
+                true
+            }
+        }
+        (Some(_), None) => {
+            report.result.build_reuse = Some("no_test_receipt");
+            false
+        }
+        _ => false,
+    };
+    cache.invalidate_receipts()?;
+    let attempt = |action: &str, report: &mut Report<ResultFields>| {
+        native_tests(
+            rt,
+            cache,
+            plan,
+            NativeSelection {
+                targets: &targets,
+                only,
+                filter_targets,
+                env,
+                batch,
+            },
+            action,
+            report,
+        )
+    };
+    let (mut native, mut result_path, mut has_results) = attempt(
+        if warm {
+            "test-without-building"
+        } else {
+            "test"
+        },
+        report,
+    )?;
+    if warm && !has_results && native.failure.is_none() {
+        // The reused products were unusable; rebuild once with the same selection.
+        report.result.build_reuse = Some("reuse_failed_rebuilt");
+        (native, result_path, has_results) = attempt("test", report)?;
+    } else if warm {
+        report.result.build_reuse = Some("reused_current");
+    }
+    if let Some(code) = native.failure {
+        return Err((code, "Native testing did not complete safely.".into()).into());
+    }
+    rt.require_active()?;
+    report.stage = "result_verification";
+    if has_results {
+        let summary: Summary = read_result(rt, &result_path, "summary")?;
+        let tree: Tree = read_result(rt, &result_path, "tests")?;
+        let mut truncated = false;
+        let fields = &mut report.result;
+        let verified = verify_results(
+            summary,
+            tree,
+            &targets,
+            only,
+            rt.pin(),
+            fields,
+            &mut |raw| rt.clean(raw, &mut truncated),
+        );
+        report.diagnostics_truncated |=
+            truncated || fields.cases.len() == MAX_CASES || fields.failures.len() == MAX_FAILURES;
+        if let Some(guard) = &guard
+            && report
+                .result
+                .counts
+                .and_then(Counts::total)
+                .is_some_and(|t| t > 0)
+            && guard.check(rt).is_ok()
+        {
+            let built = match (&old, report.result.build_reuse) {
+                (Some(old), Some("reused_current")) => old.targets.clone(),
+                _ => targets.iter().map(|t| (*t).to_owned()).collect(),
+            };
+            // A missing receipt only costs the next run a rebuild.
+            let _ = operation::save_receipt(
+                &cache.test_receipt(),
+                &TestReceipt {
+                    schema_version: 1,
+                    proof: guard.proof(),
+                    test_plan: plan.plan.clone(),
+                    targets: built,
+                },
+            );
+        }
+        if guard.is_some() {
+            crate::profile::cache(report.result.build_reuse == Some("reused_current"));
+        }
+        verified?;
+    } else if native.status.is_some_and(|status| status.success()) {
+        return Err(evidence_error());
+    }
+    if !native.status.is_some_and(|status| status.success())
+        || report.result.counts.is_some_and(|counts| counts.failed > 0)
+    {
+        return Err(Failed::new(
+            "tests_failed",
+            "Xcode testing failed. Inspect the private result bundle, build diagnostics or log.",
+        ));
+    }
+    if report.result.counts.is_none_or(|counts| counts.passed == 0) {
+        return Err(Failed::blocked(
+            "no_passing_tests",
+            "No passing test was observed. Skipped or expected-failure-only runs do not verify the suite.",
+        ));
+    }
+    report.stage = "tests_verified";
+    Ok(())
+}
+
+struct NativeSelection<'a> {
+    targets: &'a BTreeSet<&'a str>,
+    only: &'a [String],
+    filter_targets: bool,
+    env: &'a [TestEnv],
+    batch: Option<(&'a [&'a str], &'a str, &'a str)>,
+}
+
+/// Runs one native `xcodebuild` test action and records its log, diagnostics and result bundle.
+fn native_tests(
+    rt: &Runtime<'_>,
+    cache: &build::Cache,
+    plan: &TestSelection,
+    selection: NativeSelection<'_>,
+    action: &str,
+    report: &mut Report<ResultFields>,
+) -> Outcome<(build_process::Execution, PathBuf, bool)> {
+    let NativeSelection {
+        targets,
+        only,
+        filter_targets,
+        env,
+        batch,
+    } = selection;
     let (log, log_path) = cache.log()?;
     let result_path = log_path.with_file_name("tests.xcresult");
     report.artifact("xcode_test_log", &log_path);
@@ -383,7 +555,7 @@ pub(crate) fn execute(
     } else if filter_targets {
         cmd.args(targets.iter().map(|name| format!("-only-testing:{name}")));
     }
-    cmd.arg("test");
+    cmd.arg(action);
     report.stage = "testing";
     let mut evidence = Evidence::new(
         &rt.selected.app_target,
@@ -392,7 +564,7 @@ pub(crate) fn execute(
     );
     let native = {
         let _phase = crate::profile::phase("simulator_tests");
-        build_process::execute(cmd, deadline.left()?, log, &mut evidence)
+        build_process::execute(cmd, rt.deadline.left()?, log, &mut evidence)
     };
     let mut built = BuildReport::new();
     built.record(evidence);
@@ -411,47 +583,7 @@ pub(crate) fn execute(
         report.artifact("xcresult", &result_path);
         report.result.result_path = Some(result_path.clone());
     }
-    if let Some(code) = native.failure {
-        return Err((code, "Native testing did not complete safely.".into()).into());
-    }
-    rt.require_active()?;
-    report.stage = "result_verification";
-    if has_results {
-        let summary: Summary = read_result(rt, &result_path, "summary")?;
-        let tree: Tree = read_result(rt, &result_path, "tests")?;
-        let mut truncated = false;
-        let fields = &mut report.result;
-        let verified = verify_results(
-            summary,
-            tree,
-            &targets,
-            only,
-            rt.pin(),
-            fields,
-            &mut |raw| rt.clean(raw, &mut truncated),
-        );
-        report.diagnostics_truncated |=
-            truncated || fields.cases.len() == MAX_CASES || fields.failures.len() == MAX_FAILURES;
-        verified?;
-    } else if native.status.is_some_and(|status| status.success()) {
-        return Err(evidence_error());
-    }
-    if !native.status.is_some_and(|status| status.success())
-        || report.result.counts.is_some_and(|counts| counts.failed > 0)
-    {
-        return Err(Failed::new(
-            "tests_failed",
-            "Xcode testing failed. Inspect the private result bundle, build diagnostics or log.",
-        ));
-    }
-    if report.result.counts.is_none_or(|counts| counts.passed == 0) {
-        return Err(Failed::blocked(
-            "no_passing_tests",
-            "No passing test was observed. Skipped or expected-failure-only runs do not verify the suite.",
-        ));
-    }
-    report.stage = "tests_verified";
-    Ok(())
+    Ok((native, result_path, has_results))
 }
 
 fn evidence_error() -> Failed {

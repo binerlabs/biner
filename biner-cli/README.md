@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.16.0
+# Biner Labs CLI 0.17.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -6,9 +6,9 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Local capability revision 2 (unreleased)
+## Local capability revision 3 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.16.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.17.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -174,7 +174,32 @@ For template 2 `--astro`, supply `--astro-content FILE` (JSON v1: `schema_versio
 
 ## Build usage
 
-For a development loop use `run --if-changed --project "$APP" --json` instead of `--no-build`. Reuse requires a verified prior product, the same pinned target and toolchain, and unchanged on-disk inputs across checks. Dirty and untracked files count. Unproven graphs (including external inputs, dynamic build phases, workspaces and unsupported dependencies) rebuild normally. Installation still runs. Inspect `source_reuse`, `build_disposition`, `installation_disposition`, `launched` and `process_status`: a launch PID is not a liveness guarantee. From 0.14.0, `source_reuse_detail` names the first input that prevented a proof and why, for example a folder that is group- or world-writable (Xcode can recreate shared workspace folders this way; remove the bits with `chmod -R go-w` on that folder) or a symbolic link. Biner never changes permissions itself.
+For a development loop use `run --if-changed --project "$APP" --json` instead of `--no-build`. Reuse requires a verified prior product, the same pinned target and toolchain, and unchanged on-disk inputs across checks. Dirty and untracked files count. Unproven graphs (including external inputs, dynamic build phases, workspaces and unsupported dependencies) rebuild normally. Installation still runs. Inspect `source_reuse`, `build_disposition`, `installation_disposition`, `launched` and `process_status`: a launch PID is not a liveness guarantee. From 0.14.0, `source_reuse_detail` names the first input that prevented a proof and why, for example a folder that is group- or world-writable (Xcode can recreate shared workspace folders this way; remove the bits with `chmod -R go-w` on that folder) or a symbolic link. From 0.17.0, before proof and lineage checks (`run --if-changed`, `test`, `watch`, `qa`, `archive`), Biner removes group and other write bits from real directories and regular files owned by you inside each `xcshareddata` folder of an Xcode project or workspace at the project root or one level below. Symbolic links, entries owned by another user and every other writable input are left unchanged and still block the proof.
+
+From 0.17.0, repeated `test` runs reuse built test products. After a run that verified at least one test, Biner saves a private receipt of the development-input proof, toolchain, test plan and built test targets. The next `--only` or `--affected` run (or a plain run) on unchanged inputs uses `test-without-building` when its targets were built; any build, run that compiles, or input change invalidates the receipt. `result.build_reuse` reports `reused_current`, `no_test_receipt`, `inputs_changed`, `selection_not_built`, `reuse_failed_rebuilt` (reused products produced no result bundle, so Biner rebuilt once with the same selection) or the proof failure code with `build_reuse_detail`. QA batches never reuse.
+
+```sh
+biner test --project /example/App --only 'UnitTests/SmokeTests' --json
+```
+
+`run --observe` (0.17.0+) follows a successful launch with one observation in `result.observation`: a settled screenshot path (`screenshot_status`, artifact `device_screenshot`), interactable accessibility elements from trusted idb (`accessibility_status`, `ui_tool_unavailable` when idb is missing) and app logs since launch (`logs`, `logs_status`). Each part records `captured` or its own failure code without failing the run; an attributed crash fails with `app_crashed`.
+
+```sh
+biner run --project /example/App --if-changed --observe --json
+```
+
+`ui` (0.17.0+) drives the active pinned simulator through trusted `idb` and `idb_companion` executables on `PATH` outside the project; Biner never installs them. Each call starts a private companion on a socket in a new `0700` temporary directory and stops it afterwards. Repeat `--action` up to 16 times: `tap:X,Y`, `tap-id:ID`, `tap-label:LABEL`, `type:TEXT`, `swipe:X1,Y1,X2,Y2`, `wait-id:ID`, `wait-label:LABEL` (coordinates 0–4096 points, text 1–256 bytes). Actions run in order and stop at the first failure; `result.actions` reports each as `done`, `failed` or `not_run` and never echoes text values. With `--describe`, or without actions, `result.elements` lists up to 200 interactable elements (label, id, value, role, frame). `--wait-timeout` bounds waits (1–60 s, default 10). Failure codes: `ui_tool_unavailable`, `ui_companion_failed`, `ui_action_failed`, `ui_element_not_found`, `ui_describe_unverified`. It never boots or switches simulators.
+
+```sh
+biner ui --project /example/App --action tap-id:onboarding.continue --action type:Ada --action wait-label:Home --json
+biner ui --project /example/App --describe --json
+```
+
+`sim` (0.17.0+) changes settings on the active pinned simulator in a fixed order: `--appearance light|dark`, `--content-size` (simctl Dynamic Type sizes, such as `large` or `accessibility-extra-large`), `--increase-contrast enabled|disabled`, repeated `--privacy grant|revoke|reset:SERVICE` (at most 8, always scoped to the app's bundle identifier), `--status-bar clean|clear`, `--location LAT,LON|clear` and `--open-url URL`. Appearance, content size and contrast are read back (`sim_read_back_mismatch` otherwise); other settings report `read_back: not_available`. Reports show only the scheme of an opened URL. It never boots or switches simulators.
+
+```sh
+biner sim --project /example/App --appearance dark --content-size accessibility-large --privacy grant:photos --json
+```
 
 `test --affected` seeds a private baseline after a successful full requested suite. Only unambiguous exclusive test-target changes narrow selection; see `result.affected` for rationale and exclusions. Do not combine with `--only` or use as release evidence. `watch --project "$APP" --once --json` requires the active authorized simulator. For repeated serialized launches omit `--once`; bound with `--max-builds 5 --debounce-ms 400 --timeout 300`. Ctrl-C cancels. No background service or takeover.
 
@@ -241,6 +266,8 @@ The simulator commands select the exact pinned **primary** iPhone 17 by default.
 | `test` | Shared Debug Test action and default test plan, one pinned destination, actual XCResult counts and selected tests, with parallel testing off | Universal purchase assertions, CloudKit convergence, accessibility matrices or physical-device QA |
 | `logs` | Recent events attributed to the installed app and matching local crash reports | Complete telemetry, logs purged by the OS, or crash absence |
 | `screenshot` | A complete device PNG, pixel dimensions and capture time | Foreground app, feature correctness or visual parity |
+| `ui` | Ordered idb actions completed on the active pin and the reported interactable elements | Visual correctness or that an action had the intended app effect |
+| `sim` | simctl accepted each setting; appearance, content size and contrast read back | The app's handling of the setting |
 | `archive` | Release device target, signed `.xcarchive` identity and, with `--export`, signed App Store IPA identity and SHA-256 | Apple processing, distribution approval or QA |
 | `release` | Local plan or explicitly authorized, freshly reconciled ASC delivery stages | Apple review timing or storefront availability from submission alone |
 

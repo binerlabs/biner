@@ -292,6 +292,7 @@ pub(crate) fn execute(
     deadline: Deadline,
 ) -> Outcome<PathBuf> {
     let ctx = Context::resolve(host, project, initialize, report, deadline)?;
+    let _ = crate::lineage::repair_xcode_shared(&ctx.root);
     let before = match crate::lineage::fingerprint(&ctx.root, deadline) {
         Ok(lineage) => Some(lineage),
         Err(_) if initialize => None,

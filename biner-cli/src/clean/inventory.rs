@@ -604,7 +604,9 @@ impl Layout {
         match self {
             Self::Class(_) => Some((self, Kind::Any)),
             Self::Slot => match named {
-                b"identity" | b"lock" | b"run-product.json" => file(BuildState),
+                b"identity" | b"lock" | b"run-product.json" | b"test-product.json" => {
+                    file(BuildState)
+                }
                 b"DerivedData" => dir(DerivedData),
                 _ if name.to_str().is_ok_and(attempt) => Some((Self::Attempt, Kind::PrivateDir)),
                 _ => None,

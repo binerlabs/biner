@@ -48,7 +48,7 @@ fn pause(d: Deadline, seconds: u64) -> Outcome {
     d.left().map(|_| ())
 }
 
-pub(super) fn capture(rt: &Runtime<'_>, d: Deadline) -> Outcome<PathBuf> {
+pub(crate) fn capture(rt: &Runtime<'_>, d: Deadline) -> Outcome<PathBuf> {
     let mut previous = None;
     let mut remaining = PROBES;
     pause(d, 1)?;

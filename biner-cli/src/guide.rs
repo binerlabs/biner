@@ -41,6 +41,8 @@ const LEGACY_STEPS: [&[&str]; 16] = [
         "test",
         "logs",
         "screenshot",
+        "ui",
+        "sim",
         "watch",
         "diagnose",
         "localization",

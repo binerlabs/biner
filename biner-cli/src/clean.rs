@@ -369,7 +369,9 @@ impl Scope<'_> {
                 continue;
             };
             result.exclude(
-                format!("{prefix}/{{DerivedData,identity,lock,run-product.json}}"),
+                format!(
+                    "{prefix}/{{DerivedData,identity,lock,run-product.json,test-product.json}}"
+                ),
                 "protected build state",
             );
             let mut children = access::Entries::open(&slot.dir)?;
@@ -378,7 +380,11 @@ impl Scope<'_> {
                 let Some(id) = child.to_str().ok().filter(|s| attempt(s)) else {
                     if !matches!(
                         child.to_bytes(),
-                        b"DerivedData" | b"identity" | b"lock" | b"run-product.json"
+                        b"DerivedData"
+                            | b"identity"
+                            | b"lock"
+                            | b"run-product.json"
+                            | b"test-product.json"
                     ) {
                         result.exclude(format!("{prefix}/<unknown>"), "not a recognized attempt");
                     }

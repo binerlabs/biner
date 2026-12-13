@@ -21,7 +21,7 @@ use std::{
 
 mod audit;
 mod progress;
-mod settle;
+pub(crate) mod settle;
 mod visual;
 
 #[derive(clap::Args)]
@@ -517,6 +517,7 @@ fn prepare(
         }
     }
     fields.declare("visual", true);
+    let _ = lineage::repair_xcode_shared(&p.root);
     let lineage = lineage::fingerprint(&p.root, d)?;
     let fingerprint = plan::digest(&(
         &lineage,

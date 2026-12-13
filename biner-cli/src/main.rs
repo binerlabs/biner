@@ -34,9 +34,11 @@ mod scaffold;
 mod screenshot;
 mod setup;
 mod ship;
+mod sim;
 mod simulator;
 mod status;
 mod testing;
+mod ui;
 mod update;
 mod version;
 mod watch;
@@ -118,6 +120,10 @@ enum Action {
     Aso(aso::Args),
     /// Inventory or remove only approved old, unreferenced Biner build logs.
     Clean(clean::Args),
+    /// Drive the app UI on the active pinned simulator through trusted idb: tap, type, swipe, wait and describe.
+    Ui(ui::Args),
+    /// Set appearance, Dynamic Type, contrast, permissions, status bar, location or open a URL on the active pinned simulator.
+    Sim(sim::Args),
     /// Check this Mac and optionally a native iOS project.
     Doctor {
         /// Write one schema-versioned JSON report.
@@ -198,7 +204,7 @@ enum Action {
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
     },
-    /// Execute the selected shared scheme's iOS tests on one pinned simulator.
+    /// Execute the selected shared scheme's iOS tests on one pinned simulator. Repeated runs on unchanged inputs reuse built test products (result.build_reuse).
     Test {
         #[command(flatten)]
         common: operation::Common,
@@ -234,6 +240,10 @@ enum Action {
         /// Pass a literal argument to the Debug app; repeat as --launch-arg=ARG (max 32).
         #[arg(long, value_name = "ARG", require_equals = true, value_parser = run::parse_launch_arg)]
         launch_arg: Vec<String>,
+        /// After launch, return a settled screenshot, app logs since launch and interactable
+        /// accessibility elements; fails with app_crashed on an attributed crash.
+        #[arg(long)]
+        observe: bool,
         /// Use the peer only for an explicit sequential CloudKit QA phase.
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
@@ -315,6 +325,8 @@ fn main() -> ExitCode {
         Action::Portfolio(args) => metrics::portfolio::run(args),
         Action::Aso(args) => aso::run(args),
         Action::Clean(args) => clean::run(args),
+        Action::Ui(args) => ui::run(args),
+        Action::Sim(args) => sim::run(args),
         Action::Release {
             common,
             archive,
@@ -381,7 +393,15 @@ fn main() -> ExitCode {
             launch_arg,
             simulator,
             if_changed,
-        } => run::run(common, simulator, no_build, &launch_arg, if_changed),
+            observe,
+        } => run::run(
+            common,
+            simulator,
+            no_build,
+            &launch_arg,
+            if_changed,
+            observe,
+        ),
     };
     drop(phase);
     profile::finish(code);

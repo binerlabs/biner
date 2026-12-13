@@ -126,7 +126,10 @@ esac"#,
             Some(&f.root),
             Role::Primary,
             mode,
-            args,
+            crate::run::Launch {
+                args,
+                observe: false,
+            },
             &mut report,
             Deadline(Instant::now() + Duration::from_secs(15)),
         );
@@ -499,6 +502,416 @@ esac"#,
     assert_eq!(before, 4);
     assert_eq!(f.spawns() - before, 1);
     eprintln!("Isolated replay: {before} individual native runs vs 1 grouped, identical cases");
+}
+
+#[test]
+fn test_reuses_built_products_only_for_unchanged_inputs() {
+    use crate::{
+        config::{TestKind, TestSelection},
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        testing::{self, Selection},
+    };
+    if !isolated_runtime_fixture("test_reuses_built_products_only_for_unchanged_inputs") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    f.closed_development_project();
+    let host = f.host();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let fail_reuse = f.base.join("fail-reuse");
+    f.native(&format!(
+        r#"for last; do :; done
+if [ "$last" = test-without-building ] && [ -f {fail_reuse} ]; then exit 65; fi
+/bin/mkdir "${{18}}""#,
+        fail_reuse = shell_path(&fail_reuse),
+    ));
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ xcresulttool:get) /bin/cat {base}/"$4" ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            base = shell_path(&f.base),
+        ),
+    );
+    let device = json!({"deviceId": PRIMARY});
+    let summary = json!({
+        "result":"Passed","totalTestCount":1,"passedTests":1,"failedTests":0,"skippedTests":0,"expectedFailures":0,
+        "devicesAndConfigurations":[{"device":device}],"testFailures":[]
+    });
+    let tree = json!({"devices":[device],"testNodes":[{"name":"Unit","nodeType":"Unit test bundle","children":[
+        {"nodeType":"Test Case","name":"testSave","nodeIdentifier":"Data/testSave()","result":"Passed"}
+    ]}]});
+    write(&f.base.join("summary"), summary.to_string());
+    write(&f.base.join("tests"), tree.to_string());
+    let plan = TestSelection {
+        targets: [("Unit".into(), TestKind::Unit)].into(),
+        plan: None,
+    };
+    let deadline = || Deadline(Instant::now() + Duration::from_secs(15));
+    let invoke = || {
+        let mut report = Report::new("test");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            deadline(),
+        )
+        .unwrap();
+        let cache = rt.cache().unwrap();
+        let selection = Selection::Standard {
+            kind: TestKind::Unit,
+            only: &[],
+            env: &[],
+        };
+        testing::execute(&rt, &cache, &plan, selection, &mut report).unwrap();
+        let action = fs::read_to_string(f.base.join("argv"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned();
+        let report = serde_json::to_value(report).unwrap();
+        let reuse = report["result"]["build_reuse"].as_str().unwrap().to_owned();
+        (action, reuse, cache.test_receipt().exists())
+    };
+    assert_eq!(
+        invoke(),
+        ("test".into(), "no_test_receipt".into(), true),
+        "the first run builds and records its products"
+    );
+    assert_eq!(
+        invoke(),
+        (
+            "test-without-building".into(),
+            "reused_current".into(),
+            true
+        )
+    );
+    write(&f.root.join("App.swift"), "let revision = 2");
+    assert_eq!(invoke(), ("test".into(), "inputs_changed".into(), true));
+    {
+        let mut report = Report::<testing::ResultFields>::new("test");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            deadline(),
+        )
+        .unwrap();
+        rt.cache().unwrap().invalidate_receipts().unwrap();
+    }
+    assert_eq!(invoke(), ("test".into(), "no_test_receipt".into(), true));
+    write(&fail_reuse, "");
+    let before = f.spawns();
+    assert_eq!(
+        invoke(),
+        ("test".into(), "reuse_failed_rebuilt".into(), true),
+        "unusable reused products rebuild once with the same selection"
+    );
+    assert_eq!(f.spawns() - before, 2);
+}
+
+#[test]
+fn run_observe_reports_screen_logs_and_missing_ui_tool() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        run::{Launch, Mode},
+    };
+    if !isolated_runtime_fixture("run_observe_reports_screen_logs_and_missing_ui_tool") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let app = f.home.join(format!(
+        "Library/Developer/CoreSimulator/Devices/{PRIMARY}/data/Containers/Bundle/Application/{PEER}/Fixture.app"
+    ));
+    fs::create_dir_all(f.home.join("Library/Logs/DiagnosticReports")).unwrap();
+    let png = f.base.join("screen.png");
+    let mut frame = image::RgbImage::new(64, 64);
+    for x in 10..54 {
+        frame.put_pixel(x, 32, image::Rgb([255; 3]));
+    }
+    frame.save(&png).unwrap();
+    f.native(&format!(
+        r#"case "${{11}}" in
+ build)
+  app="${{10}}/Build/Products/Debug-iphonesimulator/Fixture.app"
+  /bin/mkdir -p "$app"
+  printf '%s' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.fixture.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>' > "$app/Info.plist"
+  printf executable > "$app/Fixture"
+  /bin/chmod 700 "$app/Fixture"
+  printf "Validate %s (in target '%s' from project '%s')\n" "$app" '{TARGET}' '{PROJECT}' ;;
+ *) exit 91 ;;
+esac"#
+    ));
+    let active = inventory(
+        vec![device(PRIMARY, "Booted"), device(PEER, "Shutdown")],
+        vec![runtime("27.0", "arm64")],
+    );
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ vtool:*) printf ' platform IOSSIMULATOR\n' ;;
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ simctl:install) /bin/mkdir -p {app}; /bin/cp "$4/Info.plist" "$4/Fixture" {app} ;;
+ simctl:launch) [ "$4" = {PRIMARY} ] || exit 91; printf '%s: 4321\n' "$5" ;;
+ simctl:io) [ "$4" = screenshot ] && [ "$5" = --type=png ] || exit 91; /bin/cp {png} "$6" ;;
+ simctl:get_app_container) printf '%s\n' {app} ;;
+ simctl:spawn) printf '%s\n' '{{"finished":1,"count":0}}' ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            app = shell_path(&app),
+            png = shell_path(&png),
+        ),
+    );
+    let mut report = Report::new("run");
+    crate::run::execute(
+        &f.host(),
+        Some(&f.root),
+        Role::Primary,
+        Mode::Build,
+        Launch {
+            args: &[],
+            observe: true,
+        },
+        &mut report,
+        Deadline(Instant::now() + Duration::from_secs(60)),
+    )
+    .unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    let observation = &report["result"]["observation"];
+    assert_eq!(observation["screenshot_status"], "captured", "{report}");
+    assert_eq!(observation["logs_status"], "captured", "{report}");
+    assert_eq!(observation["accessibility_status"], "ui_tool_unavailable");
+    assert_eq!(observation["logs"]["unified_log"], "verified");
+    assert_eq!(report["stage"], "observed");
+    let screenshot = observation["screenshot"].as_str().unwrap();
+    assert!(Path::new(screenshot).is_file());
+    assert!(
+        report["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "device_screenshot" && a["path"] == screenshot)
+    );
+}
+
+#[test]
+fn ui_runs_ordered_actions_through_a_private_companion() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        ui::{self, Idb, UiAction},
+    };
+    if !isolated_runtime_fixture("ui_runs_ordered_actions_through_a_private_companion") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+        ),
+    );
+    let pid_file = f.base.join("companion-pid");
+    let argv = f.base.join("idb-argv");
+    let companion = f.base.join("idb_companion");
+    let client = f.base.join("idb");
+    script(
+        &companion,
+        &format!(
+            r#"[ "$1" = --udid ] && [ "$2" = {PRIMARY} ] && [ "$3" = --grpc-domain-sock ] || exit 91
+printf '%s' "$$" > {pid}
+exec /usr/bin/nc -lU "$4""#,
+            pid = shell_path(&pid_file),
+        ),
+    );
+    script(
+        &client,
+        &format!(
+            r#"printf '%s ' "$@" >> {argv}
+printf '\n' >> {argv}
+for last; do :; done
+case "$4" in
+ describe-all) printf '%s' '[{{"AXLabel":"Continue","AXUniqueId":"cta.continue","type":"Button","frame":{{"x":1,"y":2,"width":3,"height":4}}}}]' ;;
+ wait) if [ "$last" = missing ]; then exit 1; fi ;;
+esac
+exit 0"#,
+            argv = shell_path(&argv),
+        ),
+    );
+    let idb = Idb { client, companion };
+    let host = f.host();
+    let invoke = |actions: &[UiAction]| {
+        let mut report = Report::new("ui");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(30)),
+        )
+        .unwrap();
+        let result = ui::execute(&rt, &idb, actions, false, 10, &mut report);
+        let pid: i32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the companion stops when the call returns"
+        );
+        fs::remove_file(&pid_file).unwrap();
+        (
+            result.map_err(|e| e.code),
+            serde_json::to_value(report).unwrap(),
+        )
+    };
+    let (result, report) = invoke(&[
+        UiAction::TapId("cta.continue".into()),
+        UiAction::Type("hi".into()),
+        UiAction::WaitId("missing".into()),
+        UiAction::Tap { x: 1, y: 1 },
+    ]);
+    assert_eq!(result, Err("ui_element_not_found"));
+    let statuses: Vec<_> = report["result"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(statuses, ["done", "done", "failed", "not_run"]);
+    assert!(
+        !report.to_string().contains("\"hi\""),
+        "text is never echoed"
+    );
+    let calls = fs::read_to_string(&argv).unwrap();
+    let first = calls.lines().next().unwrap();
+    assert!(first.starts_with("--companion "), "{first}");
+    assert!(
+        first.ends_with(" ui tap --match-key AXUniqueId --json -- cta.continue "),
+        "{first}"
+    );
+    assert_eq!(calls.lines().count(), 3, "no action runs after a failure");
+    let (result, report) = invoke(&[]);
+    assert_eq!(result, Ok(()));
+    let elements = report["result"]["elements"].as_array().unwrap();
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0]["id"], "cta.continue");
+    assert_eq!(elements[0]["role"], "Button");
+    assert_eq!(elements[0]["frame"]["height"], 4.0);
+    assert_eq!(report["stage"], "ui_done");
+}
+
+#[test]
+fn sim_applies_settings_in_order_and_reads_back_appearance() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        sim::{self, Appearance, Settings, StatusBar},
+    };
+    if !isolated_runtime_fixture("sim_applies_settings_in_order_and_reads_back_appearance") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let log = f.base.join("simctl");
+    let state = f.base.join("appearance");
+    let wrong = f.base.join("report-light");
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:ui) printf '%s\n' "$*" >> {log}
+  if [ "$#" = 5 ]; then printf '%s' "$5" > {state}
+  elif [ -f {wrong} ]; then printf 'light\n'
+  else /bin/cat {state}; printf '\n'; fi ;;
+ simctl:*) printf '%s\n' "$*" >> {log} ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            log = shell_path(&log),
+            state = shell_path(&state),
+            wrong = shell_path(&wrong),
+        ),
+    );
+    let settings = Settings {
+        appearance: Some(Appearance::Dark),
+        privacy: vec![sim::parse_privacy("grant:photos").unwrap()],
+        status_bar: Some(StatusBar::Clean),
+        open_url: Some("myapp://x".into()),
+        ..Settings::default()
+    };
+    let host = f.host();
+    let invoke = || {
+        let mut report = Report::new("sim");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+        let result = sim::execute(&rt, &settings, &mut report).map_err(|e| e.code);
+        (result, serde_json::to_value(report).unwrap())
+    };
+    let (result, report) = invoke();
+    result.unwrap();
+    let calls: Vec<_> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert_eq!(calls[0], format!("simctl ui {PRIMARY} appearance dark"));
+    assert_eq!(calls[1], format!("simctl ui {PRIMARY} appearance"));
+    assert_eq!(
+        calls[2],
+        format!("simctl privacy {PRIMARY} grant photos com.fixture.app")
+    );
+    assert!(
+        calls[3].starts_with(&format!("simctl status_bar {PRIMARY} override --time 9:41")),
+        "{}",
+        calls[3]
+    );
+    assert_eq!(calls[4], format!("simctl openurl {PRIMARY} myapp://x"));
+    let applied = report["result"]["applied"].as_array().unwrap();
+    assert_eq!(applied[0]["read_back"], "verified");
+    assert_eq!(
+        applied[3]["value"], "myapp:",
+        "only the URL scheme is reported"
+    );
+    assert!(!report.to_string().contains("myapp://x"));
+    write(&wrong, "");
+    assert_eq!(invoke().0, Err("sim_read_back_mismatch"));
 }
 
 #[test]

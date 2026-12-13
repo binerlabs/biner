@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -73,6 +73,117 @@ pub(crate) fn entry_problem(meta: &fs::Metadata) -> &'static str {
         "is not a regular file or directory."
     }
 }
+
+const SKIPPED_DIRS: [&str; 5] = [".git", "build", "DerivedData", ".build", "node_modules"];
+
+/// Removes group/other write bits that Xcode leaves on owner-owned `xcshareddata` folders.
+///
+/// Only real directories and regular files owned by the effective user change; symbolic
+/// links, foreign-owned entries and everything outside Xcode shared data stay untouched,
+/// so the proof and lineage checks still reject them. Returns the number of entries changed.
+pub(crate) fn repair_xcode_shared(root: &Path) -> io::Result<usize> {
+    let mut bundles = Vec::new();
+    xcode_bundles(root, true, &mut bundles)?;
+    let mut budget = 5_000;
+    let mut changed = 0;
+    for bundle in bundles {
+        repair_tree(&bundle.join("xcshareddata"), 0, &mut budget, &mut changed)?;
+        let workspace = bundle.join("project.xcworkspace");
+        if real_dir(&workspace)? {
+            repair_tree(
+                &workspace.join("xcshareddata"),
+                0,
+                &mut budget,
+                &mut changed,
+            )?;
+        }
+    }
+    Ok(changed)
+}
+
+/// Collects real Xcode project and workspace directories in `dir`, and one level below it.
+fn xcode_bundles(dir: &Path, descend: bool, bundles: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in read_dir_or_empty(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !real_dir(&path)? {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace") {
+            bundles.push(path);
+        } else if descend && !SKIPPED_DIRS.contains(&name.as_ref()) {
+            // An unreadable sibling folder must not prevent repairing the others.
+            let _ = xcode_bundles(&path, false, bundles);
+        }
+    }
+    Ok(())
+}
+
+fn read_dir_or_empty(path: &Path) -> io::Result<Vec<io::Result<fs::DirEntry>>> {
+    match fs::read_dir(path) {
+        Ok(entries) => Ok(entries.collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn real_dir(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn repair_tree(
+    path: &Path,
+    depth: usize,
+    budget: &mut usize,
+    changed: &mut usize,
+) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if depth > 8 || *budget == 0 {
+        return Ok(());
+    }
+    *budget -= 1;
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !meta.is_dir() && !meta.is_file() {
+        return Ok(());
+    }
+    if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 != 0 {
+        // Change the opened inode, never a path that was swapped for a link meanwhile.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let opened = file.metadata()?;
+        if opened.dev() == meta.dev() && opened.ino() == meta.ino() {
+            file.set_permissions(fs::Permissions::from_mode(opened.mode() & 0o7755))?;
+            *changed += 1;
+        }
+    }
+    if meta.is_dir() {
+        for entry in read_dir_or_empty(path)? {
+            repair_tree(&entry?.path(), depth + 1, budget, changed)?;
+        }
+    }
+    Ok(())
+}
+
 fn git(root: &Path) -> Command {
     let mut command = Command::new("/usr/bin/git");
     command
@@ -373,6 +484,89 @@ pub(crate) fn fingerprint(root: &Path, d: Deadline) -> Outcome<Lineage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_only_owned_xcode_shared_folders() {
+        use std::{
+            os::unix::fs::{PermissionsExt, symlink},
+            time::{Duration, Instant},
+        };
+        let mode = |path: &Path| path.symlink_metadata().unwrap().mode() & 0o7777;
+        let set = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("checkout");
+        fs::create_dir(&root).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Fixture",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "baseline",
+            ],
+        ] {
+            assert!(
+                Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("PATH", process::SYSTEM_PATH)
+                    .env("HOME", &root)
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let shared = root.join("App.xcodeproj/project.xcworkspace/xcshareddata");
+        let configuration = shared.join("swiftpm/configuration");
+        fs::create_dir_all(&configuration).unwrap();
+        for dir in [&shared, &shared.join("swiftpm"), &configuration] {
+            set(dir, 0o775);
+        }
+        let resolved = shared.join("swiftpm/Package.resolved");
+        fs::write(&resolved, "{}").unwrap();
+        set(&resolved, 0o664);
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "target").unwrap();
+        set(&outside, 0o664);
+        let link = configuration.join("link");
+        symlink(&outside, &link).unwrap();
+        fs::create_dir(root.join("Sources")).unwrap();
+        let source = root.join("Sources/A.swift");
+        fs::write(&source, "let a = 1").unwrap();
+        set(&source, 0o664);
+
+        assert_eq!(repair_xcode_shared(&root).unwrap(), 4);
+        for dir in [&shared, &shared.join("swiftpm"), &configuration] {
+            assert_eq!(mode(dir), 0o755, "{}", dir.display());
+        }
+        assert_eq!(mode(&resolved), 0o644);
+        assert_eq!(mode(&source), 0o664, "only Xcode shared data is repaired");
+        assert_eq!(mode(&outside), 0o664, "links are never followed");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(repair_xcode_shared(&root).unwrap(), 0);
+
+        fs::remove_file(&link).unwrap();
+        let d = Deadline(Instant::now() + Duration::from_secs(15));
+        let error = fingerprint(&root, d).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("\"Sources/A.swift\" is group- or world-writable"),
+            "{}",
+            error.message
+        );
+        set(&source, 0o644);
+        assert!(fingerprint(&root, d).is_ok());
+    }
+
     #[test]
     fn native_content_and_mode_matter_even_at_same_revision() {
         use std::{

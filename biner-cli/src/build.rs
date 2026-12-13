@@ -126,7 +126,7 @@ pub(crate) fn compile(
 ) -> Result<(), Failed> {
     let _phase = crate::profile::phase("xcodebuild");
     cache
-        .invalidate_run_receipt()
+        .invalidate_receipts()
         .map_err(|_| (FailureCode::IoError, CACHE_IO.into()))?;
     report.derived_data_path = Some(path_text(&cache.derived));
     let (log, log_path) = cache
@@ -239,11 +239,19 @@ impl Cache {
         })
     }
 
-    pub(crate) fn invalidate_run_receipt(&self) -> io::Result<()> {
-        match fs::remove_file(self.slot.join("run-product.json")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+    /// Removes the run and test product receipts; both are rewritten only after verification.
+    pub(crate) fn invalidate_receipts(&self) -> io::Result<()> {
+        for path in [self.slot.join("run-product.json"), self.test_receipt()] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
         }
+        Ok(())
+    }
+
+    pub(crate) fn test_receipt(&self) -> PathBuf {
+        self.slot.join("test-product.json")
     }
 
     pub(crate) fn log(&self) -> io::Result<(File, PathBuf)> {
