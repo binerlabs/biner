@@ -138,8 +138,19 @@ fn destination(cwd: &Path, path: &Path) -> Outcome<PathBuf> {
     }
     let full: PathBuf = cwd.join(path).components().collect();
     let parent = full.parent().ok_or_else(bad_output)?;
-    if parent.canonicalize().ok().as_deref() != Some(parent) {
-        return Err(bad_output());
+    match parent.canonicalize() {
+        Ok(canonical) if canonical == parent => {}
+        // macOS temporary and /var paths are links into /private; name the real directory.
+        Ok(canonical) => {
+            return Err(Failed::new(
+                "unsafe_output",
+                format!(
+                    "The output directory resolves through a symbolic link. Use its canonical path instead: {} (for example $(realpath \"$TMPDIR\") on macOS).",
+                    build::path_text(&canonical)
+                ),
+            ));
+        }
+        Err(_) => return Err(bad_output()),
     }
     let uid = unsafe { libc::geteuid() };
     for (i, ancestor) in parent.ancestors().enumerate() {
@@ -278,5 +289,14 @@ mod tests {
         ] {
             assert!(destination(&base, Path::new(bad)).is_err());
         }
+        // A linked directory is still refused, but the message names the real directory.
+        let linked = destination(&base, Path::new("alias/next.png")).unwrap_err();
+        assert_eq!(linked.code, "unsafe_output");
+        assert!(
+            linked.message.contains(&build::path_text(&base)),
+            "{}",
+            linked.message
+        );
+        assert!(destination(&base, Path::new("next.png")).is_ok());
     }
 }

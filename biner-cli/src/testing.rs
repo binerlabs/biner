@@ -38,6 +38,52 @@ pub(crate) struct ResultFields {
     app_specific_qa: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     affected: Option<affected::Decision>,
+    /// Names (never values) of variables forwarded to the test runner.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    test_env: Vec<String>,
+}
+
+/// One non-secret `NAME=VALUE` forwarded to the test process as `TEST_RUNNER_NAME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TestEnv {
+    pub name: String,
+    pub value: String,
+}
+
+pub(crate) const MAX_TEST_ENV: usize = 8;
+
+pub(crate) fn parse_test_env(raw: &str) -> Result<TestEnv, &'static str> {
+    let (name, value) = raw.split_once('=').ok_or("use NAME=VALUE for --test-env")?;
+    let mut chars = name.chars();
+    if name.len() > 64
+        || !chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        || !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(
+            "--test-env names use 1–64 characters: an uppercase letter, then A–Z, 0–9 or _",
+        );
+    }
+    if name.starts_with("BINER_") {
+        return Err("--test-env cannot set BINER_ variables; they are reserved for biner qa");
+    }
+    if value.len() > 256 || value.chars().any(char::is_control) {
+        return Err("--test-env values must be at most 256 bytes without control characters");
+    }
+    Ok(TestEnv {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    })
+}
+
+fn checked_env(env: &[TestEnv]) -> Outcome<Vec<String>> {
+    let mut names = BTreeSet::new();
+    if env.len() > MAX_TEST_ENV || !env.iter().all(|e| names.insert(e.name.as_str())) {
+        return Err(Failed::new(
+            "invalid_test_env",
+            "Use at most 8 distinct --test-env names per run.",
+        ));
+    }
+    Ok(names.into_iter().map(str::to_owned).collect())
 }
 
 /// Unredacted identifiers are kept private and evaluated before the report's display cap.
@@ -75,6 +121,7 @@ pub(crate) enum Selection<'a> {
     Standard {
         kind: TestKind,
         only: &'a [String],
+        env: &'a [TestEnv],
     },
     Batch {
         ids: &'a [&'a str],
@@ -208,6 +255,7 @@ pub(crate) fn run(
     kind: TestKind,
     only: &[String],
     affected: bool,
+    env: &[TestEnv],
 ) -> u8 {
     Report::<ResultFields>::perform("test", &common, |report, deadline| {
         report.result.simulator_role = role;
@@ -232,7 +280,7 @@ pub(crate) fn run(
                 &rt,
                 &cache,
                 &plan,
-                Selection::Standard { kind, only },
+                Selection::Standard { kind, only, env },
                 report,
             )
         }
@@ -247,13 +295,22 @@ pub(crate) fn execute(
     report: &mut Report<ResultFields>,
 ) -> Outcome {
     let deadline = rt.deadline;
+    let mut env: &[TestEnv] = &[];
     let (targets, only, filter_targets, batch) = match selection {
-        Selection::Standard { kind, only } => (
-            selected_targets(plan, kind, only)?,
+        Selection::Standard {
+            kind,
             only,
-            kind != TestKind::All,
-            None,
-        ),
+            env: extra,
+        } => {
+            report.result.test_env = checked_env(extra)?;
+            env = extra;
+            (
+                selected_targets(plan, kind, only)?,
+                only,
+                kind != TestKind::All,
+                None,
+            )
+        }
         Selection::Affected { kind, targets } => {
             if targets.is_empty() || !targets.is_subset(&selected_targets(plan, kind, &[])?) {
                 return Err(evidence_error());
@@ -307,6 +364,9 @@ pub(crate) fn execute(
     .arg(&result_path);
     if let Some(name) = &plan.plan {
         cmd.args(["-testPlan", name]);
+    }
+    for variable in env {
+        cmd.env(format!("TEST_RUNNER_{}", variable.name), &variable.value);
     }
     if let Some((ids, run_id, phase)) = batch {
         cmd.env("TEST_RUNNER_BINER_QA_RUN_ID", run_id)
@@ -396,6 +456,19 @@ pub(crate) fn execute(
 
 fn evidence_error() -> Failed {
     Failed::new("test_evidence_unverified", EVIDENCE)
+}
+
+fn selected_tests_not_found(only: &[String]) -> Failed {
+    let mut listed = only.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    if only.len() > 4 {
+        listed.push_str(", …");
+    }
+    Failed::blocked(
+        "selected_tests_not_found",
+        format!(
+            "Xcode ran no test for the selection ({listed}). Check the identifiers; if the test file is new and the project is generated (for example XcodeGen), regenerate the Xcode project so the file is a member of its test target, then retry."
+        ),
+    )
 }
 
 fn no_matching_tests() -> Failed {
@@ -512,6 +585,11 @@ fn verify_results(
     fields: &mut ResultFields,
     clean: &mut impl FnMut(&str) -> String,
 ) -> Outcome {
+    // Xcode reports success when `-only-testing` matches nothing, for example a test
+    // file that was never added to a generated project.
+    if !only.is_empty() && summary.total_test_count == 0 {
+        return Err(selected_tests_not_found(only));
+    }
     let correct = |d: &Device| d.device_id.eq_ignore_ascii_case(pin);
     if tree.devices.len() != 1
         || !tree.devices.iter().all(correct)
@@ -986,5 +1064,62 @@ mod tests {
         .unwrap();
         assert_eq!(fields.cases[0].identifier, "Fast/Fast/testExample()");
         assert!(serde_json::from_value::<Summary>(json!({"result":"Passed"})).is_err());
+    }
+
+    #[test]
+    fn test_env_accepts_plain_names_and_never_reserved_or_unsafe_values() {
+        let ok = parse_test_env("MENDLET_INIT_CK_SCHEMA=1").unwrap();
+        assert_eq!(
+            (ok.name.as_str(), ok.value.as_str()),
+            ("MENDLET_INIT_CK_SCHEMA", "1")
+        );
+        assert_eq!(parse_test_env("EMPTY=").unwrap().value, "");
+        for bad in [
+            "NOVALUE",
+            "lower=1",
+            "1ABC=1",
+            "A-B=1",
+            "BINER_QA_PHASE=x",
+            "A=\n",
+            "=1",
+        ] {
+            assert!(parse_test_env(bad).is_err(), "{bad}");
+        }
+        assert!(parse_test_env(&format!("A={}", "x".repeat(257))).is_err());
+        let twice = [
+            parse_test_env("A=1").unwrap(),
+            parse_test_env("A=2").unwrap(),
+        ];
+        assert_eq!(checked_env(&twice).unwrap_err().code, "invalid_test_env");
+        let many: Vec<_> = (0..9)
+            .map(|i| parse_test_env(&format!("A{i}=1")).unwrap())
+            .collect();
+        assert!(checked_env(&many).is_err());
+        assert_eq!(checked_env(&many[..8]).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn a_selection_that_runs_no_test_names_the_missing_selector() {
+        let pin = "11111111-1111-1111-1111-111111111111";
+        let device = json!({"deviceId":pin});
+        let summary = json!({"result":"Passed","totalTestCount":0,"passedTests":0,"failedTests":0,"skippedTests":0,"expectedFailures":0,"devicesAndConfigurations":[{"device":device}],"testFailures":[]});
+        let tree = json!({"devices":[device],"testNodes":[{"name":"UI","nodeType":"UI test bundle","children":[]}]});
+        let err = verify_results(
+            serde_json::from_value(summary).unwrap(),
+            serde_json::from_value(tree).unwrap(),
+            &["UI"].into(),
+            &["UI/NewSuite".into()],
+            pin,
+            &mut ResultFields::default(),
+            &mut str::to_owned,
+        )
+        .unwrap_err();
+        assert!(err.blocked);
+        assert_eq!(err.code, "selected_tests_not_found");
+        assert!(
+            err.message.contains("UI/NewSuite") && err.message.contains("regenerate"),
+            "{}",
+            err.message
+        );
     }
 }

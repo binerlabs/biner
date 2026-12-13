@@ -18,11 +18,60 @@ pub(crate) struct Lineage {
     pub revision: String,
     pub sha256: String,
 }
+const LINEAGE: &str = "Use a committed Git checkout with local, owned native inputs, locked dependencies, no submodules, dynamic build phases or linked external sources.";
+
 fn unknown() -> Failed {
+    Failed::blocked("source_lineage_unverified", LINEAGE)
+}
+
+// Names the first input that breaks the lineage proof so the next action is exact.
+fn rejected(relative: &Path, reason: &str) -> Failed {
     Failed::blocked(
         "source_lineage_unverified",
-        "Use a committed Git checkout with local, owned native inputs, locked dependencies, no submodules, dynamic build phases or linked external sources.",
+        format!("{LINEAGE} First problem: {} {reason}", input_path(relative)),
     )
+}
+
+pub(crate) const TOO_LARGE: &str = "exceeds the bounded input scan (entry count or total size); remove generated or unrelated files from the app checkout.";
+pub(crate) const NESTED_GIT: &str = "is a nested Git repository or submodule entry.";
+const WRITABLE: &str = "is group- or world-writable; remove those permission bits (for example chmod -R go-w on it; Xcode can recreate shared workspace folders this way), then retry.";
+const NOT_OWNED: &str = "is not owned by the current user.";
+
+/// Project-relative path for a diagnostic: printable, bounded and quoted.
+pub(crate) fn input_path(relative: &Path) -> String {
+    let text = relative.to_string_lossy();
+    let text = if text.is_empty() { "." } else { &text };
+    let mut clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(160)
+        .collect();
+    if text.chars().count() > 160 {
+        clean.push('…');
+    }
+    format!("\"{clean}\"")
+}
+
+/// Why an input cannot be trusted as owner-controlled, if it cannot.
+pub(crate) fn ownership_problem(meta: &fs::Metadata) -> Option<&'static str> {
+    if meta.uid() != unsafe { libc::geteuid() } {
+        Some(NOT_OWNED)
+    } else if meta.mode() & 0o022 != 0 {
+        Some(WRITABLE)
+    } else {
+        None
+    }
+}
+
+/// Why an entry that is neither a directory nor a single-link regular file is refused.
+pub(crate) fn entry_problem(meta: &fs::Metadata) -> &'static str {
+    if meta.file_type().is_symlink() {
+        "is a symbolic link; replace it with a regular file or directory inside the project."
+    } else if meta.is_file() {
+        "is a regular file with more than one hard link."
+    } else {
+        "is not a regular file or directory."
+    }
 }
 fn git(root: &Path) -> Command {
     let mut command = Command::new("/usr/bin/git");
@@ -218,24 +267,28 @@ impl Walk<'_> {
             {
                 continue;
             }
-            if matches!(name, ".git" | ".gitmodules") {
-                return Err(unknown());
-            }
             let file = path.join(name);
-            let meta = file.symlink_metadata()?;
-            if meta.uid() != unsafe { libc::geteuid() }
-                || meta.mode() & 0o022 != 0
-                || (!meta.is_dir() && !meta.is_file())
-            {
-                return Err(unknown());
+            let relative = file.strip_prefix(self.root).unwrap();
+            if matches!(name, ".git" | ".gitmodules") {
+                return Err(rejected(relative, NESTED_GIT));
             }
-            self.field(file.strip_prefix(self.root).unwrap().as_os_str().as_bytes());
+            let meta = file.symlink_metadata()?;
+            if let Some(reason) = ownership_problem(&meta) {
+                return Err(rejected(relative, reason));
+            }
+            if !meta.is_dir() && !meta.is_file() {
+                return Err(rejected(relative, entry_problem(&meta)));
+            }
+            self.field(relative.as_os_str().as_bytes());
             self.field(&meta.mode().to_be_bytes());
             if meta.is_dir() {
                 self.visit(&file, depth + 1)?;
                 continue;
             }
-            self.bytes = self.bytes.checked_sub(meta.len()).ok_or_else(unknown)?;
+            self.bytes = self
+                .bytes
+                .checked_sub(meta.len())
+                .ok_or_else(|| rejected(relative, TOO_LARGE))?;
             if name == "Package.resolved" && meta.len() > 0 {
                 self.locked = true;
             }
@@ -245,10 +298,10 @@ impl Walk<'_> {
                 || name == "contents.xcworkspacedata"
             {
                 if meta.len() > 8 * 1024 * 1024 {
-                    return Err(unknown());
+                    return Err(rejected(relative, TOO_LARGE));
                 }
                 let text = fs::read_to_string(&file)?;
-                if [
+                if let Some(bad) = [
                     "PBXShellScriptBuildPhase",
                     "XCLocalSwiftPackageReference",
                     "<absolute>",
@@ -258,10 +311,15 @@ impl Walk<'_> {
                     "path = /",
                     "path = \"/",
                 ]
-                .iter()
-                .any(|bad| text.contains(bad))
+                .into_iter()
+                .find(|bad| text.contains(bad))
                 {
-                    return Err(unknown());
+                    return Err(rejected(
+                        relative,
+                        &format!(
+                            "contains `{bad}` (a script build phase, local package, absolute or parent-relative path)."
+                        ),
+                    ));
                 }
                 if name.ends_with(".xcconfig")
                     && text
@@ -270,7 +328,10 @@ impl Walk<'_> {
                         .filter(|l| l.starts_with("#include"))
                         .any(|l| l.contains('$') || l.contains("\"/"))
                 {
-                    return Err(unknown());
+                    return Err(rejected(
+                        relative,
+                        "has an #include with a variable or absolute path.",
+                    ));
                 }
                 self.packages |= text.contains("XCRemoteSwiftPackageReference");
             }
@@ -293,7 +354,15 @@ pub(crate) fn fingerprint(root: &Path, d: Deadline) -> Outcome<Lineage> {
     walk.field(b"biner-native-v1");
     walk.field(rev.as_bytes());
     walk.visit(root, 0)?;
-    if walk.packages && !walk.locked || revision(root, d)? != rev {
+    if walk.packages && !walk.locked {
+        return Err(Failed::blocked(
+            "source_lineage_unverified",
+            format!(
+                "{LINEAGE} First problem: the Xcode project uses remote Swift packages but no nonempty Package.resolved is present; resolve packages once and keep the lock file."
+            ),
+        ));
+    }
+    if revision(root, d)? != rev {
         return Err(unknown());
     }
     Ok(Lineage {
@@ -354,6 +423,38 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         assert_ne!(read(), second);
         symlink(&path, root.join("other")).unwrap();
-        assert!(fingerprint(&root, d).is_err());
+        let error = fingerprint(&root, d).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("First problem: \"other\" is a symbolic link"),
+            "{}",
+            error.message
+        );
+        fs::remove_file(root.join("other")).unwrap();
+        let shared = root.join("App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm");
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        let error = fingerprint(&root, d).unwrap_err();
+        assert_eq!(error.code, "source_lineage_unverified");
+        assert!(
+            error.message.contains("\"App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm\" is group- or world-writable"),
+            "{}",
+            error.message
+        );
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            root.join("App.xcodeproj/project.pbxproj"),
+            "isa = XCRemoteSwiftPackageReference;",
+        )
+        .unwrap();
+        let error = fingerprint(&root, d).unwrap_err();
+        assert!(
+            error.message.contains("no nonempty Package.resolved"),
+            "{}",
+            error.message
+        );
+        fs::write(shared.join("Package.resolved"), "{}").unwrap();
+        assert!(fingerprint(&root, d).is_ok());
     }
 }

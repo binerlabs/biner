@@ -42,6 +42,9 @@ pub(crate) struct ResultFields {
     build: Option<BuildSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_reuse: Option<&'static str>,
+    /// Why reuse could not be proven, naming the first blocking input when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_reuse_detail: Option<String>,
     installation_disposition: Option<&'static str>,
     process_status: Option<&'static str>,
     installed: bool,
@@ -365,6 +368,7 @@ fn development_guard(
         Err(e) if interrupted(&e) => Err(e),
         Err(e) => {
             report.result.source_reuse = Some(e.code);
+            report.result.source_reuse_detail = Some(e.message);
             Ok(None)
         }
     }

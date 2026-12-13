@@ -215,6 +215,10 @@ enum Action {
         /// Use the peer only for an explicit sequential CloudKit QA phase.
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
+        /// Forward a non-secret NAME=VALUE to the test process as TEST_RUNNER_NAME (max 8).
+        /// Only names are reported. BINER_ names are reserved for biner qa.
+        #[arg(long, value_name = "NAME=VALUE", value_parser = testing::parse_test_env)]
+        test_env: Vec<testing::TestEnv>,
     },
     /// Build, install and launch the intended iOS app on a pinned simulator.
     /// No separate build needed. JSON result.build records compilation even if launch fails.
@@ -349,7 +353,8 @@ fn main() -> ExitCode {
             only,
             simulator,
             affected,
-        } => testing::run(common, simulator, kind, &only, affected),
+            test_env,
+        } => testing::run(common, simulator, kind, &only, affected, &test_env),
         Action::Doctor {
             json,
             auth,

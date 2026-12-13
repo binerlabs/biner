@@ -143,6 +143,17 @@ fn unknown() -> Failed {
     )
 }
 
+// Names the first input that prevents a proof so the next action is exact.
+fn rejected(relative: &Path, reason: &str) -> Failed {
+    Failed::blocked(
+        "development_inputs_unverified",
+        format!(
+            "Could not prove bounded, local development inputs: {} {reason}",
+            crate::lineage::input_path(relative)
+        ),
+    )
+}
+
 struct Scan<'a> {
     root: &'a Path,
     deadline: Deadline,
@@ -167,13 +178,16 @@ impl Scan<'_> {
             return Err(unknown());
         }
         self.deadline.left()?;
-        self.entries = self.entries.checked_sub(1).ok_or_else(unknown)?;
         let relative = path.strip_prefix(self.root).map_err(|_| unknown())?;
+        self.entries = self
+            .entries
+            .checked_sub(1)
+            .ok_or_else(|| rejected(relative, crate::lineage::TOO_LARGE))?;
         let meta = path.symlink_metadata().map_err(scan_io)?;
         let before = stamp(&meta);
         let proof = matches!(self.scope, Scope::Proof);
-        if proof && (meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0) {
-            return Err(unknown());
+        if proof && let Some(reason) = crate::lineage::ownership_problem(&meta) {
+            return Err(rejected(relative, reason));
         }
         field(&mut self.generation, relative.as_os_str().as_bytes());
         if proof || !meta.is_dir() {
@@ -183,19 +197,19 @@ impl Scan<'_> {
             let mut names = Vec::new();
             for (index, entry) in fs::read_dir(path).map_err(scan_io)?.enumerate() {
                 if index > MAX_ENTRIES {
-                    return Err(unknown());
+                    return Err(rejected(relative, crate::lineage::TOO_LARGE));
                 }
                 let name = entry.map_err(scan_io)?.file_name();
                 let name = name.to_str().ok_or_else(unknown)?;
                 if !ignored(name, depth, self.scope) {
                     if matches!(name, ".git" | ".gitmodules") && proof {
-                        return Err(unknown());
+                        return Err(rejected(&relative.join(name), crate::lineage::NESTED_GIT));
                     }
                     names.push(name.to_owned());
                 }
             }
             if names.len() > self.entries {
-                return Err(unknown());
+                return Err(rejected(relative, crate::lineage::TOO_LARGE));
             }
             names.sort_unstable();
             // Empty directories can be inputs (for example, a folder resource).
@@ -228,7 +242,10 @@ impl Scan<'_> {
                 if stamp(&file.metadata()?) != before {
                     return Err(changed());
                 }
-                self.bytes = self.bytes.checked_sub(meta.len()).ok_or_else(unknown)?;
+                self.bytes = self
+                    .bytes
+                    .checked_sub(meta.len())
+                    .ok_or_else(|| rejected(relative, crate::lineage::TOO_LARGE))?;
                 let mut hash = Sha256::new();
                 hash.update([2]);
                 hash.update(meta.mode().to_be_bytes());
@@ -256,7 +273,7 @@ impl Scan<'_> {
                     .insert(relative.to_owned(), hash.finalize().into());
             }
         } else {
-            return Err(unknown());
+            return Err(rejected(relative, crate::lineage::entry_problem(&meta)));
         }
         if stamp(&path.symlink_metadata().map_err(scan_io)?) != before {
             return Err(changed());
@@ -528,5 +545,34 @@ mod tests {
         symlink("/unverified/Swift", root.join("Linked.swift")).unwrap();
         assert_ne!(initial, watched());
         assert!(capture(root, Scope::Proof, true).is_err());
+    }
+
+    #[test]
+    fn proof_failures_name_the_first_blocking_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let message = |root: &Path| match capture(root, Scope::Proof, false) {
+            Err(e) => (e.code, e.message),
+            Ok(_) => panic!("proof unexpectedly succeeded"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let shared = root.join("App.xcodeproj/project.xcworkspace/xcshareddata");
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        let (code, text) = message(root);
+        assert_eq!(code, "development_inputs_unverified");
+        assert!(
+            text.contains("\"App.xcodeproj/project.xcworkspace/xcshareddata\""),
+            "{text}"
+        );
+        assert!(text.contains("group- or world-writable"), "{text}");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(capture(root, Scope::Proof, false).is_ok());
+        symlink("/unverified/Swift", root.join("Linked.swift")).unwrap();
+        let (_, text) = message(root);
+        assert!(
+            text.contains("\"Linked.swift\" is a symbolic link"),
+            "{text}"
+        );
     }
 }

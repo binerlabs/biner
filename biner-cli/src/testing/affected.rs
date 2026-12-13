@@ -132,7 +132,11 @@ pub(crate) fn run(
     }
     let selection = match selection {
         Ok(targets) => Selection::Affected { kind, targets },
-        Err(_) => Selection::Standard { kind, only: &[] },
+        Err(_) => Selection::Standard {
+            kind,
+            only: &[],
+            env: &[],
+        },
     };
     execute(rt, cache, plan, selection, report)?;
     if let Some((guard, baseline)) = proof {

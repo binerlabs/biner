@@ -310,6 +310,11 @@ esac"#,
         linked["result"]["source_reuse"],
         "development_inputs_unverified"
     );
+    let detail = linked["result"]["source_reuse_detail"].as_str().unwrap();
+    assert!(
+        detail.contains("\"Linked.swift\" is a symbolic link"),
+        "{detail}"
+    );
 }
 
 #[test]
@@ -416,6 +421,7 @@ fn focused_suites_share_one_serial_run_without_expanding_to_other_tests() {
     f.native(
         r#"[ "${12}" = NO ] && [ "${14}" = 1 ] && [ "${16}" = 1 ] || exit 91
 [ -z "${TEST_RUNNER_BINER_QA_PHASE+x}" ] || exit 92
+[ "${TEST_RUNNER_SCHEMA_INIT-}" = 1 ] || exit 93
 /bin/mkdir "${18}""#,
     );
     script(
@@ -461,11 +467,18 @@ esac"#,
         ]});
         write(&f.base.join("summary"), summary.to_string());
         write(&f.base.join("tests"), tree.to_string());
+        let env = [testing::parse_test_env("SCHEMA_INIT=1").unwrap()];
         let selection = Selection::Standard {
             kind: TestKind::Unit,
             only,
+            env: &env,
         };
         testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report).unwrap();
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["result"]["test_env"],
+            json!(["SCHEMA_INIT"]),
+            "only the name is reported"
+        );
         let argv = fs::read_to_string(f.base.join("argv")).unwrap();
         assert!(
             argv.lines().skip(18).eq(only
