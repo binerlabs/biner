@@ -70,6 +70,10 @@ pub(crate) struct Args {
     /// Approved rules and workflow directory (default: selected studio).
     #[arg(long, value_name = "DIR")]
     workflow_source: Option<PathBuf>,
+    /// Tolerate an existing owned file at the project root, such as a research
+    /// result or design brief. Repeatable; never hashed, created or modified.
+    #[arg(long, value_name = "NAME")]
+    workflow_input: Vec<String>,
     #[arg(long, conflicts_with = "execute")]
     plan: bool,
     /// Create only missing paths, invoking XcodeGen only with --generate.
@@ -97,6 +101,7 @@ struct ResultFields {
     xcode_project: Option<String>,
     paths: Vec<String>,
     sha256: BTreeMap<String, String>,
+    workflow_inputs: Vec<String>,
     missing: Vec<String>,
     created: Vec<String>,
     next_action: &'static str,
@@ -106,6 +111,12 @@ fn conflict() -> Failed {
     Failed::new(
         "scaffold_conflict",
         "Use an empty destination, matching init declarations or an unmodified template with identical provenance.",
+    )
+}
+fn workflow_input_invalid() -> Failed {
+    Failed::new(
+        "scaffold_workflow_input",
+        "Declare each --workflow-input once as the name of an existing, owned regular file at the project root.",
     )
 }
 fn missing() -> Failed {
@@ -137,6 +148,38 @@ fn xcode_bundle(path: &Path) -> bool {
         })
 }
 
+/// Validates declared workflow inputs against the existing project root.
+/// `reserved` holds policy, init and automation paths; generated paths are
+/// checked again once the complete tree is known.
+fn workflow_inputs(
+    root: &Path,
+    names: &[String],
+    reserved: &BTreeSet<String>,
+) -> Outcome<BTreeSet<String>> {
+    let mut unique = BTreeSet::new();
+    for name in names {
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains(['/', '\\'])
+            || !unique.insert(name.to_ascii_lowercase())
+        {
+            return Err(workflow_input_invalid());
+        }
+        if managed(name)
+            || xcode_bundle(Path::new(name))
+            || [RECEIPT, "project.yml", "biner.local.toml"]
+                .into_iter()
+                .chain(reserved.iter().map(String::as_str))
+                .any(|s| s.eq_ignore_ascii_case(name))
+        {
+            return Err(conflict());
+        }
+        if operation::owned_path(root, &root.join(name), false).is_err() {
+            return Err(workflow_input_invalid());
+        }
+    }
+    Ok(names.iter().cloned().collect())
+}
 fn policy_file(root: &Path, name: &str) -> Outcome<String> {
     // Allowing a policy parent inside Sources would also admit arbitrary
     // pre-existing Swift files through XcodeGen's directory source membership.
@@ -508,12 +551,36 @@ pub(crate) fn run(args: Args) -> u8 {
         );
         let receipt = existing(&root, RECEIPT)?;
         let bundle = format!("{name}.xcodeproj");
+        let inputs = workflow_inputs(&root, &args.workflow_input, &allowed)?;
         if !absent.contains(&".") {
             for entry in fs::read_dir(&root)? {
                 d.left()?;
                 let entry = entry?;
                 let entry = entry.file_name();
                 let file = entry.to_str().ok_or_else(unsafe_path)?;
+                if inputs.contains(file) {
+                    continue;
+                }
+                // Workflow context that already lives in every app folder.
+                if file == ".git" {
+                    if root.join(file).symlink_metadata()?.is_dir() {
+                        continue;
+                    }
+                    return Err(conflict());
+                }
+                if file == "manual.md" && !allowed.contains(file) {
+                    // The studio master next to the policy files; any edit
+                    // must be declared with --workflow-input instead.
+                    let master = existing(&source, file).ok().flatten();
+                    if master.is_some_and(|master| {
+                        operation::owned_path(&root, &root.join(file), false).is_ok()
+                            && init::matches_file(&root.join(file), master.as_bytes())
+                                .unwrap_or(false)
+                    }) {
+                        continue;
+                    }
+                    return Err(conflict());
+                }
                 let generated = receipt.is_some()
                     && (matches!(
                         file,
@@ -611,6 +678,14 @@ pub(crate) fn run(args: Args) -> u8 {
         if out.integrations.len() != args.identity.integration.len() {
             return Err(conflict());
         }
+        // A workflow input must never shadow any generated top-level path.
+        if tree.0.keys().chain([&bundle]).any(|path| {
+            let top = path.split('/').next().unwrap_or_default();
+            inputs.iter().any(|input| input.eq_ignore_ascii_case(top))
+        }) {
+            return Err(conflict());
+        }
+        out.workflow_inputs = inputs.into_iter().collect();
         for (name, contents) in &tree.0 {
             out.paths.push(name.clone());
             if let Some(contents) = contents {

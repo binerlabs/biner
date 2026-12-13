@@ -61,7 +61,7 @@ pub(crate) fn run(explicit: Option<&Path>, timeout: u64) -> BuildReport {
 }
 
 type Failed = (FailureCode, String);
-fn invalid_project(message: &str) -> Failed {
+fn invalid_project(message: impl Into<String>) -> Failed {
     (FailureCode::InvalidProject, message.into())
 }
 

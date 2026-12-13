@@ -87,7 +87,7 @@ pub(crate) fn resolve_build(
     explicit: Option<&Path>,
     home: &Path,
     plist: impl FnMut(&Path) -> Option<Value>,
-) -> Result<BuildSelection, &'static str> {
+) -> Result<BuildSelection, Reason> {
     resolve_simulator(root, explicit, home, true, plist)
 }
 
@@ -97,11 +97,11 @@ pub(crate) fn resolve_simulator(
     home: &Path,
     initialize: bool,
     mut plist: impl FnMut(&Path) -> Option<Value>,
-) -> Result<BuildSelection, &'static str> {
+) -> Result<BuildSelection, Reason> {
     let (settings, context, mut spec, invalid) = documents(root, Some(home), initialize);
     let (Pins { studio, app }, toggles) = settings?;
-    if invalid {
-        return Err("Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.");
+    if let Some(detail) = invalid {
+        return Err(invalid_documents(&detail));
     }
     let primary_udid = studio
         .primary_simulator_udid
@@ -142,7 +142,9 @@ pub(crate) fn resolve_simulator(
             pbx.root().and_then(|v| v["developmentRegion"].as_str()),
         ))
     {
-        return Err("Reconcile the declared primary locale with the Xcode development region.");
+        return Err(
+            "Reconcile the declared primary locale with the Xcode development region.".into(),
+        );
     }
     let (gen_app, gen_min) = gen_target(spec, root, Some(app_target));
     let gen_app = gen_app.map_err(|_| INVALID_TARGET)?;
@@ -151,7 +153,7 @@ pub(crate) fn resolve_simulator(
             .as_ref()
             .is_none_or(|t| t.platform.as_deref().is_none_or(|p| !ios_platform(p)))
     {
-        return Err(INVALID_TARGET);
+        return Err(INVALID_TARGET.into());
     }
     let mut cloudkit = toggles.values()[5] != Some(false)
         && (app.cloudkit_container_id.is_some() || context.services.cloudkit.is_some());
@@ -170,7 +172,8 @@ pub(crate) fn resolve_simulator(
         );
         if reconcile(teams).is_err() {
             return Err(
-                "Reconcile the declared Apple development team with the Debug build settings.",
+                "Reconcile the declared Apple development team with the Debug build settings."
+                    .into(),
             );
         }
 
@@ -191,14 +194,15 @@ pub(crate) fn resolve_simulator(
             ] {
                 if toggle == Some(false) && packages.clone().any(|p| package_matches(p, names)) {
                     return Err(
-                        "An integration disabled in biner.toml conflicts with native package evidence.",
+                        "An integration disabled in biner.toml conflicts with native package evidence.".into(),
                     );
                 }
             }
         }
         if cf == Some(false) && cloudflare_config_present(root, context.website.as_ref()) {
             return Err(
-                "Cloudflare disabled in biner.toml conflicts with attached website configuration.",
+                "Cloudflare disabled in biner.toml conflicts with attached website configuration."
+                    .into(),
             );
         }
 
@@ -222,7 +226,9 @@ pub(crate) fn resolve_simulator(
                 && !entitlements.containers.is_empty()
                 && !entitlements.containers.iter().any(|s| s == pin)
             {
-                return Err("Reconcile the declared CloudKit container with the app entitlements.");
+                return Err(
+                    "Reconcile the declared CloudKit container with the app entitlements.".into(),
+                );
             }
         }
     }
@@ -237,7 +243,7 @@ pub(crate) fn resolve_simulator(
     )
     .ok_or(INVALID_DEBUG)?;
     if !simulator_platform(app.supported_platforms.as_ref(), [&settings, &gen_settings]) {
-        return Err(INVALID_DEBUG);
+        return Err(INVALID_DEBUG.into());
     }
     let mut ids = [app.bundle_id, context.bundle_id]
         .into_iter()
@@ -254,7 +260,7 @@ pub(crate) fn resolve_simulator(
     let bundle_error =
         "Reconcile the declared app bundle identifier with the Debug build settings.";
     if ids.iter().any(|id| !bundle_id(id)) {
-        return Err(bundle_error);
+        return Err(bundle_error.into());
     }
     let bundle_id = reconcile(ids).map_err(|_| bundle_error)?;
     let cloudkit_peer = studio
@@ -465,12 +471,12 @@ pub(crate) fn resolve_distribution(
     home: &Path,
     initialize: bool,
     mut plist: impl FnMut(&Path) -> Option<Value>,
-) -> Result<DistributionSelection, &'static str> {
-    let mut invalid = false;
-    let context: Context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
-    let spec: Gen = document(root, "project.yml", yaml, &mut invalid);
-    if invalid {
-        return Err("Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.");
+) -> Result<DistributionSelection, Reason> {
+    let mut invalid = None;
+    let context: Context = yaml_document(root, "PROJECT_CONTEXT.yaml", &mut invalid);
+    let spec: Gen = yaml_document(root, "project.yml", &mut invalid);
+    if let Some(detail) = invalid {
+        return Err(invalid_documents(&detail));
     }
     let (Pins { studio, app }, toggles) = manifest::load(root, Some(home), initialize)?;
     let native = native_selection(
@@ -513,7 +519,7 @@ pub(crate) fn resolve_distribution(
         .as_deref()
         .is_some_and(|s| !expression(s) && s != team)
     {
-        return Err("Reconcile the intended Apple team with the Release configuration.");
+        return Err("Reconcile the intended Apple team with the Release configuration.".into());
     }
     let purchase_qa = toggles.values()[1] == Some(true)
         || app.revenuecat_project_id.is_some()
@@ -543,7 +549,7 @@ pub(crate) fn resolve_distribution(
     )
     .map_err(|_| "The App Store Connect app ID conflicts with project evidence.")?;
     if asc_app_id.as_deref().is_some_and(|id| !numeric(id)) {
-        return Err("The App Store Connect app ID must be numeric.");
+        return Err("The App Store Connect app ID must be numeric.".into());
     }
     Ok(DistributionSelection {
         bundle: native.bundle,

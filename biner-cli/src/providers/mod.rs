@@ -21,11 +21,45 @@ pub(crate) struct Change {
     pub before: Value,
     pub after: Value,
 }
+/// A check that cannot run yet and is not a blocker now. It never produces an
+/// action and never counts as PASS; the named workflow step consumes it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct Deferred {
+    pub check: &'static str,
+    pub reason: &'static str,
+    pub consuming_step: &'static str,
+}
 #[derive(Default, Serialize)]
 pub(crate) struct Discovery {
     pub changes: Vec<Change>,
     pub blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<Deferred>,
     pub evidence: Value,
+}
+
+impl Discovery {
+    /// PASS needs no blockers, no changes and no deferred checks. Deferred-only
+    /// discovery is PENDING: not a blocker, never reusable as PASS evidence.
+    pub(crate) fn status(&self) -> &'static str {
+        if !self.changes.is_empty() || !self.blockers.is_empty() {
+            "BLOCKED"
+        } else if !self.deferred.is_empty() {
+            "PENDING"
+        } else {
+            "PASS"
+        }
+    }
+
+    pub(crate) fn deferred_summary(&self) -> Option<String> {
+        (!self.deferred.is_empty()).then(|| {
+            self.deferred
+                .iter()
+                .map(|d| format!("Step {}: {} ({})", d.consuming_step, d.check, d.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
 }
 
 pub(super) fn with_evidence<T>(outcome: Outcome<T>, evidence: &Value) -> Outcome<T> {

@@ -146,6 +146,7 @@ fn decision(result: &Value) -> Value {
                                 "category",
                                 "failure_category",
                                 "later_checks",
+                                "deferred",
                                 "reconciled_actions",
                                 "disposition",
                                 "origin",

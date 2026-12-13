@@ -1,4 +1,5 @@
-//! Explicit local CLI sessions for observation only. No login or token fallback.
+//! Explicit local CLI sessions. Reads are observation only; the only writes are
+//! the exact approved rc setup argument shapes in `writable`. No login or token fallback.
 use crate::{
     config,
     operation::{self, Deadline, Failed, Outcome},
@@ -27,6 +28,13 @@ pub(super) struct Session {
     scratch: tempfile::TempDir,
     account: Option<String>,
     deadline: Deadline,
+}
+
+fn read_failed() -> Failed {
+    Failed::blocked(
+        "cli_session_read_failed",
+        "Check the existing CLI session, tool version and read permissions for this exact binding. No credential fallback was attempted.",
+    )
 }
 
 fn unsupported() -> Failed {
@@ -144,10 +152,10 @@ fn allowed(name: &str, args: &[&str]) -> bool {
             };
             match command {
                 ["projects", "show", id] => id == project && release_asc::identifier(id),
-                ["apps", "show", id] | ["charts", "options", id]
+                ["apps", "show" | "keys", id] | ["charts", "options", id]
                 | ["entitlements" | "packages", "products", id]
                 | ["offerings", "packages", id] => release_asc::identifier(id),
-                ["products" | "entitlements" | "offerings", "list"] => true,
+                ["apps" | "products" | "entitlements" | "offerings", "list"] => true,
                 ["api", "GET", path] => catalog_page(path, project),
                 ["charts", "show", _, params @ ..] => !params.is_empty() && params.chunks(2).all(|p| matches!(p,["--filter", value] if !value.starts_with('-') && value.contains('='))),
                 _ => false,
@@ -155,6 +163,82 @@ fn allowed(name: &str, args: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+// A display name or lookup key is one argv value, never a flag or control text.
+fn text(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_control)
+}
+
+/// The typed rc 1.0.1 writes the RevenueCat setup adapter plans and approves,
+/// each with the bound project selector. Nothing else can mutate through a session.
+fn writable(name: &str, args: &[&str]) -> bool {
+    let (
+        "rc",
+        [
+            command @ ..,
+            "--project-id",
+            project,
+            "--json",
+            "--no-input",
+            "--no-color",
+        ],
+    ) = (name, args)
+    else {
+        return false;
+    };
+    let id = release_asc::identifier;
+    id(project)
+        && match command {
+            [
+                "apps",
+                "create",
+                "--type",
+                "app_store",
+                "--bundle-id",
+                bundle,
+                "--name",
+                label,
+            ] => id(bundle) && text(label),
+            [
+                "products",
+                "create",
+                "--app-id",
+                app,
+                "--store-id",
+                store,
+                "--type",
+                "subscription" | "non_renewing_subscription" | "consumable" | "non_consumable",
+                "--display-name",
+                label,
+            ] => id(app) && id(store) && text(label),
+            [
+                "entitlements" | "offerings",
+                "create",
+                "--lookup-key",
+                key,
+                "--display-name",
+                label,
+            ] => text(key) && text(label),
+            [
+                "packages",
+                "create",
+                offering,
+                "--lookup-key",
+                key,
+                "--display-name",
+                label,
+            ] => id(offering) && text(key) && text(label),
+            [
+                "products" | "entitlements" | "offerings" | "packages",
+                "update",
+                resource,
+                "--display-name",
+                label,
+            ] => id(resource) && text(label),
+            ["entitlements" | "packages", "attach", parent, product] => id(parent) && id(product),
+            _ => false,
+        }
 }
 
 fn apple_session_error() -> Failed {
@@ -218,14 +302,7 @@ impl Session {
         account: Option<String>,
         deadline: Deadline,
     ) -> Outcome<Self> {
-        let version = match name {
-            "asc" if account.is_some() => release_asc::ASC_VERSION,
-            "rc" => "rc version 1.0.1",
-            "sentry" => "4.7.0",
-            "posthog-cli" => "posthog-cli 0.20.2",
-            "cf" if account.is_some() => "1.0.0-beta.26",
-            _ => return Err(unsupported()),
-        };
+        let version = version(name, account.is_some())?;
         let mut tools = process::Tools::new(Some(root));
         let exe =
             release_asc::trusted_tool(&mut tools, name, "cli_session_unsupported")?.to_owned();
@@ -261,7 +338,7 @@ impl Session {
         if name == "asc" {
             apple_cache(&local, account.as_deref().ok_or_else(apple_session_error)?)?;
         }
-        let cli = Self {
+        Self {
             name,
             exe,
             home,
@@ -270,8 +347,33 @@ impl Session {
             scratch,
             account,
             deadline,
-        };
-        let out = cli.run(&["--version"])?;
+        }
+        .checked(version)
+    }
+
+    /// A provider-free session over a fixture executable, still behind the
+    /// sandbox, the version contract and both argument allowlists.
+    #[cfg(test)]
+    pub(super) fn fixture(name: &'static str, exe: PathBuf, deadline: Deadline) -> Outcome<Self> {
+        let scratch = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")?;
+        Self {
+            name,
+            exe,
+            home: scratch.path().to_owned(),
+            path: process::SYSTEM_PATH.into(),
+            local: scratch.path().to_owned(),
+            scratch,
+            account: None,
+            deadline,
+        }
+        .checked(version(name, false)?)
+    }
+
+    fn checked(self, version: &str) -> Outcome<Self> {
+        let name = self.name;
+        let out = self.run(&["--version"], read_failed)?;
         let actual = std::str::from_utf8(&out).ok().map(str::trim);
         let actual = if name == "asc" {
             actual.and_then(|s| s.split_ascii_whitespace().next())
@@ -284,10 +386,10 @@ impl Session {
                 format!("The {name} version check failed. Expected version output: {version}."),
             ));
         }
-        Ok(cli)
+        Ok(self)
     }
 
-    fn run(&self, args: &[&str]) -> Outcome<Vec<u8>> {
+    fn run(&self, args: &[&str], failed: fn() -> Failed) -> Outcome<Vec<u8>> {
         let dir = self.scratch.path();
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.env_clear()
@@ -349,10 +451,7 @@ impl Session {
             ));
         }
         if !out.status.success() || out.truncated {
-            return Err(Failed::blocked(
-                "cli_session_read_failed",
-                "Check the existing CLI session, tool version and read permissions for this exact binding. No credential fallback was attempted.",
-            ));
+            return Err(failed());
         }
         Ok(out.stdout)
     }
@@ -361,13 +460,33 @@ impl Session {
         if !allowed(self.name, args) {
             return Err(unsupported());
         }
-        serde_json::from_slice(&self.run(args)?).map_err(|_| {
+        serde_json::from_slice(&self.run(args, read_failed)?).map_err(|_| {
             Failed::blocked(
                 "cli_session_invalid",
                 "The provider CLI did not return a single valid JSON response.",
             )
         })
     }
+
+    /// Runs one approved write. A failed or unreadable response may still have
+    /// committed remotely, so the caller's `failed` must lead to reconciliation.
+    pub(super) fn mutate(&self, args: &[&str], failed: fn() -> Failed) -> Outcome<Value> {
+        if !writable(self.name, args) {
+            return Err(unsupported());
+        }
+        serde_json::from_slice(&self.run(args, failed)?).map_err(|_| failed())
+    }
+}
+
+fn version(name: &str, account: bool) -> Outcome<&'static str> {
+    Ok(match name {
+        "asc" if account => release_asc::ASC_VERSION,
+        "rc" => "rc version 1.0.1",
+        "sentry" => "4.7.0",
+        "posthog-cli" => "posthog-cli 0.20.2",
+        "cf" if account => "1.0.0-beta.26",
+        _ => return Err(unsupported()),
+    })
 }
 
 #[cfg(test)]
@@ -483,5 +602,125 @@ mod tests {
         ] {
             assert!(!allowed(name, args));
         }
+    }
+
+    #[test]
+    fn session_writes_are_only_the_approved_rc_setup_shapes() {
+        let scoped = |command: &[&'static str]| {
+            let mut argv = command.to_vec();
+            argv.extend(["--project-id", "proj", "--json", "--no-input", "--no-color"]);
+            argv
+        };
+        for command in [
+            &[
+                "apps",
+                "create",
+                "--type",
+                "app_store",
+                "--bundle-id",
+                "com.example",
+                "--name",
+                "Example",
+            ][..],
+            &[
+                "products",
+                "create",
+                "--app-id",
+                "app1",
+                "--store-id",
+                "com.example.pro",
+                "--type",
+                "non_consumable",
+                "--display-name",
+                "Lifetime",
+            ],
+            &[
+                "entitlements",
+                "create",
+                "--lookup-key",
+                "pro",
+                "--display-name",
+                "Pro",
+            ],
+            &[
+                "offerings",
+                "create",
+                "--lookup-key",
+                "default",
+                "--display-name",
+                "Standard",
+            ],
+            &[
+                "packages",
+                "create",
+                "ofrng1",
+                "--lookup-key",
+                "$rc_lifetime",
+                "--display-name",
+                "Lifetime",
+            ],
+            &["products", "update", "prod1", "--display-name", "Lifetime"],
+            &["packages", "attach", "pkg1", "prod1"],
+        ] {
+            let argv = scoped(command);
+            assert!(writable("rc", &argv), "{argv:?}");
+            // Writes never pass the read allowlist, and never another tool.
+            assert!(!allowed("rc", &argv));
+            assert!(!writable("posthog-cli", &argv));
+        }
+        for command in [
+            &["projects", "create", "--name", "Example"][..],
+            &["apps", "delete", "app1"],
+            &["offerings", "update", "ofrng1", "--is-current", "true"],
+            &[
+                "products",
+                "create",
+                "--app-id",
+                "app1",
+                "--store-id",
+                "com.example.pro",
+                "--type",
+                "other",
+                "--display-name",
+                "Lifetime",
+            ],
+            &[
+                "entitlements",
+                "create",
+                "--lookup-key",
+                "--project-id",
+                "--display-name",
+                "Pro",
+            ],
+            &[
+                "entitlements",
+                "create",
+                "--lookup-key",
+                "pro",
+                "--display-name",
+                "Pro\nx",
+            ],
+            &["entitlements", "detach", "entl1", "prod1"],
+            &["packages", "attach", "pkg1", "prod1", "prod2"],
+            &["projects", "show", "proj"],
+        ] {
+            assert!(!writable("rc", &scoped(command)), "{command:?}");
+        }
+        // The project selector and output flags are mandatory and exact.
+        assert!(!writable("rc", &["packages", "attach", "pkg1", "prod1"]));
+        assert!(!writable(
+            "rc",
+            &[
+                "packages",
+                "attach",
+                "pkg1",
+                "prod1",
+                "--project-id",
+                "../x",
+                "--json",
+                "--no-input",
+                "--no-color"
+            ]
+        ));
     }
 }

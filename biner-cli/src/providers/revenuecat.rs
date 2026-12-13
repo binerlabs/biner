@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    ffi::{OsStr, OsString},
     fs::OpenOptions,
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -62,8 +63,58 @@ fn project_id(p: &AutomationProject) -> Outcome<&str> {
     // rc auth status intentionally withholds cached account identity for RC_API_KEY
     // (internal/cli/auth.go). projects create --name has no owner selector.
     p.app.revenuecat_project_id.as_deref().filter(|s| id(s)).ok_or_else(|| Failed::blocked(
-        "unsupported_capability", "rc 1.0.1 cannot verify the account owner for project creation with RC_API_KEY. Select or create the approved project and set app.revenuecat_project_id and RC_PROJECT_ID.",
+        "unsupported_capability", "rc 1.0.1 cannot verify the account owner for project creation with RC_API_KEY. Select or create the approved project and set app.revenuecat_project_id.",
     ))
+}
+
+/// The app binding selects the project. RC_PROJECT_ID is optional, but when it
+/// is set it must name the same project; every rc call passes the binding explicitly.
+fn selected<'a>(project: &'a str, selector: Option<&OsStr>) -> Outcome<&'a str> {
+    if selector.is_some_and(|selected| selected != project) {
+        return Err(Failed::blocked(
+            "revenuecat_project_mismatch",
+            "Unset RC_PROJECT_ID or set it to the exact app.revenuecat_project_id.",
+        ));
+    }
+    Ok(project)
+}
+
+fn operation_failed() -> Failed {
+    Failed::new(
+        "revenuecat_operation_failed",
+        "RevenueCat did not complete the scoped operation. Check the CLI and reconcile remote state before retrying.",
+    )
+}
+
+fn credentials_unavailable() -> Failed {
+    Failed::blocked(
+        "revenuecat_credentials_unavailable",
+        "Provide a scoped RevenueCat v2 RC_API_KEY in the environment, or sign in once with `rc auth login` (rc 1.0.1 on a trusted PATH) using an account that can access the exact app.revenuecat_project_id. Biner never starts a login.",
+    )
+}
+
+/// A present RC_API_KEY always selects the key path, even when it is unusable.
+/// Only an absent key may fall back to the owner's existing rc session.
+fn api_key(value: Option<OsString>) -> Outcome<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .into_string()
+        .ok()
+        .filter(|s| {
+            !s.is_empty()
+                && !s.starts_with("appl_")
+                && !s.starts_with("test_")
+                && s.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            Failed::blocked(
+                "revenuecat_credentials_unavailable",
+                "Provide a scoped RevenueCat v2 RC_API_KEY in the environment, or unset it to use an existing rc session.",
+            )
+        })
 }
 
 struct Cli<'a> {
@@ -107,28 +158,12 @@ fn envelope_data(mut result: Value) -> Outcome<Value> {
 }
 
 impl<'a> Cli<'a> {
-    fn scoped(p: &'a AutomationProject, deadline: Deadline) -> Outcome<Self> {
-        let project = project_id(p)?;
-        if env::var("RC_PROJECT_ID").as_deref() != Ok(project) {
-            return Err(Failed::blocked(
-                "revenuecat_project_mismatch",
-                "Set RC_PROJECT_ID to the exact app.revenuecat_project_id.",
-            ));
-        }
-        let key = env::var("RC_API_KEY")
-            .ok()
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.starts_with("appl_")
-                    && !s.starts_with("test_")
-                    && s.bytes().all(|b| b.is_ascii_graphic())
-            })
-            .ok_or_else(|| {
-                Failed::blocked(
-                    "revenuecat_credentials_unavailable",
-                    "Provide a scoped RevenueCat v2 RC_API_KEY in the environment.",
-                )
-            })?;
+    fn scoped(
+        p: &AutomationProject,
+        project: &'a str,
+        key: String,
+        deadline: Deadline,
+    ) -> Outcome<Self> {
         let executable = release_asc::trusted_tool(
             &mut process::Tools::new(Some(&p.root)),
             "rc",
@@ -212,12 +247,7 @@ impl<'a> Cli<'a> {
                         "RevenueCat rate limited the request. Reconcile after the rate limit clears.",
                     ));
                 }
-                _ => {
-                    return Err(Failed::new(
-                        "revenuecat_operation_failed",
-                        "RevenueCat did not complete the scoped operation. Check the CLI and reconcile remote state before retrying.",
-                    ));
-                }
+                _ => return Err(operation_failed()),
             }
         }
         unreachable!("the last rate-limited attempt returns without retrying")
@@ -239,36 +269,106 @@ enum Access<'a> {
     Session(Session),
 }
 
-pub(crate) struct BoundApp<'a> {
+/// One credential bound to one project. Every call carries the project selector.
+struct Api<'a> {
     project: &'a str,
-    pub app: &'a str,
     access: Access<'a>,
 }
 
-impl BoundApp<'_> {
-    fn read(&self, args: &[&str]) -> Outcome<Value> {
-        match &self.access {
-            Access::Key(cli) => cli.get(args),
-            Access::Session(session) => {
-                let mut argv = Vec::with_capacity(args.len() + 5);
-                argv.extend_from_slice(args);
-                argv.extend([
-                    "--project-id",
-                    self.project,
-                    "--json",
-                    "--no-input",
-                    "--no-color",
-                ]);
-                let response = session.json(&argv)?;
-                if args.starts_with(&["api", "GET"]) {
-                    Ok(response)
-                } else {
-                    envelope_data(response)
-                }
-            }
+impl Api<'_> {
+    fn source(&self) -> &'static str {
+        match self.access {
+            Access::Key(_) => "api_key",
+            Access::Session(_) => "cli_session",
         }
     }
 
+    fn call(&self, args: &[&str], mutate: bool) -> Outcome<Value> {
+        let session = match &self.access {
+            Access::Key(cli) => return cli.call(args, mutate),
+            Access::Session(session) => session,
+        };
+        let mut argv = Vec::with_capacity(args.len() + 5);
+        argv.extend_from_slice(args);
+        argv.extend([
+            "--project-id",
+            self.project,
+            "--json",
+            "--no-input",
+            "--no-color",
+        ]);
+        if mutate {
+            // Same uncertain-write code as the key path, so setup reconciles.
+            return envelope_data(session.mutate(&argv, operation_failed)?);
+        }
+        let response = session.json(&argv)?;
+        if args.starts_with(&["api", "GET"]) {
+            Ok(response)
+        } else {
+            envelope_data(response)
+        }
+    }
+}
+
+impl Reader for Api<'_> {
+    fn get(&self, args: &[&str]) -> Outcome<Value> {
+        self.call(args, false)
+    }
+}
+
+fn session_mismatch(project: &str) -> Failed {
+    Failed::blocked(
+        "revenuecat_session_project_mismatch",
+        format!(
+            "The existing rc session cannot read RevenueCat project {project}. Run `rc auth login` with an account that can access that exact project, or provide RC_API_KEY. No login was attempted."
+        ),
+    )
+}
+
+// Session::open proves only the trusted rc 1.0.1 executable. Read the bound
+// project back through the session before any catalog read or approved write.
+fn session_api(project: &str, session: Outcome<Session>) -> Outcome<Api<'_>> {
+    let session = session.map_err(|e| {
+        if e.blocked {
+            credentials_unavailable()
+        } else {
+            e
+        }
+    })?;
+    let api = Api {
+        project,
+        access: Access::Session(session),
+    };
+    let detail = api
+        .get(&["projects", "show", project])
+        .map_err(|e| match e.code {
+            "cli_session_read_failed" => session_mismatch(project),
+            _ => e,
+        })?;
+    if resource_id(&detail, "project")? != project {
+        return Err(session_mismatch(project));
+    }
+    Ok(api)
+}
+
+/// Setup credential: RC_API_KEY when present, otherwise the existing rc session.
+fn api(p: &AutomationProject, d: Deadline) -> Outcome<Api<'_>> {
+    let project = selected(project_id(p)?, env::var_os("RC_PROJECT_ID").as_deref())?;
+    match api_key(env::var_os("RC_API_KEY"))? {
+        Some(key) => Ok(Api {
+            project,
+            access: Access::Key(Cli::scoped(p, project, key, d)?),
+        }),
+        None => session_api(project, Session::open(&p.root, "rc", d)),
+    }
+}
+
+pub(crate) struct BoundApp<'a> {
+    pub app: &'a str,
+    api: Api<'a>,
+}
+
+impl BoundApp<'_> {
     /// Metrics can request charts, not arbitrary CLI verbs or global flags.
     pub fn chart(&self, args: &[&str]) -> Outcome<Value> {
         let allowed = match args {
@@ -281,13 +381,7 @@ impl BoundApp<'_> {
         if !allowed {
             return Err(contract());
         }
-        self.read(args)
-    }
-}
-
-impl Reader for BoundApp<'_> {
-    fn get(&self, args: &[&str]) -> Outcome<Value> {
-        self.read(args)
+        self.api.get(args)
     }
 }
 
@@ -461,34 +555,39 @@ pub(crate) fn binding(
                     "Set the approved app.revenuecat_project_id before reading RevenueCat.",
                 )
             })?;
-        let bound = BoundApp {
+        let api = Api {
             project,
-            app,
             access: Access::Session(Session::open(&p.root, "rc", d)?),
         };
         // Do not enumerate unrelated projects or apps in a user's session.
         verify_project(
-            &bound.read(&["projects", "show", project])?,
+            &api.get(&["projects", "show", project])?,
             project,
             project_name,
         )?;
-        verify_app(&bound.read(&["apps", "show", app])?, project, app, bundle)?;
-        return Ok(bound);
+        verify_app(&api.get(&["apps", "show", app])?, project, app, bundle)?;
+        return Ok(BoundApp { app, api });
     }
-    let cli = Cli::scoped(p, d)?;
-    apple_app(&cli, cli.project, project_name, bundle, Some(app))?.ok_or_else(conflict)?;
-    Ok(BoundApp {
-        project: cli.project,
-        app,
-        access: Access::Key(cli),
-    })
+    let project = selected(project_id(p)?, env::var_os("RC_PROJECT_ID").as_deref())?;
+    let key = api_key(env::var_os("RC_API_KEY"))?.ok_or_else(|| {
+        Failed::blocked(
+            "revenuecat_credentials_unavailable",
+            "Provide a scoped RevenueCat v2 RC_API_KEY in the environment, or read with --cli-session through an existing rc session.",
+        )
+    })?;
+    let api = Api {
+        project,
+        access: Access::Key(Cli::scoped(p, project, key, d)?),
+    };
+    apple_app(&api, project, project_name, bundle, Some(app))?.ok_or_else(conflict)?;
+    Ok(BoundApp { app, api })
 }
 
 pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
     let bound = binding(p, d, true)?;
     Ok(Discovery {
         evidence: json!({
-            "project_id": bound.project,
+            "project_id": bound.api.project,
             "apple_app_id": bound.app,
             "bundle_id": p.app.bundle_id,
             "app_store_verified": true,
@@ -502,15 +601,15 @@ pub(crate) fn session_catalog(p: &AutomationProject, d: Deadline) -> Outcome<Dis
     let bound = binding(p, d, true)?;
     let mut diff = Diff::default();
     Graph {
-        api: &bound,
-        project: bound.project,
+        api: &bound.api,
+        project: bound.api.project,
         apple: bound.app,
         app: &p.app,
     }
     .reconcile(&approved, &mut diff)?;
     let mut result = Discovery {
         evidence: json!({
-            "project_id":bound.project,"apple_app_id":bound.app,"bundle_id":p.app.bundle_id,
+            "project_id":bound.api.project,"apple_app_id":bound.app,"bundle_id":p.app.bundle_id,
             "app_store_verified":true,"catalog_sha256":hash,"catalog_ids":diff.ids,
             "apple_mappings_verified":diff.pending.is_empty(),
             "current_offering_verified":diff.current,"test_store_mappings_verified":diff.test_store,
@@ -711,13 +810,7 @@ fn catalog(p: &AutomationProject) -> Outcome<Option<(Catalog, String)>> {
 
 pub(crate) fn local(p: &AutomationProject) -> Outcome {
     catalog(p)?;
-    let project = project_id(p)?;
-    if env::var_os("RC_PROJECT_ID").is_some_and(|selected| selected != project) {
-        return Err(Failed::blocked(
-            "revenuecat_project_mismatch",
-            "Set RC_PROJECT_ID to the exact app.revenuecat_project_id.",
-        ));
-    }
+    selected(project_id(p)?, env::var_os("RC_PROJECT_ID").as_deref())?;
     bundle(p)?;
     Ok(())
 }
@@ -1155,18 +1248,19 @@ impl<T: Reader> Graph<'_, T> {
 
 fn discover(
     p: &AutomationProject,
-    cli: &Cli<'_>,
+    api: &Api<'_>,
     d: Deadline,
     apple_context: &mut super::apple::ReadContext,
 ) -> Outcome<(Discovery, Vec<Pending>)> {
     let catalog = catalog(p)?;
-    let project = cli.project;
+    let project = api.project;
     let bundle = bundle(p)?;
     let project_name = p.spec.setup.revenuecat_project_name.as_deref();
     let pinned = p.app.revenuecat_apple_app_id.as_deref();
-    let apple = apple_app(cli, project, project_name, bundle, pinned)?;
+    let apple = apple_app(api, project, project_name, bundle, pinned)?;
     let mut result = Discovery {
         evidence: json!({
+            "credential_source": api.source(),
             "project_id": project, "apple_app_id": apple.as_ref().map(|app| &app.id),
             "bundle_id": bundle, "apple_app_verified": apple.is_some(),
             "asc_catalog": "NOT_TESTED", "runtime_purchases": "NOT_TESTED",
@@ -1214,7 +1308,7 @@ fn discover(
             result.blockers.push("Configure the Apple IAP and App Store Connect credentials for this exact RevenueCat app. Biner never uploads Apple keys.".into());
         }
         if p.spec.setup.sdk_config.is_some() {
-            match sdk(cli, project, &app.id, |key| {
+            match sdk(api, project, &app.id, |key| {
                 super::sentry::sdk_matches(p, "REVENUECAT_API_KEY", key, d)
             }) {
                 Ok(ok) => sdk_verified = ok,
@@ -1234,7 +1328,7 @@ fn discover(
             super::with_evidence(check, &result.evidence)?;
             result.evidence["asc_catalog"] = "PASS".into();
             let graph = Graph {
-                api: cli,
+                api,
                 project,
                 apple: &app.id,
                 app: &p.app,
@@ -1322,7 +1416,7 @@ pub(crate) fn inspect(
     d: Deadline,
     apple: &mut super::apple::ReadContext,
 ) -> Outcome<Discovery> {
-    let (mut result, pending) = discover(p, &Cli::scoped(p, d)?, d, apple)?;
+    let (mut result, pending) = discover(p, &api(p, d)?, d, apple)?;
     result.changes = pending.into_iter().map(|entry| entry.change).collect();
     Ok(result)
 }
@@ -1333,8 +1427,8 @@ pub(crate) fn apply(
     d: Deadline,
     before_write: impl FnOnce() -> Outcome,
 ) -> Outcome<Option<String>> {
-    let cli = Cli::scoped(p, d)?;
-    let (_, pending) = discover(p, &cli, d, &mut super::apple::ReadContext::default())?;
+    let api = api(p, d)?;
+    let (_, pending) = discover(p, &api, d, &mut super::apple::ReadContext::default())?;
     let next = pending
         .into_iter()
         .find(|op| &op.change == action)
@@ -1346,7 +1440,7 @@ pub(crate) fn apply(
         })?;
     let args: Vec<_> = next.argv.iter().map(String::as_str).collect();
     before_write()?;
-    let response = cli.call(&args, true)?;
+    let response = api.call(&args, true)?;
     if args[1] == "attach" {
         let parent = if args[0] == "packages" {
             "package_id"
@@ -1815,5 +1909,128 @@ esac
         );
         assert!(envelope(br#"{"schema_version":1,"data":{},"error":{}}"#).is_err());
         assert!(envelope(br#"{"schema_version":2,"data":{}}"#).is_err());
+    }
+
+    #[test]
+    fn app_binding_selects_the_project_and_env_can_only_confirm_it() {
+        assert_eq!(selected("projX", None).unwrap(), "projX");
+        assert_eq!(
+            selected("projX", Some(OsStr::new("projX"))).unwrap(),
+            "projX"
+        );
+        let other = selected("projX", Some(OsStr::new("projOther"))).unwrap_err();
+        assert_eq!(other.code, "revenuecat_project_mismatch");
+        assert!(other.blocked);
+    }
+
+    #[test]
+    fn a_present_key_keeps_the_key_path_even_when_unusable() {
+        assert_eq!(api_key(None).unwrap(), None);
+        assert_eq!(
+            api_key(Some("sk_fixture".into())).unwrap().as_deref(),
+            Some("sk_fixture")
+        );
+        for unusable in ["", "appl_public", "test_key", "sk bad"] {
+            let error = api_key(Some(unusable.into())).unwrap_err();
+            assert_eq!(error.code, "revenuecat_credentials_unavailable");
+        }
+    }
+
+    fn rc_session(dir: &Path, project: Option<&str>) -> Outcome<Session> {
+        let reply = |data: Value| json!({"schema_version":1,"data":data}).to_string();
+        let api = data();
+        let suffix = "--project-id projX --json --no-input --no-color";
+        let mut cases = vec![
+            (
+                format!("apps list {suffix}"),
+                reply(api.0["apps list"].clone()),
+            ),
+            (
+                format!("apps show appX {suffix}"),
+                reply(api.0["apps show appX"].clone()),
+            ),
+            (
+                format!("entitlements attach entlX prodX {suffix}"),
+                reply(json!({"ok":true,"entitlement_id":"entlX","product_ids":["prodX"]})),
+            ),
+        ];
+        if let Some(id) = project {
+            cases.push((
+                format!("projects show projX {suffix}"),
+                reply(json!({"object":"project","id":id,"name":"Example"})),
+            ));
+        }
+        let mut script = String::from(
+            "#!/bin/sh\n[ -z \"$RC_API_KEY$RC_PROJECT_ID\" ] || exit 9\ncase \"$*\" in\n\"--version\") echo 'rc version 1.0.1' ;;\n",
+        );
+        for (args, out) in cases {
+            script.push_str(&format!("\"{args}\") printf '%s\\n' '{out}' ;;\n"));
+        }
+        script.push_str("*) exit 4 ;;\nesac\n");
+        let exe = dir.join("rc");
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        Session::fixture(
+            "rc",
+            exe,
+            Deadline(Instant::now() + Duration::from_secs(30)),
+        )
+    }
+
+    #[test]
+    fn absent_key_uses_the_session_only_for_the_bound_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let api = session_api("projX", rc_session(temp.path(), Some("projX"))).unwrap();
+        assert_eq!(api.source(), "cli_session");
+        // Setup reads and approved writes carry the bound project explicitly.
+        let app = apple_app(&api, "projX", Some("Example"), "com.example", Some("appX"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.id, "appX");
+        let attached = api
+            .call(&["entitlements", "attach", "entlX", "prodX"], true)
+            .unwrap();
+        assert_eq!(attached["product_ids"], json!(["prodX"]));
+        // A failed write may have committed, so setup must reconcile it.
+        let failed = api
+            .call(&["packages", "attach", "pkgX", "prodX"], true)
+            .unwrap_err();
+        assert_eq!(failed.code, "revenuecat_operation_failed");
+        assert!(!failed.blocked);
+        // Writes outside the approved shapes never reach rc.
+        for args in [
+            &["projects", "create", "--name", "Other"][..],
+            &["apps", "list"],
+        ] {
+            let refused = api.call(args, true).unwrap_err();
+            assert_eq!(refused.code, "cli_session_unsupported");
+        }
+    }
+
+    #[test]
+    fn session_without_access_to_the_bound_project_is_blocked_before_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        for project in [Some("projOther"), None] {
+            let error = session_api("projX", rc_session(temp.path(), project))
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "revenuecat_session_project_mismatch");
+            assert!(error.blocked);
+            assert!(error.message.contains("rc auth login") && error.message.contains("projX"));
+        }
+    }
+
+    #[test]
+    fn absent_key_without_a_session_names_both_credential_options() {
+        let missing = Failed::blocked("cli_session_unsupported", "No eligible rc executable.");
+        let error = session_api("projX", Err(missing)).err().unwrap();
+        assert_eq!(error.code, "revenuecat_credentials_unavailable");
+        assert!(error.blocked);
+        assert!(error.message.contains("RC_API_KEY") && error.message.contains("rc auth login"));
+        let timeout = Failed::new("timeout", "Slow fixture");
+        assert_eq!(
+            session_api("projX", Err(timeout)).err().unwrap().code,
+            "timeout"
+        );
     }
 }

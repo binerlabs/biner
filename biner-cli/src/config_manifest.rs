@@ -129,6 +129,40 @@ pub(super) enum FileRole {
     App,
 }
 
+/// Typed decoding of a parsed table has no span. Only after a failure, decode
+/// the app text again to locate an unknown key or a mistyped value.
+pub(super) fn app_location(text: &str) -> Option<String> {
+    let legacy = toml::from_str::<Table>(text)
+        .is_ok_and(|t| !t.contains_key("schema_version") && !t.contains_key("scope"));
+    let error = if legacy {
+        toml::from_str::<LegacyFile>(text).err()?
+    } else {
+        match toml::from_str::<AppFile>(text) {
+            Ok(file) => return unsupported_key(text, &file.app),
+            Err(error) => error,
+        }
+    };
+    error
+        .span()
+        .is_some()
+        .then(|| toml_location(BINER_TOML, text, &error))
+}
+
+/// Locates the value of the first unsupported `[app]` key without naming it.
+fn unsupported_key(text: &str, app: &App) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Located {
+        app: BTreeMap<String, toml::Spanned<Toml>>,
+    }
+    let key = app.unknown.keys().next()?;
+    let located: Located = toml::from_str(text).ok()?;
+    let span = located.app.get(key)?.span();
+    Some(format!(
+        "{BINER_TOML} {} (unsupported key)",
+        position(text, span.start)
+    ))
+}
+
 pub(super) fn typed_app(table: Table) -> Option<App> {
     let file: AppFile = table.try_into().ok()?;
     (file.schema_version == 1 && validate_app(&file.app)).then_some(file.app)
@@ -202,9 +236,9 @@ pub(super) fn load(
     root: &Path,
     home: Option<&Path>,
     initialize_app: bool,
-) -> Result<(Pins, Toggles), &'static str> {
+) -> Result<(Pins, Toggles), Reason> {
     let path = root.join(BINER_TOML);
-    let table: Table = match read(&path) {
+    let text = match read(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound && initialize_app => {
             initialize(root, &path, studio_root(root, home).is_some())
                 .map_err(|_| "Could not create required biner.toml in the project root.")?;
@@ -212,16 +246,24 @@ pub(super) fn load(
         }
         result => result,
     }
-    .map_err(|_| "Required biner.toml must be a readable regular file, not a symbolic link.")
-    .and_then(|text| toml::from_str(&text).map_err(|_| APP_INVALID))?;
-    validate_table(root, home, table)
+    .map_err(|_| "Required biner.toml must be a readable regular file, not a symbolic link.")?;
+    let table: Table = toml::from_str(&text)
+        .map_err(|e| detailed(APP_INVALID, &toml_location(BINER_TOML, &text, &e)))?;
+    validate_table(root, home, table).map_err(|reason| {
+        if reason == APP_INVALID
+            && let Some(at) = app_location(&text)
+        {
+            return detailed(APP_INVALID, &at);
+        }
+        reason
+    })
 }
 
 pub(super) fn validate_table(
     root: &Path,
     home: Option<&Path>,
     table: Table,
-) -> Result<(Pins, Toggles), &'static str> {
+) -> Result<(Pins, Toggles), Reason> {
     validate_proposal(root, home, table, &[])
 }
 
@@ -230,7 +272,7 @@ pub(super) fn validate_proposal(
     home: Option<&Path>,
     table: Table,
     proposed_rules: &[&str],
-) -> Result<(Pins, Toggles), &'static str> {
+) -> Result<(Pins, Toggles), Reason> {
     if !table.contains_key("schema_version") && !table.contains_key("scope") {
         let legacy: LegacyFile = table.try_into().map_err(|_| APP_INVALID)?;
         let pins = legacy_rules(root, "AGENTS.md")?
@@ -240,7 +282,7 @@ pub(super) fn validate_proposal(
         return Ok((pins, legacy.integrations));
     }
     if role(&table) != FileRole::App {
-        return Err(APP_INVALID);
+        return Err(APP_INVALID.into());
     }
     let base = studio_root(root, home)
         .ok_or("App biner.toml requires an ancestor with a versioned studio biner.toml.")?;
@@ -267,7 +309,7 @@ pub(super) fn validate_proposal(
     let app: AppFile = table.try_into().map_err(|_| APP_INVALID)?;
     let AppScope::App = app.scope;
     if app.schema_version != 1 || !validate_app(&app.app) {
-        return Err(APP_INVALID);
+        return Err(APP_INVALID.into());
     }
     let studio = decode_studio(base, home, Some(root), studio_table, local_table)?;
     Ok((
@@ -279,18 +321,25 @@ pub(super) fn validate_proposal(
     ))
 }
 
-fn studio_tables(base: &Path) -> Result<(Table, Table), &'static str> {
-    let studio = toml::from_str(&read(&base.join(BINER_TOML)).map_err(|_| STUDIO_INVALID)?)
-        .map_err(|_| STUDIO_INVALID)?;
+fn studio_tables(base: &Path) -> Result<(Table, Table), Reason> {
+    let studio_text = read(&base.join(BINER_TOML)).map_err(|_| STUDIO_INVALID)?;
+    let studio = toml::from_str(&studio_text).map_err(|e| {
+        detailed(
+            STUDIO_INVALID,
+            &toml_location("studio biner.toml", &studio_text, &e),
+        )
+    })?;
     let local_text = match read_config(&base.join(LOCAL), true) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(
-                "Studio biner.local.toml is missing; restore the owner-private machine manifest.",
+                "Studio biner.local.toml is missing; restore the owner-private machine manifest."
+                    .into(),
             );
         }
         result => result.map_err(|_| LOCAL_INVALID)?,
     };
-    let local = toml::from_str(&local_text).map_err(|_| LOCAL_INVALID)?;
+    let local = toml::from_str(&local_text)
+        .map_err(|e| detailed(LOCAL_INVALID, &toml_location(LOCAL, &local_text, &e)))?;
     Ok((studio, local))
 }
 
@@ -315,9 +364,9 @@ fn decode_studio(
 
 // Studio-only checks must not read a synthetic app or reconcile app-specific
 // YAML pins with an empty manifest. The actual app is validated separately.
-pub(super) fn studio_config(base: &Path, home: &Path) -> Result<Studio, &'static str> {
+pub(super) fn studio_config(base: &Path, home: &Path) -> Result<Studio, Reason> {
     let (studio, local) = studio_tables(base)?;
-    decode_studio(base, Some(home), None, studio, local)
+    Ok(decode_studio(base, Some(home), None, studio, local)?)
 }
 
 fn rules_name(path: &Path) -> bool {
@@ -695,10 +744,6 @@ pub(super) fn reject_disabled(
     Ok(())
 }
 
-pub(super) fn matches_known(a: Option<&str>, b: Option<&str>) -> bool {
-    a.zip(b).is_none_or(|(a, b)| a == b)
-}
-
 pub(super) fn locale_matches(a: Option<&str>, b: Option<&str>) -> bool {
     a.zip(b).is_none_or(|(a, b)| {
         let language = |s: &str| s.find('-').unwrap_or(s.len());
@@ -713,11 +758,9 @@ fn includes_known(set: Option<&Vec<String>>, value: Option<&str>) -> bool {
         .is_none_or(|(set, value)| set.iter().any(|s| s == value))
 }
 
-pub(super) fn evidence(
-    pins: &Pins,
-    toggles: &Toggles,
-    context: &Context,
-) -> Result<(), &'static str> {
+/// On conflict, names the field paths and documents that disagree. Values are
+/// shown only for public identity fields; other bindings report presence only.
+pub(super) fn evidence(pins: &Pins, toggles: &Toggles, context: &Context) -> Result<(), Reason> {
     let App {
         name,
         slug,
@@ -771,12 +814,34 @@ pub(super) fn evidence(
     let context_sentry_id = scalar_text(sentry.as_ref().and_then(|v| v.project_id.as_ref()));
     let app_posthog_id = scalar_text(posthog_project_id.as_ref());
     let context_posthog_id = scalar_text(posthog.as_ref().and_then(|v| v.project_id.as_ref()));
-    if ![
-        (name.as_deref(), context.project.as_deref()),
-        (slug.as_deref(), context.slug.as_deref()),
-        (bundle_id.as_deref(), context.bundle_id.as_deref()),
-        (sku.as_deref(), asc.as_ref().and_then(|v| v.sku.as_deref())),
+    // (app.<field>, PROJECT_CONTEXT.yaml path, public identity, app value, context value)
+    let conflict = [
         (
+            "name",
+            "project",
+            true,
+            name.as_deref(),
+            context.project.as_deref(),
+        ),
+        ("slug", "slug", true, slug.as_deref(), context.slug.as_deref()),
+        (
+            "bundle_id",
+            "bundle_id",
+            true,
+            bundle_id.as_deref(),
+            context.bundle_id.as_deref(),
+        ),
+        (
+            "sku",
+            "services.app_store_connect.sku",
+            false,
+            sku.as_deref(),
+            asc.as_ref().and_then(|v| v.sku.as_deref()),
+        ),
+        (
+            "website_url",
+            "urls.home",
+            false,
             website_url.as_deref().map(|s| s.trim_end_matches('/')),
             context
                 .urls
@@ -785,87 +850,174 @@ pub(super) fn evidence(
                 .map(|s| s.trim_end_matches('/')),
         ),
         (
+            "public_contact_email",
+            "urls.support_email",
+            false,
             public_contact_email.as_deref(),
             context.urls.support_email.as_deref(),
         ),
-        (app_asc_id.as_deref(), context_asc_id.as_deref()),
         (
+            "asc_app_id",
+            "services.app_store_connect.app_id",
+            true,
+            app_asc_id.as_deref(),
+            context_asc_id.as_deref(),
+        ),
+        (
+            "internal_testflight_group_id",
+            "services.app_store_connect.testflight.group_id",
+            false,
             internal_testflight_group_id.as_deref(),
             tf.and_then(|v| v.group_id.as_deref()),
         ),
         (
+            "revenuecat_project_id",
+            "services.revenuecat.project",
+            false,
             revenuecat_project_id.as_deref(),
             rc.as_ref().and_then(|v| v.project.as_deref()),
         ),
         (
+            "revenuecat_apple_app_id",
+            "services.revenuecat.app_store_app",
+            false,
             revenuecat_apple_app_id.as_deref(),
             rc.as_ref().and_then(|v| v.app_store_app.as_deref()),
         ),
         (
+            "sentry_project_slug (with studio sentry_org)",
+            "services.sentry.project",
+            false,
             sentry_selector.as_deref(),
             sentry.as_ref().and_then(|v| v.project.as_deref()),
         ),
-        (app_sentry_id.as_deref(), context_sentry_id.as_deref()),
-        (app_posthog_id.as_deref(), posthog_id),
-        (app_posthog_id.as_deref(), context_posthog_id.as_deref()),
         (
+            "sentry_project_id",
+            "services.sentry.project_id",
+            false,
+            app_sentry_id.as_deref(),
+            context_sentry_id.as_deref(),
+        ),
+        (
+            "posthog_project_id",
+            "services.posthog.project",
+            false,
+            app_posthog_id.as_deref(),
+            posthog_id,
+        ),
+        (
+            "posthog_project_id",
+            "services.posthog.project_id",
+            false,
+            app_posthog_id.as_deref(),
+            context_posthog_id.as_deref(),
+        ),
+        (
+            "posthog_org_id",
+            "services.posthog.org_id",
+            false,
             posthog_org_id.as_deref(),
             posthog.as_ref().and_then(|v| v.org_id.as_deref()),
         ),
         (
+            "posthog_host_override",
+            "services.posthog.host",
+            false,
             posthog_host_override.as_deref(),
             posthog.as_ref().and_then(|v| v.host.as_deref()),
         ),
         (
+            "cloudflare_worker_name",
+            "website.worker",
+            false,
             cloudflare_worker_name.as_deref(),
             cf.and_then(|v| v.worker.as_deref()),
         ),
         (
+            "cloudflare_account_id",
+            "website.binding.account_id",
+            false,
             cloudflare_account_id.as_deref(),
             cf_binding.and_then(|v| v.account_id.as_deref()),
         ),
         (
+            "cloudflare_zone_id",
+            "website.binding.zone_id",
+            false,
             cloudflare_zone_id.as_deref(),
             cf_binding.and_then(|v| v.zone_id.as_deref()),
         ),
         (
+            "cloudkit_container_id",
+            "services.cloudkit.container",
+            true,
             cloudkit_container_id.as_deref(),
             cloudkit.as_ref().and_then(|v| v.container.as_deref()),
         ),
     ]
     .into_iter()
-    .all(|(a, b)| matches_known(a, b))
-        || ![
+    .find_map(|(field, path, public, a, b)| {
+        let (a, b) = a.zip(b).filter(|(a, b)| a != b)?;
+        Some(if public {
+            format!(
+                "Conflict: biner.toml app.{field} is {a:?} but PROJECT_CONTEXT.yaml {path} is {b:?}"
+            )
+        } else {
+            format!(
+                "Conflict: biner.toml app.{field} differs from PROJECT_CONTEXT.yaml {path} (both present; values withheld)"
+            )
+        })
+    })
+    .or_else(|| {
+        [
             (
+                "asc_store_product_ids",
+                "services.app_store_connect.lifetime_iap.product_id",
                 asc_store_product_ids.as_ref(),
                 iap.and_then(|v| v.product_id.as_deref()),
             ),
             (
+                "asc_iap_resource_ids",
+                "services.app_store_connect.lifetime_iap.resource_id",
                 asc_iap_resource_ids.as_ref(),
                 iap.and_then(|v| v.resource_id.as_deref()),
             ),
             (
+                "revenuecat_product_ids",
+                "services.revenuecat.product_id (or product)",
                 revenuecat_product_ids.as_ref(),
                 rc.as_ref()
                     .and_then(|v| v.product_id.as_deref().or(v.product.as_deref())),
             ),
             (
+                "revenuecat_offering_ids",
+                "services.revenuecat.offering_id",
                 revenuecat_offering_ids.as_ref(),
                 rc.as_ref().and_then(|v| v.offering_id.as_deref()),
             ),
             (
+                "revenuecat_entitlement_ids",
+                "services.revenuecat.entitlement_id",
                 revenuecat_entitlement_ids.as_ref(),
                 rc.as_ref().and_then(|v| v.entitlement_id.as_deref()),
             ),
             (
+                "revenuecat_package_ids",
+                "services.revenuecat.package_id",
                 revenuecat_package_ids.as_ref(),
                 rc.as_ref().and_then(|v| v.package_id.as_deref()),
             ),
         ]
         .into_iter()
-        .all(|(a, b)| includes_known(a, b))
-    {
-        return Err(EVIDENCE_CONFLICT);
+        .find(|(.., set, value)| !includes_known(*set, *value))
+        .map(|(field, path, ..)| {
+            format!(
+                "Conflict: PROJECT_CONTEXT.yaml {path} is not listed in biner.toml app.{field} (both present; values withheld)"
+            )
+        })
+    });
+    if let Some(detail) = conflict {
+        return Err(detailed(EVIDENCE_CONFLICT, &detail));
     }
     for (service, evidence) in [
         (
@@ -905,7 +1057,15 @@ pub(super) fn evidence(
                 || cloudkit.as_ref().is_some_and(|v| v.container.is_some()),
         ),
     ] {
-        reject_disabled(toggles, service, evidence)?;
+        reject_disabled(toggles, service, evidence).map_err(|reason| {
+            detailed(
+                reason,
+                &format!(
+                    "Conflict: biner.toml integrations.{} is false",
+                    service.slug()
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1057,24 +1217,71 @@ openaso = true
             app_config.replace("revenuecat_package_ids = [\"pkg_fixture\"]\n", ""),
         )
         .unwrap();
-        assert!(matches!(
-            load(&app, Some(&studio), true),
-            Err(MARKDOWN_CONFLICT)
-        ));
+        assert_eq!(
+            load(&app, Some(&studio), true).err().as_deref(),
+            Some(MARKDOWN_CONFLICT)
+        );
         fs::write(&app_path, app_config).unwrap();
         fs::write(
             &rules,
             format!("```yaml\n{legacy}```\n```yaml\napp:\n  name: Fixture\n```\n"),
         )
         .unwrap();
-        assert!(matches!(
-            load(&app, Some(&studio), true),
-            Err(MARKDOWN_INVALID)
-        ));
+        assert_eq!(
+            load(&app, Some(&studio), true).err().as_deref(),
+            Some(MARKDOWN_INVALID)
+        );
         fs::write(&rules, "# Rules without operational values\n").unwrap();
         for _ in 0..2 {
             assert!(load(&app, Some(&studio), true).is_ok());
             assert_eq!(fs::read_to_string(&app_path).unwrap(), app_config);
         }
+    }
+
+    #[test]
+    fn evidence_conflicts_name_the_field_and_withhold_non_identity_values() {
+        let toggles = Toggles::default();
+        let mut pins = Pins::default();
+        pins.app.cloudkit_container_id = Some("iCloud.org.example.one".into());
+        let mut context = Context::default();
+        context.services.cloudkit = Some(CloudBinding {
+            container: Some("iCloud.org.example.two".into()),
+        });
+        let err = evidence(&pins, &toggles, &context).unwrap_err();
+        assert!(err.starts_with(EVIDENCE_CONFLICT), "{err}");
+        assert!(err.contains(r#"biner.toml app.cloudkit_container_id is "iCloud.org.example.one" but PROJECT_CONTEXT.yaml services.cloudkit.container is "iCloud.org.example.two""#), "{err}");
+
+        let mut pins = Pins::default();
+        pins.app.public_contact_email = Some("one@private.example".into());
+        let mut context = Context::default();
+        context.urls.support_email = Some("two@private.example".into());
+        let err = evidence(&pins, &toggles, &context).unwrap_err();
+        assert!(err.contains("biner.toml app.public_contact_email differs from PROJECT_CONTEXT.yaml urls.support_email (both present; values withheld)"), "{err}");
+        assert!(!err.contains("private.example"), "{err}");
+
+        let mut pins = Pins::default();
+        pins.app.asc_store_product_ids = Some(vec!["private.one".into()]);
+        let mut context = Context::default();
+        context.services.app_store_connect = Some(AscBinding {
+            app_id: None,
+            sku: None,
+            lifetime_iap: Some(IapBinding {
+                product_id: Some("private.two".into()),
+                resource_id: None,
+            }),
+            testflight: None,
+        });
+        let err = evidence(&pins, &toggles, &context).unwrap_err();
+        assert!(err.contains("PROJECT_CONTEXT.yaml services.app_store_connect.lifetime_iap.product_id is not listed in biner.toml app.asc_store_product_ids"), "{err}");
+        assert!(!err.contains("private."), "{err}");
+
+        let toggles = Toggles {
+            sentry: Some(false),
+            ..Toggles::default()
+        };
+        let mut pins = Pins::default();
+        pins.app.sentry_project_slug = Some("app".into());
+        let err = evidence(&pins, &toggles, &Context::default()).unwrap_err();
+        assert!(err.contains("integrations.sentry is false"), "{err}");
     }
 }

@@ -92,6 +92,76 @@ fn resume_is_explicit_project_scoped_and_never_accepts_changed_bindings() {
 }
 
 #[test]
+fn cloudflare_without_a_website_is_pending_and_revisited_by_only_blocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    fs::write(home.join("biner.toml"), STUDIO).unwrap();
+    let machine = home.join("biner.local.toml");
+    fs::write(&machine, "schema_version=1\nscope='local'\n[machine]\n").unwrap();
+    fs::set_permissions(&machine, fs::Permissions::from_mode(0o600)).unwrap();
+    let root = home.join("app");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("biner.toml"),
+        "schema_version=1\nscope='app'\n[app]\nname='Fixture'\nslug='fixture'\n[integrations]\ncloudflare=true\n",
+    )
+    .unwrap();
+    let pending = |report: &Value| {
+        let row = &report["result"]["services"][0];
+        assert_eq!(row["stage"], "cloudflare", "{report}");
+        assert_eq!(row["status"], "PENDING", "{report}");
+        assert_eq!(row["failure_category"], "later_gate");
+        assert_eq!(row["deferred"][0]["reason"], "website_not_started");
+        assert_eq!(row["deferred"][0]["consuming_step"], "10");
+        assert!(row["actions"].as_array().unwrap().is_empty());
+        assert!(report["result"]["approval_digest"].is_null());
+    };
+    let plan = setup(&home, &root, &["--plan", "--auth", "--jobs", "1"], 0);
+    pending(&plan);
+    let run_id = plan["result"]["run_id"].as_str().unwrap();
+    // PENDING is never reused as PASS evidence, so --only-blocked rechecks it.
+    let resumed = setup(
+        &home,
+        &root,
+        &["--resume", run_id, "--only-blocked", "--auth"],
+        0,
+    );
+    pending(&resumed);
+    assert_eq!(resumed["result"]["services"][0]["freshness"], "fresh");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_biner"))
+        .env_clear()
+        .env("HOME", &home)
+        .args([
+            "setup",
+            "--json",
+            "--compact",
+            "--plan",
+            "--auth",
+            "--project",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let compact: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &compact["result"]["services"][0];
+    assert_eq!(row["status"], "PENDING", "{compact}");
+    assert_eq!(row["deferred"][0]["check"], "cloudflare_website");
+
+    // A declared but missing website still fails instead of being deferred.
+    fs::write(
+        root.join("PROJECT_CONTEXT.yaml"),
+        "website:\n  path: website\n",
+    )
+    .unwrap();
+    let declared = setup(&home, &root, &["--plan", "--auth", "--jobs", "1"], 0);
+    let row = &declared["result"]["services"][0];
+    assert_eq!(row["status"], "BLOCKED", "{declared}");
+    assert_eq!(row["reason"], "astro_missing");
+}
+
+#[test]
 fn unsafe_resume_options_are_rejected_before_project_io() {
     let id = "run-abcdefghijklmnopqrst";
     for args in [

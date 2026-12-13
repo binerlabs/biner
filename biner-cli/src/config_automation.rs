@@ -81,7 +81,7 @@ pub(super) fn select_site(
     };
     (found, unsafe_path)
 }
-fn invalid(msg: &'static str) -> Failed {
+fn invalid(msg: impl Into<String>) -> Failed {
     Failed::new("invalid_project", msg)
 }
 pub(crate) fn studio_for(root: &Path, home: &Path) -> Option<PathBuf> {
@@ -134,7 +134,16 @@ fn spec(root: &Path) -> Outcome<Spec> {
 pub(crate) fn automation(explicit: Option<&Path>, host: &BuildHost) -> Outcome<AutomationProject> {
     let (root, explicit_bundle) = build_scope(explicit, &host.cwd, &host.home).map_err(invalid)?;
     let docs = documents(&root, Some(&host.home), false);
-    let app = docs.0.as_ref().map_err(|e| invalid(e))?.0.app.clone();
+    let app = docs
+        .0
+        .as_ref()
+        .map_err(|e| invalid(e.clone()))?
+        .0
+        .app
+        .clone();
+    if let Some(detail) = &docs.3 {
+        return Err(invalid(invalid_documents(detail)));
+    }
     let site = select_site(&root, docs.1.website.as_ref())
         .0
         .ok()
@@ -236,7 +245,7 @@ pub(crate) fn validate_scaffold(
     let checked = inspect_documents(
         root,
         None,
-        (Ok((pins, toggles)), context, spec, false),
+        (Ok((pins, toggles)), context, spec, None),
         |_| None,
         None::<fn(&Path) -> Option<String>>,
     );
@@ -267,11 +276,11 @@ pub(crate) fn initial_app(
         )
     };
     let existing = present(&root.join(BINER_TOML));
-    let mut bad = false;
-    let context: Context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut bad);
-    let generator: Gen = document(root, "project.yml", yaml, &mut bad);
-    if bad {
-        return Err(conflict());
+    let mut bad = None;
+    let context: Context = yaml_document(root, "PROJECT_CONTEXT.yaml", &mut bad);
+    let generator: Gen = yaml_document(root, "project.yml", &mut bad);
+    if let Some(detail) = bad {
+        return Err(invalid(format!("{} {detail}.", conflict().message)));
     }
     spec(root)?;
     let (pins, toggles) = if existing {

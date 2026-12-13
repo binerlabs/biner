@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.13 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.14 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 

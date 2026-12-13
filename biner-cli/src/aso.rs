@@ -15,7 +15,7 @@ use crate::{
 };
 use mcp::{Client, Tool, invalid};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -89,6 +89,8 @@ struct ResultFields {
     approval_digest: Option<String>,
     verified_at: Option<u64>,
     blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     reused: bool,
     research: Option<research::Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -298,19 +300,26 @@ fn placeholder(s: &str) -> bool {
 #[derive(Clone, Copy)]
 enum Selector<'a> {
     Live(&'a str),
-    Placeholder(&'a str),
+    /// An explicit unreleased placeholder; it wins over the ASC app ID, which
+    /// is kept only to notice when OpenASO also tracks the released app.
+    Placeholder {
+        name: &'a str,
+        asc: Option<&'a str>,
+    },
 }
 fn selector<'a>(asc: Option<&'a str>, tracked: Option<&'a str>) -> Outcome<Selector<'a>> {
     match (asc, tracked) {
-        (Some(id), None) if live_id(id) => Ok(Selector::Live(id)),
-        (None, Some(id))
-            if !id.trim().is_empty() && id.len() <= 128 && !id.chars().any(char::is_control) =>
+        (_, Some(name))
+            if !name.trim().is_empty()
+                && name.len() <= 128
+                && !name.chars().any(char::is_control) =>
         {
-            Ok(Selector::Placeholder(id))
+            Ok(Selector::Placeholder { name, asc })
         }
+        (Some(id), None) if live_id(id) => Ok(Selector::Live(id)),
         _ => Err(Failed::blocked(
             "openaso_target",
-            "Use the app's ASC app ID or, before it exists, set [aso].tracked_app to one exact unreleased OpenASO ID or unique name, not both.",
+            "Use the app's ASC app ID, or set [aso].tracked_app to one exact unreleased OpenASO ID or unique name until the app is released.",
         )),
     }
 }
@@ -318,42 +327,81 @@ fn selector<'a>(asc: Option<&'a str>, tracked: Option<&'a str>) -> Outcome<Selec
 struct State {
     id: String,
     tracked: BTreeSet<String>,
+    /// OpenASO also lists the configured ASC app ID as a released app.
+    released: bool,
+}
+
+// Bounded, non-secret rendering of OpenASO candidate fields for diagnostics.
+fn flag(v: &Value) -> &'static str {
+    match v.as_bool() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "missing",
+    }
+}
+fn country_code(v: &Value) -> &str {
+    v.as_str()
+        .filter(|c| (2..=3).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphabetic()))
+        .unwrap_or("missing")
 }
 
 fn read_state(client: &mut Client, target: Selector<'_>, country: &str) -> Outcome<State> {
     let apps = client.call(Tool::Apps, json!({}))?;
-    let mut candidates = apps["apps"]
-        .as_array()
-        .ok_or_else(invalid)?
+    let all = apps["apps"].as_array().ok_or_else(invalid)?;
+    let candidates: Vec<&Value> = all
         .iter()
         .filter(|app| match target {
             Selector::Live(id) => app["id"] == id,
-            Selector::Placeholder(id) if placeholder(id) => app["id"] == id,
-            Selector::Placeholder(name) => app["name"] == name,
-        });
-    let mismatch = || {
-        Failed::blocked(
-            "openaso_target",
-            "Verify one matching tracked app and its default storefront in OpenASO. Use the exact placeholder ID for ambiguous names.",
-        )
+            Selector::Placeholder { name, .. } if placeholder(name) => app["id"] == name,
+            Selector::Placeholder { name, .. } => app["name"] == name,
+        })
+        .collect();
+    let temporary = matches!(target, Selector::Placeholder { .. });
+    let mismatch = |found: Option<(&Value, &str)>| {
+        let mut message = format!(
+            "Verify one matching tracked app and its default storefront in OpenASO. Use the exact placeholder ID for ambiguous names. Expected one {} app in {country}; found {} candidate(s)",
+            if temporary { "unreleased" } else { "released" },
+            candidates.len()
+        );
+        if let Some((app, issue)) = found {
+            message.push_str(&format!(
+                "; candidate unreleased={}, country={}{issue}",
+                flag(&app["unreleased"]),
+                country_code(&app["country"])
+            ));
+        } else if !temporary {
+            let unreleased = all.iter().filter(|a| a["unreleased"] == true).count();
+            if unreleased > 0 {
+                message.push_str(&format!(
+                    "; {unreleased} unreleased app(s) exist, so set [aso].tracked_app to the exact placeholder ID until release"
+                ));
+            }
+        }
+        message.push('.');
+        Failed::blocked("openaso_target", message)
     };
-    let app = candidates.next().ok_or_else(mismatch)?;
+    let [app] = candidates[..] else {
+        return Err(mismatch(None));
+    };
     let id = app["id"].as_str().ok_or_else(invalid)?;
-    let temporary = matches!(target, Selector::Placeholder(_));
-    if candidates.next().is_some()
-        || app["country"] != country
-        || app["unreleased"] != temporary
-        || (temporary && !placeholder(id))
-        || apps["apps"]
-            .as_array()
-            .ok_or_else(invalid)?
-            .iter()
-            .filter(|v| v["id"] == id)
-            .count()
-            != 1
-    {
-        return Err(mismatch());
+    let issue = if all.iter().filter(|v| v["id"] == id).count() != 1 {
+        Some(", ID is not unique")
+    } else if temporary && !placeholder(id) {
+        Some(", ID is not a tmp_ placeholder")
+    } else if app["country"] != country || app["unreleased"] != temporary {
+        Some("")
+    } else {
+        None
+    };
+    if let Some(issue) = issue {
+        return Err(mismatch(Some((app, issue))));
     }
+    let released = match target {
+        Selector::Placeholder { asc: Some(asc), .. } => all
+            .iter()
+            .any(|a| a["id"] == asc && a["unreleased"] == false),
+        _ => false,
+    };
     let rows = client.call(
         Tool::Tracked,
         json!({"app":id,"country":country,"scope":"tracked","limit":1000}),
@@ -384,6 +432,7 @@ fn read_state(client: &mut Client, target: Selector<'_>, country: &str) -> Outco
     Ok(State {
         id: id.to_owned(),
         tracked,
+        released,
     })
 }
 
@@ -434,6 +483,14 @@ fn tracking(ctx: &Context<'_>, args: &Args, r: &mut AsoReport) -> Outcome {
     let country = &r.result.storefront;
     let before = read_state(&mut client, target, country)?;
     r.result.tracked_app_id = Some(before.id.clone());
+    if let (true, Some(asc)) = (before.released, asc.as_deref()) {
+        let warning = format!(
+            "OpenASO also lists released ASC app {asc}; [aso].tracked_app still selects placeholder {}. Remove [aso].tracked_app after release to track the live app.",
+            before.id
+        );
+        r.text.push(warning.clone());
+        r.result.warnings.push(warning);
+    }
     let path = ctx.dir.join(format!(
         "tracking-{}.json",
         plan::digest(&(&before.id, country))?

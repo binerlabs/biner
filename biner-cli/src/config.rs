@@ -2,6 +2,7 @@ use crate::report::State;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -29,7 +30,38 @@ const LIMIT: u64 = 1024 * 1024;
 const BINER_TOML: &str = "biner.toml";
 
 type Finding = (&'static str, State, bool, String);
-type Loaded = Result<(Pins, Toggles), &'static str>;
+/// A stable configuration reason, optionally followed by non-secret detail:
+/// a file location or a conflicting field path, never file content.
+pub(crate) type Reason = Cow<'static, str>;
+type Loaded = Result<(Pins, Toggles), Reason>;
+const DOCUMENTS_INVALID: &str = "Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations.";
+
+fn detailed(reason: &'static str, detail: &str) -> Reason {
+    Cow::Owned(format!("{reason} {detail}."))
+}
+
+fn invalid_documents(detail: &str) -> Reason {
+    detailed(DOCUMENTS_INVALID, detail)
+}
+
+/// 1-based line and column of a byte offset, without quoting the text.
+fn position(text: &str, offset: usize) -> String {
+    let mut end = offset.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &text[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    format!("line {line}, column {column}")
+}
+
+fn toml_location(file: &str, text: &str, error: &toml::de::Error) -> String {
+    error.span().map_or_else(
+        || format!("{file} is not valid TOML"),
+        |span| format!("{file} {}", position(text, span.start)),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "lower")]
@@ -575,10 +607,38 @@ fn document<T: Default>(
     parsed.unwrap_or_default()
 }
 
-fn documents(root: &Path, home: Option<&Path>, initialize: bool) -> (Loaded, Context, Gen, bool) {
-    let mut invalid = false;
-    let context = document(root, "PROJECT_CONTEXT.yaml", yaml, &mut invalid);
-    let spec = document(root, "project.yml", yaml, &mut invalid);
+/// Parses one optional YAML document and records `<name> line L, column C`
+/// in `invalid` on failure; the default value stands in for invalid input.
+fn yaml_document<T: DeserializeOwned + Default>(
+    root: &Path,
+    name: &str,
+    invalid: &mut Option<String>,
+) -> T {
+    let path = root.join(name);
+    if !present(&path) {
+        return T::default();
+    }
+    read(&path)
+        .map_err(|_| "is unreadable, linked or larger than 1 MiB".to_owned())
+        .and_then(|text| parse_yaml(&text))
+        .unwrap_or_else(|at| {
+            let detail = invalid.get_or_insert_with(String::new);
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            detail.push_str(&format!("{name} {at}"));
+            T::default()
+        })
+}
+
+fn documents(
+    root: &Path,
+    home: Option<&Path>,
+    initialize: bool,
+) -> (Loaded, Context, Gen, Option<String>) {
+    let mut invalid = None;
+    let context = yaml_document(root, "PROJECT_CONTEXT.yaml", &mut invalid);
+    let spec = yaml_document(root, "project.yml", &mut invalid);
     let settings = manifest::load(root, home, initialize).and_then(|(pins, toggles)| {
         if pins.studio.migrated {
             manifest::evidence(&pins, &toggles, &context)?;
@@ -615,8 +675,19 @@ pub fn openaso_port(home: Option<&Path>) -> Result<u16, ()> {
 }
 
 fn yaml<T: DeserializeOwned + Default>(text: &str) -> Option<T> {
-    let value: Option<T> = serde_yaml_ng::from_str(text).ok()?;
-    Some(value.unwrap_or_default())
+    parse_yaml(text).ok()
+}
+
+/// The error is only the location: serde messages can quote values.
+fn parse_yaml<T: DeserializeOwned + Default>(text: &str) -> Result<T, String> {
+    serde_yaml_ng::from_str::<Option<T>>(text)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| {
+            e.location().map_or_else(
+                || "is not valid YAML".to_owned(),
+                |at| format!("line {}, column {}", at.line(), at.column()),
+            )
+        })
 }
 
 fn agents(text: &str) -> Option<Option<serde_yaml_ng::Mapping>> {
@@ -1743,7 +1814,7 @@ pub fn inspect(
 fn inspect_documents(
     root: &Path,
     explicit: Option<&Path>,
-    (settings, context, spec, mut invalid): (Loaded, Context, Gen, bool),
+    (settings, context, spec, documents_error): (Loaded, Context, Gen, Option<String>),
     mut plist: impl FnMut(&Path) -> Option<Value>,
     committed: Option<impl FnMut(&Path) -> Option<String>>,
 ) -> Project {
@@ -1765,8 +1836,12 @@ fn inspect_documents(
             format!("{name} {}.", if exists { "present" } else { "not present" }),
         );
     }
-    let options_error = settings.as_ref().err().copied();
-    invalid |= options_error.is_some();
+    let options_error = settings
+        .as_ref()
+        .err()
+        .cloned()
+        .or_else(|| documents_error.as_deref().map(invalid_documents));
+    let mut invalid = options_error.is_some();
     let (Pins { studio, app }, toggles) = settings.unwrap_or_default();
     let apple_evidence = manifest::apple_evidence(&app);
     let revenuecat_evidence = manifest::revenuecat_evidence(&app);
@@ -2286,11 +2361,11 @@ fn inspect_documents(
         "config",
         if invalid { State::Fail } else { State::Pass },
         true,
-        options_error.unwrap_or(if invalid {
+        options_error.unwrap_or(Cow::Borrowed(if invalid {
             "Project configuration has invalid or contradictory declarations."
         } else {
             "No invalid or contradictory readiness declarations found."
-        }),
+        })),
     );
     Project {
         studio,

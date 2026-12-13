@@ -210,15 +210,77 @@ pub(crate) fn trusted_tool<'a>(
     let path = tools.resolve(name).ok_or_else(|| {
         Failed::blocked(code, format!("No eligible {name} executable on PATH. Select an executable outside the project using an absolute PATH directory."))
     })?;
-    if !trusted(path) {
+    if !trusted_executable(path) {
         return Err(Failed::blocked(
             code,
             format!(
-                "Found {name} but its resolved path is not trusted. Use a verified binary outside the project; the file and each parent must be owned by you or root and not writable by group or others. Do not change shared directory permissions."
+                "Found {name} but its resolved path is not trusted. Use a verified binary outside the project: the file and each parent directory must be owned by you or root and not writable by others; the file must not be group-writable, and a parent directory may be group-writable only when its group is admin and you are a member (as in a standard Homebrew install). Do not change shared directory permissions."
             ),
         ));
     }
     Ok(path)
+}
+
+/// Trust rule for a resolved tool executable. Unlike [`trusted`], a parent
+/// directory may be group-writable when its group is the local `admin` group
+/// and the current user belongs to it, which covers Homebrew prefixes.
+pub(crate) fn trusted_executable(executable: &Path) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    let mut admin = None;
+    executable.is_absolute()
+        && executable.ancestors().enumerate().all(|(depth, p)| {
+            p.symlink_metadata().is_ok_and(|m| {
+                let leaf = depth == 0;
+                let shared = !leaf
+                    && m.mode() & 0o020 != 0
+                    && *admin.get_or_insert_with(member_admin_gid) == Some(m.gid());
+                executable_entry_trusted(m.uid(), m.mode(), m.is_symlink(), leaf, euid, shared)
+            })
+        })
+}
+
+/// `shared` means the entry is a parent directory owned by the admin group
+/// that the current user belongs to.
+fn executable_entry_trusted(
+    uid: u32,
+    mode: u32,
+    symlink: bool,
+    leaf: bool,
+    euid: u32,
+    shared: bool,
+) -> bool {
+    !symlink
+        && (uid == 0 || uid == euid)
+        && mode & 0o002 == 0
+        && (mode & 0o020 == 0 || (!leaf && shared))
+}
+
+/// The gid of the `admin` group when the current process is a member.
+fn member_admin_gid() -> Option<libc::gid_t> {
+    let mut group = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getgrnam_r(
+            c"admin".as_ptr(),
+            group.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() {
+        return None;
+    }
+    let gid = unsafe { group.assume_init_ref() }.gr_gid;
+    if unsafe { libc::getegid() } == gid {
+        return Some(gid);
+    }
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let mut groups = vec![0 as libc::gid_t; usize::try_from(count).ok()?];
+    let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    groups.truncate(usize::try_from(count).ok()?);
+    groups.contains(&gid).then_some(gid)
 }
 
 pub(crate) fn trusted(executable: &Path) -> bool {
@@ -230,6 +292,103 @@ pub(crate) fn trusted(executable: &Path) -> bool {
                     && !m.is_symlink()
             })
         })
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const EUID: u32 = 501;
+
+    #[test]
+    fn admin_group_writable_parent_is_trusted_only_for_members() {
+        assert!(executable_entry_trusted(
+            EUID, 0o40775, false, false, EUID, true
+        ));
+        assert!(executable_entry_trusted(
+            0, 0o40775, false, false, EUID, true
+        ));
+        // Not admin, or admin but the user is not a member.
+        assert!(!executable_entry_trusted(
+            EUID, 0o40775, false, false, EUID, false
+        ));
+        // Foreign owner.
+        assert!(!executable_entry_trusted(
+            502, 0o40775, false, false, EUID, true
+        ));
+        // Symlinked ancestor.
+        assert!(!executable_entry_trusted(
+            EUID, 0o40755, true, false, EUID, true
+        ));
+    }
+
+    #[test]
+    fn world_writable_parent_and_group_writable_leaf_are_rejected() {
+        assert!(!executable_entry_trusted(
+            EUID, 0o40777, false, false, EUID, true
+        ));
+        assert!(!executable_entry_trusted(
+            EUID, 0o40757, false, false, EUID, false
+        ));
+        assert!(!executable_entry_trusted(
+            EUID, 0o100775, false, true, EUID, true
+        ));
+        assert!(!executable_entry_trusted(
+            EUID, 0o100757, false, true, EUID, true
+        ));
+        assert!(executable_entry_trusted(
+            EUID, 0o100755, false, true, EUID, false
+        ));
+    }
+
+    fn tool_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = bin.join("tool");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (temp, bin, exe)
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn filesystem_rules_for_tool_executables() {
+        let (_temp, bin, exe) = tool_dir();
+        assert!(trusted_executable(&exe));
+        chmod(&bin, 0o777);
+        assert!(!trusted_executable(&exe));
+        chmod(&bin, 0o755);
+        chmod(&exe, 0o775);
+        assert!(!trusted_executable(&exe));
+        chmod(&exe, 0o755);
+        // New directories inherit the temp parent's group, normally not admin.
+        if member_admin_gid() != Some(bin.metadata().unwrap().gid()) {
+            chmod(&bin, 0o775);
+            assert!(!trusted_executable(&exe));
+        }
+    }
+
+    #[test]
+    fn admin_group_writable_directory_is_trusted_for_members() {
+        // Only hosts where the current user is in admin can create this state.
+        let Some(admin) = member_admin_gid() else {
+            return;
+        };
+        let (_temp, bin, exe) = tool_dir();
+        let path = std::ffi::CString::new(bin.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chown(path.as_ptr(), u32::MAX, admin) }, 0);
+        chmod(&bin, 0o775);
+        assert!(trusted_executable(&exe));
+        assert!(!trusted(&exe));
+        chmod(&bin, 0o777);
+        assert!(!trusted_executable(&exe));
+    }
 }
 
 fn contract() -> Failed {

@@ -5,7 +5,7 @@ use crate::{
     config::{self, AutomationProject, Service},
     operation::{self, Common, Deadline, Failed, Outcome, Report},
     plan,
-    providers::{self, Discovery},
+    providers::{self, Deferred, Discovery},
     release_asc::{Asc, BuildState, Cli, Transport, VersionState},
     setup::{self, discovery},
 };
@@ -77,6 +77,9 @@ struct Observation {
     reason: Option<String>,
     next_action: Option<String>,
     failure_category: Option<&'static str>,
+    /// Checks a later workflow step consumes; they keep the row PENDING, never PASS.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deferred: Vec<Deferred>,
 }
 #[derive(Deserialize)]
 struct Binding {
@@ -98,7 +101,7 @@ fn historical(base: &Path, p: &AutomationProject, s: Service, fp: &str) -> Optio
     if binding.root != p.root
         || s == Service::OpenAso
         || binding.target != setup::target(p, s)
-        || !matches!(binding.status.as_str(), "PASS" | "BLOCKED")
+        || !matches!(binding.status.as_str(), "PASS" | "PENDING" | "BLOCKED")
     {
         return None;
     }
@@ -122,6 +125,7 @@ fn historical(base: &Path, p: &AutomationProject, s: Service, fp: &str) -> Optio
         reason: Some("Historical readiness is not a current provider observation.".into()),
         next_action: Some("Use status --auth to refresh.".into()),
         failure_category: None,
+        deferred: vec![],
     })
 }
 fn build_status(state: BuildState) -> &'static str {
@@ -401,6 +405,7 @@ pub(crate) fn run(args: Args) -> u8 {
                 reason: Some("Local declarations do not verify remote state.".into()),
                 next_action: Some("Use status --auth for scoped discovery.".into()),
                 failure_category: None,
+                deferred: vec![],
             };
             if let Some(base) = &base
                 && s != Service::OpenAso
@@ -420,30 +425,43 @@ pub(crate) fn run(args: Args) -> u8 {
                 row.freshness = "fresh";
                 row.evidence = Value::Null;
                 match observation {
-                    Ok(observed) => {
-                        row.evidence = observed.evidence;
+                    Ok(mut observed) => {
+                        row.evidence = std::mem::take(&mut observed.evidence);
                         if row.evidence["delivery_state"] == "PROCESSING" {
                             row.failure_category = Some("pending_processing");
                         }
-                        row.status = if observed.blockers.is_empty() && observed.changes.is_empty()
-                        {
-                            "PASS"
+                        row.status = observed.status();
+                        match row.status {
+                            "BLOCKED" => {
+                                row.failure_category = Some(if observed.changes.is_empty() {
+                                    "missing_prerequisite"
+                                } else {
+                                    "approval_required"
+                                });
+                                failure.get_or_insert_with(||Failed::blocked("provider_not_ready","Inspect the blocked service observations and their suggested actions."));
+                            }
+                            // Deferred checks are not a blocker and never PASS.
+                            "PENDING" if row.failure_category.is_none() => {
+                                row.failure_category = Some("later_gate");
+                            }
+                            _ => {}
+                        }
+                        let deferred = observed.deferred_summary();
+                        row.reason = if !observed.blockers.is_empty() {
+                            Some(observed.blockers.join("; "))
+                        } else if observed.changes.is_empty() {
+                            deferred.clone()
                         } else {
-                            row.failure_category = Some(if observed.changes.is_empty() {
-                                "missing_prerequisite"
-                            } else {
-                                "approval_required"
-                            });
-                            failure.get_or_insert_with(||Failed::blocked("provider_not_ready","Inspect the blocked service observations and their suggested actions."));
-                            "BLOCKED"
+                            None
                         };
-                        row.reason =
-                            (!observed.blockers.is_empty()).then(|| observed.blockers.join("; "));
                         row.next_action = if !observed.changes.is_empty() {
                             Some("Review setup --plan --auth for the outstanding changes.".into())
-                        } else {
+                        } else if !observed.blockers.is_empty() {
                             row.reason.clone()
+                        } else {
+                            deferred.map(|summary| format!("Not blocking now; the named step consumes these deferred checks: {summary}."))
                         };
+                        row.deferred = observed.deferred;
                     }
                     Err(mut e) => {
                         row.status = if e.blocked { "BLOCKED" } else { "FAIL" };
@@ -471,6 +489,9 @@ pub(crate) fn run(args: Args) -> u8 {
             r.result.observations.push(row);
         }
         r.stage = "observed";
+        if r.result.observations.iter().any(|o| o.status == "PENDING") {
+            r.status = "PENDING";
+        }
         failure.map_or(Ok(()), Err)
     })
 }

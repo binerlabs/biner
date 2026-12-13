@@ -7,7 +7,9 @@ use crate::{
     plan,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, path::Path};
+use std::{collections::BTreeMap, env, ffi::OsString, path::Path};
+
+const KEY: &str = "POSTHOG_PERSONAL_API_KEY";
 
 fn mismatch() -> Failed {
     Failed::blocked(
@@ -106,19 +108,57 @@ impl<'a> Target<'a> {
         format!("/api/organizations/{}/projects/", self.org)
     }
 
-    fn client(&self, d: Deadline) -> Outcome<impl FnMut(&str, Option<&Value>) -> Outcome<Value>> {
-        let token = env::var("POSTHOG_PERSONAL_API_KEY")
+    fn missing(&self) -> Failed {
+        let message = if self.id.is_some() {
+            "Use POSTHOG_PERSONAL_API_KEY with project:read for the pinned project. For identity only, use status --service posthog --auth --cli-session."
+        } else {
+            "Bind a verified app.posthog_project_id for a project-scoped read, or provide POSTHOG_PERSONAL_API_KEY with organization:read and project:read for discovery."
+        };
+        Failed::blocked("posthog_credentials_missing", message)
+    }
+
+    /// A present key always selects the key path, even when it is unusable.
+    /// Only an absent key may fall back to the owner's existing posthog-cli session.
+    fn token(&self, value: Option<OsString>) -> Outcome<Option<String>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        value
+            .into_string()
             .ok()
-            .filter(|s| s.starts_with("phx_") && s.len() > 4 && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or_else(|| {
-                let message = if self.id.is_some() {
-                    "Use POSTHOG_PERSONAL_API_KEY with project:read for the pinned project. For identity only, use status --service posthog --auth --cli-session."
-                } else {
-                    "Bind a verified app.posthog_project_id for a project-scoped read, or provide POSTHOG_PERSONAL_API_KEY with organization:read and project:read for discovery."
-                };
-                Failed::blocked("posthog_credentials_missing", message)
-            })?;
-        Ok(move |path: &str, body: Option<&Value>| http(self.host, path, &token, body, d))
+            .filter(|s| {
+                s.starts_with("phx_") && s.len() > 4 && s.bytes().all(|b| b.is_ascii_graphic())
+            })
+            .map(Some)
+            .ok_or_else(|| self.missing())
+    }
+
+    fn client(
+        &self,
+        token: String,
+        d: Deadline,
+    ) -> impl FnMut(&str, Option<&Value>) -> Outcome<Value> {
+        move |path: &str, body: Option<&Value>| http(self.host, path, &token, body, d)
+    }
+
+    // The session has one exact project read and no organization or create call.
+    fn session(&self, open: impl FnOnce() -> Outcome<Session>) -> Outcome<Session> {
+        if self.id.is_none() {
+            return Err(Failed::blocked(
+                "posthog_credentials_missing",
+                "Provide POSTHOG_PERSONAL_API_KEY with organization:read and project:read to discover or create a project. A posthog-cli session can only read an already bound app.posthog_project_id.",
+            ));
+        }
+        open().map_err(|e| {
+            if e.blocked {
+                Failed::blocked(
+                    "posthog_credentials_missing",
+                    "Provide POSTHOG_PERSONAL_API_KEY with project:read for the pinned project, or sign in once with `posthog-cli login` (posthog-cli 0.20.2 on a trusted PATH) using an account that can read the exact app.posthog_project_id. Biner never starts a login.",
+                )
+            } else {
+                e
+            }
+        })
     }
 }
 
@@ -364,10 +404,48 @@ pub(crate) fn observed(action: &Change, fresh: &Discovery, receipt: Option<&str>
 
 pub(crate) fn inspect(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
     let target = Target::from(p)?;
-    let mut client = target.client(d)?;
-    discover(&target, &mut client, |key, host| {
+    let sdk = |key: &str, host: &str| {
         sentry::sdk_bindings(p, &[("POSTHOG_API_KEY", key), ("POSTHOG_HOST", host)], d)
-    })
+    };
+    let Some(token) = target.token(env::var_os(KEY))? else {
+        let cli = target.session(|| Session::open(&p.root, "posthog-cli", d))?;
+        return session_discover(&target, &cli, sdk);
+    };
+    let mut found = discover(&target, &mut target.client(token, d), sdk)?;
+    found.evidence["credential_source"] = json!("api_key");
+    Ok(found)
+}
+
+// Same discovery as the key path, but the only route is the pinned project
+// read through posthog-cli project-get with an explicit --project-id.
+fn session_discover(
+    target: &Target<'_>,
+    cli: &Session,
+    sdk: impl FnOnce(&str, &str) -> bool,
+) -> Outcome<Discovery> {
+    let id = target.id.ok_or_else(mismatch)?;
+    let route = format!("/api/projects/{id}/");
+    let mut found = discover(
+        target,
+        &mut |path: &str, body: Option<&Value>| {
+            if body.is_some() || path != route {
+                return Err(Failed::blocked(
+                    "unsupported_capability",
+                    "A posthog-cli session can only read the bound app.posthog_project_id during setup.",
+                ));
+            }
+            project_get(cli, id).map_err(|e| match e.code {
+                "cli_session_read_failed" => Failed::blocked(
+                    "posthog_session_project_mismatch",
+                    format!("The existing posthog-cli session cannot read PostHog project {id}. Run `posthog-cli login` with an account that can access that exact project, or provide POSTHOG_PERSONAL_API_KEY with project:read. No login was attempted."),
+                ),
+                _ => e,
+            })
+        },
+        sdk,
+    )?;
+    found.evidence["credential_source"] = json!("cli_session");
+    Ok(found)
 }
 
 fn create(
@@ -395,8 +473,14 @@ pub(crate) fn apply(
     before_write: impl FnOnce() -> Outcome,
 ) -> Outcome<String> {
     let target = Target::from(p)?;
-    let mut client = target.client(d)?;
-    create(&target, action, &mut client, before_write)
+    // posthog-cli has no supported project-create call here; creation stays key-only.
+    let token = target.token(env::var_os(KEY))?.ok_or_else(|| {
+        Failed::blocked(
+            "posthog_credentials_missing",
+            "Provide POSTHOG_PERSONAL_API_KEY with access to create projects in app.posthog_org_id. A posthog-cli session cannot create PostHog projects.",
+        )
+    })?;
+    create(&target, action, &mut target.client(token, d), before_write)
 }
 
 fn aggregate(target: &Target<'_>, body: &Value, call: &mut Call<'_>) -> Outcome<Value> {
@@ -421,8 +505,10 @@ fn aggregate(target: &Target<'_>, body: &Value, call: &mut Call<'_>) -> Outcome<
 
 pub(crate) fn query(p: &AutomationProject, body: &Value, d: Deadline) -> Outcome<Value> {
     let target = Target::from(p)?;
-    let mut client = target.client(d)?;
-    aggregate(&target, body, &mut client)
+    let token = target
+        .token(env::var_os(KEY))?
+        .ok_or_else(|| target.missing())?;
+    aggregate(&target, body, &mut target.client(token, d))
 }
 
 // The CLI's project-get response includes secrets. Check it here and return
@@ -435,18 +521,20 @@ fn project_cli(target: &Target<'_>, root: &Path, d: Deadline) -> Outcome<(Sessio
         )
     })?;
     let cli = Session::open(root, "posthog-cli", d)?;
-    let pin = id.to_string();
-    let project = cli.json(&[
+    verify(&project_get(&cli, id)?, target, id)?;
+    Ok((cli, id.to_string()))
+}
+
+fn project_get(cli: &Session, id: u64) -> Outcome<Value> {
+    cli.json(&[
         "api",
         "call",
         "--project-id",
-        &pin,
+        &id.to_string(),
         "--json",
         "project-get",
         &format!(r#"{{"id":{id}}}"#),
-    ])?;
-    verify(&project, target, id)?;
-    Ok((cli, pin))
+    ])
 }
 
 pub(crate) fn session_status(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
@@ -867,6 +955,116 @@ mod tests {
             invalid[field] = other;
             assert!(cli_count(&invalid, &query).is_err());
         }
+    }
+
+    fn pinned() -> Target<'static> {
+        Target {
+            id: Some(42),
+            ..target()
+        }
+    }
+
+    fn posthog_session(dir: &Path, reply: Option<Value>) -> Outcome<Session> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut script = String::from(
+            "#!/bin/sh\n[ -z \"$POSTHOG_PERSONAL_API_KEY$POSTHOG_CLI_TOKEN\" ] || exit 9\ncase \"$*\" in\n\"--version\") echo 'posthog-cli 0.20.2' ;;\n",
+        );
+        if let Some(project) = reply {
+            script.push_str(&format!(
+                "\"api call --project-id 42 --json project-get {{\\\"id\\\":42}}\") printf '%s\\n' '{project}' ;;\n"
+            ));
+        }
+        script.push_str("*) exit 1 ;;\nesac\n");
+        let exe = dir.join("posthog-cli");
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Session::fixture(
+            "posthog-cli",
+            exe,
+            Deadline(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+        )
+    }
+
+    #[test]
+    fn a_present_key_keeps_the_key_path_even_when_unusable() {
+        let bound = pinned();
+        assert_eq!(bound.token(None).unwrap(), None);
+        assert_eq!(
+            bound.token(Some("phx_fixture".into())).unwrap().as_deref(),
+            Some("phx_fixture")
+        );
+        for unusable in ["", "phc_public", "phx_", "phx_a b"] {
+            let error = bound.token(Some(unusable.into())).unwrap_err();
+            assert_eq!(error.code, "posthog_credentials_missing");
+        }
+        // Discovery and creation need organization routes a session cannot read.
+        let error = target()
+            .session(|| panic!("an unbound project must not open a session"))
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "posthog_credentials_missing");
+        assert!(error.message.contains("POSTHOG_PERSONAL_API_KEY"));
+    }
+
+    #[test]
+    fn absent_key_reads_only_the_pinned_project_through_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = pinned();
+        let cli = target
+            .session(|| posthog_session(temp.path(), Some(row())))
+            .unwrap();
+        let found = session_discover(&target, &cli, |key, host| {
+            key == "phc_private_sentinel" && host == "https://eu.i.posthog.com"
+        })
+        .unwrap();
+        assert!(found.changes.is_empty() && found.blockers.is_empty());
+        assert_eq!(found.evidence["credential_source"], "cli_session");
+        assert_eq!(found.evidence["read_scope"], "project");
+        assert_eq!(found.evidence["project_id"], "42");
+        assert_eq!(found.evidence["bound"], true);
+        assert_eq!(found.evidence["sdk_verified"], true);
+        assert!(
+            !serde_json::to_string(&found)
+                .unwrap()
+                .contains("private_sentinel")
+        );
+    }
+
+    #[test]
+    fn session_without_the_pinned_project_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = pinned();
+        let mut other = row();
+        other["id"] = json!(43);
+        other["project_id"] = json!(43);
+        for (reply, code) in [
+            (Some(other), "posthog_target_mismatch"),
+            (None, "posthog_session_project_mismatch"),
+        ] {
+            let cli = posthog_session(temp.path(), reply).unwrap();
+            let error = session_discover(&target, &cli, |_, _| panic!("No verified project"))
+                .err()
+                .unwrap();
+            assert_eq!(error.code, code);
+            assert!(error.blocked);
+        }
+        let cli = posthog_session(temp.path(), None).unwrap();
+        let error = session_discover(&target, &cli, |_, _| false).err().unwrap();
+        assert!(error.message.contains("posthog-cli login") && error.message.contains("42"));
+    }
+
+    #[test]
+    fn absent_key_without_a_session_names_both_credential_options() {
+        let error = pinned()
+            .session(|| Err(Failed::blocked("cli_session_unsupported", "No posthog-cli")))
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "posthog_credentials_missing");
+        assert!(error.blocked);
+        assert!(
+            error.message.contains("POSTHOG_PERSONAL_API_KEY")
+                && error.message.contains("posthog-cli login")
+        );
     }
 
     #[test]

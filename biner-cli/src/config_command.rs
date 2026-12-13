@@ -34,11 +34,16 @@ struct ResultFields {
     changes: Vec<Value>,
     blockers: Vec<&'static str>,
 }
+const INVALID: &str = "Check schema_version, scope, supported keys, ownership and conflicting declarations. No files were changed.";
 fn invalid() -> Failed {
-    Failed::new(
-        "config_invalid",
-        "Check schema_version, scope, supported keys, ownership and conflicting declarations. No files were changed.",
-    )
+    Failed::new("config_invalid", INVALID)
+}
+/// Appends a non-secret cause: a file location or the conflicting field path.
+fn invalid_because(cause: &str) -> Failed {
+    Failed::new("config_invalid", format!("{INVALID} Cause: {cause}"))
+}
+fn toml_invalid(file: &str, text: &str, error: &toml::de::Error) -> Failed {
+    invalid_because(&format!("{}.", toml_location(file, text, error)))
 }
 impl ResultFields {
     fn required(&mut self, key: &'static str) -> Failed {
@@ -81,7 +86,9 @@ impl ResultFields {
         match manifest::file_role(&dir) {
             manifest::FileRole::Studio => {
                 self.require_studio(&dir)?;
-                self.policy(&manifest::studio_config(&dir, &host.home).map_err(|_| invalid())?);
+                self.policy(
+                    &manifest::studio_config(&dir, &host.home).map_err(|e| invalid_because(&e))?,
+                );
                 return Ok(());
             }
             manifest::FileRole::Local => return Err(invalid()),
@@ -95,7 +102,8 @@ impl ResultFields {
         }
         operation::owned_path(&root, &path, false).map_err(|_| invalid())?;
         let original = read(&path).map_err(|_| invalid())?;
-        let table: toml::Table = toml::from_str(&original).map_err(|_| invalid())?;
+        let table: toml::Table =
+            toml::from_str(&original).map_err(|e| toml_invalid(BINER_TOML, &original, &e))?;
         let legacy = !table.contains_key("schema_version") && !table.contains_key("scope");
         if legacy && migrate && !table.contains_key("integrations") {
             return Err(Failed::blocked(
@@ -104,7 +112,8 @@ impl ResultFields {
             ));
         }
         if !legacy && manifest::typed_app(table).is_none() {
-            return Err(invalid());
+            return Err(manifest::app_location(&original)
+                .map_or_else(invalid, |at| invalid_because(&format!("{at}."))));
         }
         if !legacy || migrate {
             let base = studio_for(&root, &host.home)
@@ -118,16 +127,16 @@ impl ResultFields {
                 self.blockers
                     .push("app, studio, machine or project evidence");
             }
-            invalid()
+            invalid_because(&e.message)
         })?;
         if p.root != root {
             return Err(invalid());
         }
-        let mut bad = false;
-        let generator: Gen = document(&root, "project.yml", yaml, &mut bad);
-        let context: Context = document(&root, "PROJECT_CONTEXT.yaml", yaml, &mut bad);
-        if bad {
-            return Err(invalid());
+        let mut bad = None;
+        let generator: Gen = yaml_document(&root, "project.yml", &mut bad);
+        let context: Context = yaml_document(&root, "PROJECT_CONTEXT.yaml", &mut bad);
+        if let Some(detail) = bad {
+            return Err(invalid_because(&format!("{detail}.")));
         }
         if !legacy {
             self.policy(&p.studio);
@@ -213,8 +222,9 @@ impl ResultFields {
         }
         let path = root.join("biner.automation.toml");
         if present(&path) {
-            let table: toml::Table =
-                toml::from_str(&read(&path).map_err(|_| invalid())?).map_err(|_| invalid())?;
+            let text = read(&path).map_err(|_| invalid())?;
+            let table: toml::Table = toml::from_str(&text)
+                .map_err(|e| toml_invalid("biner.automation.toml", &text, &e))?;
             let sections: Vec<_> = table
                 .keys()
                 .filter(|s| {
@@ -249,7 +259,7 @@ impl ResultFields {
             let checked = inspect_documents(
                 &root,
                 p.explicit_bundle.as_deref(),
-                (Ok((pins, toggles)), context, generator, false),
+                (Ok((pins, toggles)), context, generator, None),
                 |path| host.plist(path),
                 None::<fn(&Path) -> Option<String>>,
             );

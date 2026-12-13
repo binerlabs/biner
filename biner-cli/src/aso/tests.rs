@@ -74,8 +74,33 @@ fn tracking_is_a_separate_action_and_inputs_are_bounded() {
     assert!(terms("ab,,cd".split(',')).is_err());
     assert!(terms(std::iter::repeat_n("alpha", 101)).is_err());
     assert!(terms(std::iter::once("𐐀".repeat(51).as_str())).is_err());
-    assert!(selector(Some("1234567"), Some("tmp_alpha")).is_err());
-    assert!(selector(None, None).is_err());
+    // An explicit placeholder wins over an existing ASC app ID until release.
+    assert!(matches!(
+        selector(Some("1234567"), Some("tmp_alpha")),
+        Ok(Selector::Placeholder {
+            name: "tmp_alpha",
+            asc: Some("1234567")
+        })
+    ));
+    assert!(matches!(
+        selector(None, Some("tmp_alpha")),
+        Ok(Selector::Placeholder {
+            name: "tmp_alpha",
+            asc: None
+        })
+    ));
+    assert!(matches!(
+        selector(Some("1234567"), None),
+        Ok(Selector::Live("1234567"))
+    ));
+    for (asc, tracked) in [
+        (None, None),
+        (Some("12345"), None),
+        (None, Some(" ")),
+        (Some("1234567"), Some("a\nb")),
+    ] {
+        assert_eq!(selector(asc, tracked).err().unwrap().code, "openaso_target");
+    }
 }
 
 // Sanitized 0.7.0 tools/list, protocol 2025-06-18. Tool responses follow
@@ -402,15 +427,84 @@ fn tracking_checks_identity_limit_and_completeness_before_approval() {
             assert!(report.result.approval_digest.is_none());
         });
     }
-    for apps in [
-        json!([{"id":"tmp_abc","name":"Example","country":"US","unreleased":true}]),
-        json!([{"id":"tmp_abc","name":"Example","country":"GB","unreleased":true},{"id":"tmp_def","name":"Example","country":"GB","unreleased":true}]),
+    let example = Selector::Placeholder {
+        name: "Example",
+        asc: None,
+    };
+    for (target, apps, diagnostic) in [
+        (
+            example,
+            json!([{"id":"tmp_abc","name":"Example","country":"US","unreleased":true}]),
+            "Expected one unreleased app in GB; found 1 candidate(s); candidate unreleased=true, country=US.",
+        ),
+        (
+            example,
+            json!([{"id":"tmp_abc","name":"Example","country":"GB","unreleased":true},{"id":"tmp_def","name":"Example","country":"GB","unreleased":true}]),
+            "found 2 candidate(s).",
+        ),
+        (
+            example,
+            json!([{"id":"abc","name":"Example","country":"GB","unreleased":true}]),
+            "candidate unreleased=true, country=GB, ID is not a tmp_ placeholder.",
+        ),
+        // The ASC record exists, but OpenASO only knows the prelaunch placeholder.
+        (
+            Selector::Live("123456789"),
+            json!([{"id":"tmp_abc","name":"Example","country":"GB","unreleased":true}]),
+            "Expected one released app in GB; found 0 candidate(s); 1 unreleased app(s) exist, so set [aso].tracked_app",
+        ),
+        (
+            Selector::Live("123456789"),
+            json!([{"id":"123456789","name":"Example","country":"GB","unreleased":true}]),
+            "found 1 candidate(s); candidate unreleased=true, country=GB.",
+        ),
     ] {
         let mut script = handshake(catalog());
         script.push(call("list_apps", json!({}), json!({"apps":apps})));
         serve(script, |port| {
             let mut client = Client::connect(port, &f.dir, deadline()).unwrap();
-            assert!(read_state(&mut client, Selector::Placeholder("Example"), "GB").is_err());
+            let err = read_state(&mut client, target, "GB").err().unwrap();
+            assert_eq!(err.code, "openaso_target");
+            assert!(err.message.contains(diagnostic), "{}", err.message);
+        });
+    }
+}
+
+#[test]
+fn explicit_placeholder_wins_over_asc_id_and_warns_after_release() {
+    let mut f = Fixture::new();
+    f.p.app.asc_app_id = Some(config::Scalar::Text("123456789".into()));
+    for released in [false, true] {
+        let mut apps = vec![
+            json!({"id":"tmp_abc","name":"Example","unreleased":true,"country":"GB","keywords":2}),
+        ];
+        if released {
+            apps.push(json!({"id":"123456789","name":"Example","unreleased":false,"country":"GB","keywords":0}));
+        }
+        let mut script = handshake(catalog());
+        script.push(call("list_apps", json!({}), json!({ "apps": apps })));
+        script.push(call(
+            "get_app_keywords",
+            json!({"app":"tmp_abc","country":"GB","scope":"tracked","limit":1000}),
+            json!({"app":{"id":"tmp_abc"},"country":"GB","scope":"tracked","total":2,"keywords":[{"term":"alpha"},{"term":"beta"}]}),
+        ));
+        serve(script, |port| {
+            let mut r = f.report();
+            tracking(
+                &f.ctx(port),
+                &parse(&["--track", "--plan", "--auth"]),
+                &mut r,
+            )
+            .unwrap();
+            assert_eq!(r.result.tracked_app_id.as_deref(), Some("tmp_abc"));
+            assert!(r.result.additions.is_empty());
+            let data = serde_json::to_value(&r.result).unwrap();
+            if released {
+                assert_eq!(r.result.warnings.len(), 1);
+                assert!(r.result.warnings[0].contains("Remove [aso].tracked_app after release"));
+            } else {
+                assert!(data.get("warnings").is_none());
+            }
         });
     }
 }

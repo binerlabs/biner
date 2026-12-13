@@ -417,3 +417,151 @@ fn generation_does_not_run_project_scripts_or_clobber_existing_bundle() {
     assert_eq!(fs::read_to_string(owned).unwrap(), "Owner output");
     assert!(!f.app.join(Path::new("biner.scaffold.json")).exists());
 }
+
+const RESEARCH: &str = "APP_RESEARCH_RESULT.md";
+const BRIEF: &str = "PRODUCT_VISUAL_DESIGN_BRIEF.pdf";
+
+impl Fixture {
+    /// An app folder as the workflow hands it over: policy copies, the manual,
+    /// research and brief documents, and a git repository.
+    fn workflow_folder(&self) {
+        fs::write(
+            self.studio.join("manual.md"),
+            "Approved synthetic manual.\n",
+        )
+        .unwrap();
+        fs::create_dir(&self.app).unwrap();
+        for name in ["AGENTS.md", "indiehacker.md", "manual.md"] {
+            fs::copy(self.studio.join(name), self.app.join(name)).unwrap();
+        }
+        fs::write(self.app.join(RESEARCH), "Owner research.\n").unwrap();
+        fs::write(self.app.join(BRIEF), b"%PDF-1.7 owner brief").unwrap();
+        fs::create_dir(self.app.join(".git")).unwrap();
+        fs::write(self.app.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    fn inputs(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        [RESEARCH, BRIEF, "manual.md", ".git/HEAD"]
+            .iter()
+            .map(|name| {
+                let path = self.app.join(name);
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+}
+
+fn failure(response: (i32, Value)) -> Value {
+    code(response, 1)["failure"]["code"].clone()
+}
+
+#[test]
+fn declared_workflow_inputs_and_git_are_tolerated_but_never_managed() {
+    let f = Fixture::new();
+    f.workflow_folder();
+    let before = f.inputs();
+    let flags = [
+        "--no-integrations",
+        "--workflow-input",
+        BRIEF,
+        "--workflow-input",
+        RESEARCH,
+    ];
+    let plan = code(f.scaffold(&flags, None), 0);
+    assert_eq!(plan["result"]["workflow_inputs"], json!([RESEARCH, BRIEF]));
+    let mut args = flags.to_vec();
+    args.push("--execute");
+    let first = code(f.scaffold(&args, None), 0);
+    assert_eq!(first["result"]["sha256"], plan["result"]["sha256"]);
+    assert_eq!(first["result"]["workflow_inputs"], json!([RESEARCH, BRIEF]));
+    for report in [&plan, &first] {
+        let paths = report["result"]["paths"].as_array().unwrap();
+        for name in [RESEARCH, BRIEF, "manual.md", ".git"] {
+            assert!(!paths.contains(&json!(name)), "{name} became managed");
+        }
+    }
+    let receipt = fs::read_to_string(f.app.join("biner.scaffold.json")).unwrap();
+    assert!(!receipt.contains(RESEARCH) && !receipt.contains(BRIEF));
+    assert!(!receipt.contains("manual.md"));
+    assert_eq!(
+        code(f.scaffold(&args, None), 0)["result"]["created"],
+        json!([])
+    );
+    for (path, bytes) in before {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+}
+
+#[test]
+fn undeclared_or_edited_workflow_files_still_conflict() {
+    let f = Fixture::new();
+    f.workflow_folder();
+    // Undeclared research and brief documents.
+    assert_eq!(
+        failure(f.scaffold(&["--no-integrations"], None)),
+        "scaffold_conflict"
+    );
+    let declared = [
+        "--no-integrations",
+        "--workflow-input",
+        RESEARCH,
+        "--workflow-input",
+        BRIEF,
+    ];
+    fs::write(f.app.join("notes.txt"), "Unrelated owner file.\n").unwrap();
+    assert_eq!(failure(f.scaffold(&declared, None)), "scaffold_conflict");
+    fs::remove_file(f.app.join("notes.txt")).unwrap();
+    // A manual that differs from the studio master must be declared.
+    fs::write(f.app.join("manual.md"), "Owner edited manual.\n").unwrap();
+    assert_eq!(failure(f.scaffold(&declared, None)), "scaffold_conflict");
+    let mut with_manual = declared.to_vec();
+    with_manual.extend(["--workflow-input", "manual.md"]);
+    code(f.scaffold(&with_manual, None), 0);
+    // A symlinked .git is never tolerated.
+    fs::rename(f.app.join(".git"), f.studio.join("repository")).unwrap();
+    std::os::unix::fs::symlink(f.studio.join("repository"), f.app.join(".git")).unwrap();
+    assert_eq!(failure(f.scaffold(&with_manual, None)), "scaffold_conflict");
+    assert!(!f.app.join("biner.scaffold.json").exists());
+}
+
+#[test]
+fn workflow_inputs_cannot_claim_generated_or_missing_paths() {
+    let f = Fixture::new();
+    f.workflow_folder();
+    fs::write(f.app.join("project.yml"), "Owner project\n").unwrap();
+    for name in [
+        "project.yml",
+        "AGENTS.md",
+        "biner.toml",
+        "Sources",
+        "App.xcodeproj",
+    ] {
+        assert_eq!(
+            failure(f.scaffold(&["--no-integrations", "--workflow-input", name], None)),
+            "scaffold_conflict",
+            "{name}"
+        );
+    }
+    fs::remove_file(f.app.join("project.yml")).unwrap();
+    fs::create_dir(f.app.join("docs")).unwrap();
+    fs::write(f.app.join("docs/brief.pdf"), "nested").unwrap();
+    fs::create_dir(f.app.join("research")).unwrap();
+    for name in ["missing.md", "docs/brief.pdf", "research", ".env", RESEARCH] {
+        let mut args = vec!["--no-integrations", "--workflow-input", BRIEF];
+        args.extend(["--workflow-input", name]);
+        if name == RESEARCH {
+            args.extend(["--workflow-input", "app_research_result.md"]);
+        }
+        assert_eq!(
+            failure(f.scaffold(&args, None)),
+            "scaffold_workflow_input",
+            "{name}"
+        );
+    }
+    assert!(!f.app.join("biner.scaffold.json").exists());
+    assert_eq!(
+        fs::read_to_string(f.app.join(RESEARCH)).unwrap(),
+        "Owner research.\n"
+    );
+}

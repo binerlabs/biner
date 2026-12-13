@@ -1045,9 +1045,9 @@ fn authenticate(
                 let Some(target) = target else {
                     return not_attempted("The RevenueCat project selector is unresolved.", true);
                 };
-                if env::var_os("RC_PROJECT_ID").as_deref() != Some(OsStr::new(target)) {
+                if env::var_os("RC_PROJECT_ID").is_some_and(|id| id != OsStr::new(target)) {
                     return not_attempted(
-                        "The inherited RevenueCat project selector is missing or does not match the project.",
+                        "The inherited RC_PROJECT_ID does not match the project binding. Unset it or set it to the exact binding.",
                         true,
                     );
                 }

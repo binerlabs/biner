@@ -2243,12 +2243,17 @@ fn rejects_invalid_documents_and_never_clobbers_project_configuration() {
     write(&toml, "[broken\n");
     chmod(&toml, 0o640);
     let before = snapshot(&f.root);
+    let report = f.run(None);
     f.reject(
-        &f.run(None),
+        &report,
         FailureCode::InvalidProject,
         Before::Selection,
         "invalid configuration",
     );
+    // The location is reported, never the file content.
+    let message = report["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("biner.toml line 1, column"), "{message}");
+    assert!(!message.contains("broken"), "{message}");
     assert_eq!(snapshot(&f.root), before);
 
     fs::remove_file(&toml).unwrap();
@@ -2266,13 +2271,19 @@ fn rejects_invalid_documents_and_never_clobbers_project_configuration() {
     assert_eq!(fs::read_to_string(outside).unwrap(), "# do not touch\n");
 
     fs::remove_file(&toml).unwrap();
-    write(&f.root.join("PROJECT_CONTEXT.yaml"), "minimum_ios: [\n");
+    write(
+        &f.root.join("PROJECT_CONTEXT.yaml"),
+        "project: Fixture\nminimum_ios: [\n",
+    );
+    let report = f.run(None);
     f.reject(
-        &f.run(None),
+        &report,
         FailureCode::InvalidProject,
         Before::Selection,
-        "Fix invalid PROJECT_CONTEXT.yaml",
+        "Fix invalid PROJECT_CONTEXT.yaml or project.yml declarations. PROJECT_CONTEXT.yaml line ",
     );
+    let message = report["failure"]["message"].as_str().unwrap();
+    assert!(!message.contains("minimum_ios"), "{message}");
 }
 
 #[test]

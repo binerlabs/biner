@@ -179,6 +179,7 @@ impl Operations for Fixture {
             freshness: "fresh",
             failure_category: pending.then_some("approval_required"),
             later_checks: &[],
+            deferred: vec![],
             reconciled_actions: vec![],
             disposition: if remote.apply.execute {
                 "executed"

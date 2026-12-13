@@ -4,7 +4,7 @@ use crate::{
     config::{self, AutomationProject, Service},
     operation::{self, Common, Deadline, Failed, Outcome, Report},
     plan,
-    providers::{self, Change, Discovery},
+    providers::{self, Change, Deferred, Discovery},
     release,
 };
 mod attempt;
@@ -50,7 +50,7 @@ pub(crate) struct Args {
     /// Inspect a private setup run for this exact project. Never replays writes.
     #[arg(long, value_name = "RUN-ID", value_parser = attempt::run_id, conflicts_with = "execute")]
     resume: Option<String>,
-    /// Recheck and show only unresolved or stale providers from --resume.
+    /// Recheck and show only unresolved, pending or stale providers from --resume.
     #[arg(long, requires_all = ["resume", "auth"])]
     only_blocked: bool,
     /// Ignore historical provider results and recheck the complete resumed scope.
@@ -74,6 +74,10 @@ pub(crate) struct Observation {
     pub freshness: &'static str,
     pub failure_category: Option<&'static str>,
     pub later_checks: &'static [&'static str],
+    /// Checks a later workflow step consumes. Present only on PENDING or
+    /// BLOCKED rows; never an action and never PASS evidence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deferred: Vec<Deferred>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reconciled_actions: Vec<String>,
 }
@@ -92,6 +96,7 @@ impl Observation {
             freshness: "current_configuration",
             failure_category: None,
             later_checks: providers::later_checks(s),
+            deferred: vec![],
             reconciled_actions: vec![],
         }
     }
@@ -121,24 +126,36 @@ impl Observation {
         self.next_action = Some(e.message.clone());
     }
     fn discover(&mut self, found: Discovery) {
-        self.status = if found.changes.is_empty() && found.blockers.is_empty() {
-            "PASS"
+        self.status = found.status();
+        let deferred = found.deferred_summary();
+        self.reason = if !found.blockers.is_empty() {
+            Some(found.blockers.join("; "))
+        } else if found.changes.is_empty() {
+            deferred.clone()
         } else {
-            "BLOCKED"
+            None
         };
-        self.reason = (!found.blockers.is_empty()).then(|| found.blockers.join("; "));
         self.next_action = if !found.changes.is_empty() {
             Some("Review the exact setup changes and approve the plan digest.".into())
-        } else {
+        } else if !found.blockers.is_empty() {
             self.reason.clone()
+        } else {
+            deferred.map(|summary| {
+                format!(
+                    "Not blocking now; the named step consumes these deferred checks: {summary}."
+                )
+            })
         };
         self.failure_category = if !found.changes.is_empty() {
             Some("approval_required")
         } else if !found.blockers.is_empty() {
             Some("missing_prerequisite")
+        } else if !found.deferred.is_empty() {
+            Some("later_gate")
         } else {
             None
         };
+        self.deferred = found.deferred;
         self.actions = found.changes;
         self.evidence = found.evidence;
         self.observed_at = operation::now();
@@ -183,6 +200,15 @@ pub(crate) fn inspect_with(
         Service::RevenueCat => providers::revenuecat::inspect(p, d, &mut *lock()?),
         Service::Sentry => providers::sentry::inspect(p, d),
         Service::PostHog => providers::posthog::inspect(p, d),
+        Service::Cloudflare if website_not_started(p) => Ok(Discovery {
+            deferred: vec![Deferred {
+                check: "cloudflare_website",
+                reason: "website_not_started",
+                consuming_step: "10",
+            }],
+            evidence: json!({"website":"not_started"}),
+            ..Discovery::default()
+        }),
         Service::Cloudflare => providers::cloudflare::inspect(p, d),
         Service::OpenAso => Err(Failed::blocked(
             "aso_separate",
@@ -267,6 +293,12 @@ pub(crate) fn binding_scope(p: &AutomationProject, s: Service) -> Outcome<String
     }
 }
 
+/// No attached website is declared or discovered yet. A declared but invalid
+/// or ambiguous website still fails Cloudflare resolution.
+fn website_not_started(p: &AutomationProject) -> bool {
+    p.site.is_none() && !p.site_expected
+}
+
 fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
     d.left()?;
     if p.disabled(s) {
@@ -280,6 +312,7 @@ fn local(p: &AutomationProject, s: Service, d: Deadline) -> Outcome {
         Service::RevenueCat => providers::revenuecat::local(p)?,
         Service::Sentry => providers::sentry::local(p)?,
         Service::PostHog => providers::posthog::local(p)?,
+        Service::Cloudflare if website_not_started(p) => {}
         Service::Cloudflare => {
             providers::cloudflare::Target::resolve(p)?;
         }
@@ -903,7 +936,11 @@ fn perform_with(
         return Err(error);
     }
     if execute_now {
-        r.stage = "verified"
+        r.stage = "verified";
+        // Deferred checks never block or fail setup, but they are not PASS.
+        if r.result.services.iter().any(|row| row.status == "PENDING") {
+            r.status = "PENDING";
+        }
     }
     Ok(())
 }
@@ -959,6 +996,50 @@ pub(crate) fn run(args: Args) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_checks_are_pending_never_pass_and_never_hide_blockers() {
+        let later = || Deferred {
+            check: "cloudkit_container_access",
+            reason: "cloudkit_credentials_missing",
+            consuming_step: "09",
+        };
+        let mut row = Observation::new(Service::CloudKit, false);
+        row.discover(Discovery {
+            deferred: vec![later()],
+            ..Discovery::default()
+        });
+        assert_eq!(row.status, "PENDING");
+        assert_eq!(row.failure_category, Some("later_gate"));
+        assert!(row.actions.is_empty());
+        assert!(row.reason.as_deref().unwrap().contains("Step 09"));
+        assert_eq!(Saved::new(&row, Some("fp")).status, "PENDING");
+        let change = Change {
+            kind: "enable_icloud".into(),
+            target: "REG1".into(),
+            before: Value::Null,
+            after: Value::Null,
+        };
+        let mut row = Observation::new(Service::CloudKit, false);
+        row.discover(Discovery {
+            changes: vec![change],
+            deferred: vec![later()],
+            ..Discovery::default()
+        });
+        assert_eq!(row.status, "BLOCKED");
+        assert_eq!(row.failure_category, Some("approval_required"));
+        assert_eq!(row.deferred, [later()]);
+        let mut row = Observation::new(Service::CloudKit, false);
+        row.discover(Discovery {
+            blockers: vec!["missing".into()],
+            deferred: vec![later()],
+            ..Discovery::default()
+        });
+        assert_eq!(
+            (row.status, row.reason.as_deref()),
+            ("BLOCKED", Some("missing"))
+        );
+    }
+
     #[test]
     fn timeout_requires_exact_readback_without_retry() {
         let change = Change {

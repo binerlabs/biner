@@ -402,7 +402,9 @@ fn prepare(
             "Declare at most 32 screens per run.",
         ));
     }
-    let unresolved = |why| Failed::blocked("qa_target_unverified", why);
+    fn unresolved(why: impl Into<String>) -> Failed {
+        Failed::blocked("qa_target_unverified", why)
+    }
     let build = config::resolve_simulator(
         &p.root,
         p.explicit_bundle.as_deref(),

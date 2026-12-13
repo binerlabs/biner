@@ -660,6 +660,32 @@ fn config_inspection_is_scoped_redacted_and_never_bootstraps() {
                 .contains("PRIVATE_SENTINEL")
         );
     }
+    // Causes name the location or field path, keeping the stable code and prefix.
+    for (invalid, cause) in [
+        (
+            "schema_version=1\nscope='app'\n[app]\nname='Wrong'",
+            r#"Cause: Reconcile app TOML identity and service bindings with PROJECT_CONTEXT.yaml and canonical project evidence. Conflict: biner.toml app.name is "Wrong" but PROJECT_CONTEXT.yaml project is "Paper Trail"."#,
+        ),
+        (
+            "schema_version=1\nscope='app'\n[app]\nunknown='PRIVATE_SENTINEL'",
+            "Cause: biner.toml line 4, column 9 (unsupported key).",
+        ),
+        (
+            "schema_version=1\nscope='app'\n[app\n",
+            "Cause: biner.toml line 3, column",
+        ),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        let failed = run(&root, "config", &["validate"], 1);
+        let message = failed["failure"]["message"].as_str().unwrap();
+        assert_eq!(failed["failure"]["code"], "config_invalid");
+        assert!(
+            message.starts_with("Check schema_version, scope"),
+            "{message}"
+        );
+        assert!(message.contains(cause), "{message}");
+        assert!(!message.contains("PRIVATE_SENTINEL"), "{message}");
+    }
     fs::write(&file, "schema_version=1\nscope='app'").unwrap();
     let blocked = run(&root, "config", &["validate"], 3);
     assert!(
