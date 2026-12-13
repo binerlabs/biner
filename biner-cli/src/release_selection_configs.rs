@@ -140,13 +140,20 @@ fn parse_file(file: &Path, root: &Path, text: &str, limit: usize) -> Option<Vec<
             return None;
         }
         if line.starts_with('#') {
-            let rest = line.strip_prefix("#include")?;
+            let (optional, rest) = match line.strip_prefix("#include?") {
+                Some(rest) => (true, rest),
+                None => (false, line.strip_prefix("#include")?),
+            };
             if !rest.starts_with(char::is_whitespace) {
                 return None;
             }
             let include = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
             if include.contains(['"', '#', '<', '>']) {
                 return None;
+            }
+            // Xcode skips a missing `#include?` file, so it contributes no settings.
+            if optional && optional_include_absent(file.parent()?, include)? {
+                continue;
             }
             let path = paths::literal_file(root, file.parent()?, include)?;
             if path.extension()?.to_str()? != "xcconfig" {
@@ -175,6 +182,26 @@ fn parse_file(file: &Path, root: &Path, text: &str, limit: usize) -> Option<Vec<
         statements.push(Statement::Assign(key.to_owned(), value.to_owned()));
     }
     (!block).then_some(statements)
+}
+
+/// `Some(true)` when a literal relative `#include?` target does not exist. Unsafe paths and
+/// unreadable entries return `None` so the configuration stays unverified.
+fn optional_include_absent(parent: &Path, include: &str) -> Option<bool> {
+    let path = Path::new(include);
+    if include.is_empty()
+        || include.contains(['$', '~', '\\'])
+        || path.extension()?.to_str()? != "xcconfig"
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    match fs::symlink_metadata(parent.join(path)) {
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    }
 }
 
 fn uncomment<'a>(mut rest: &'a str, block: &mut bool) -> Option<Option<&'a str>> {

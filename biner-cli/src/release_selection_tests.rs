@@ -253,6 +253,61 @@ fn release_selection_missing_and_unsafe_inputs_do_not_qualify() {
 }
 
 #[test]
+fn release_selection_follows_optional_includes_like_xcode() {
+    let f = Fixture::new();
+    f.write(
+        "Config/Release.xcconfig",
+        "#include \"Version.xcconfig\"\n#include? \"Private.xcconfig\"\n",
+    );
+    let missing = f.read(fixture(), Some(GENERATOR), None, None).unwrap();
+    assert!(missing.release_settings_complete, "{:?}", missing.issues);
+    assert!(!missing.issues.contains(&"release_settings_unverified"));
+    assert_eq!(missing.generated_version.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        missing.release_config_files,
+        [
+            f.root.join("Config/Release.xcconfig"),
+            f.root.join("Config/Version.xcconfig")
+        ]
+    );
+
+    f.write(
+        "Config/Private.xcconfig",
+        "SDK_PUBLIC_KEY = fixture_public\n",
+    );
+    let present = f.read(fixture(), Some(GENERATOR), None, None).unwrap();
+    assert!(present.release_settings_complete, "{:?}", present.issues);
+    assert!(
+        present
+            .release_config_files
+            .contains(&f.root.join("Config/Private.xcconfig"))
+    );
+
+    f.write(
+        "Config/Private.xcconfig",
+        "MARKETING_VERSION[sdk=iphoneos*] = 2\n",
+    );
+    let conditional = f.read(fixture(), Some(GENERATOR), None, None).unwrap();
+    assert!(
+        !conditional.release_settings_complete,
+        "an existing optional include is still verified"
+    );
+
+    for include in [
+        "../Outside.xcconfig",
+        "/tmp/Private.xcconfig",
+        "$(SRCROOT)/Private.xcconfig",
+    ] {
+        f.write(
+            "Config/Release.xcconfig",
+            &format!("#include \"Version.xcconfig\"\n#include? \"{include}\"\n"),
+        );
+        let unsafe_row = f.read(fixture(), Some(GENERATOR), None, None).unwrap();
+        assert!(!unsafe_row.release_settings_complete, "{include}");
+    }
+}
+
+#[test]
 fn release_selection_stale_generator_and_non_release_scheme() {
     let f = Fixture::new();
     let generator = GENERATOR.replace(
