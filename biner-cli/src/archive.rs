@@ -583,16 +583,20 @@ fn check_signing() -> Failed {
     )
 }
 
+fn signing_requirement(bundle: &str, team: &str) -> String {
+    // A leading '=' tells Apple's tools to parse a literal instead of opening a file.
+    format!(
+        "=anchor apple generic and identifier \"{bundle}\" and certificate leaf[subject.OU] = \"{team}\""
+    )
+}
+
 fn verify_signing(
     ctx: &Context<'_>,
     app: &Path,
     expected: &Identity,
 ) -> Outcome<(Signing, String)> {
     let mut verify = Command::new("/usr/bin/codesign");
-    let requirement = format!(
-        "anchor apple generic and identifier \"{}\" and certificate leaf[subject.OU] = \"{}\"",
-        expected.bundle_id, ctx.selected.team
-    );
+    let requirement = signing_requirement(&expected.bundle_id, &ctx.selected.team);
     verify
         .env_clear()
         .current_dir(process::EMPTY)
@@ -809,6 +813,28 @@ fn redact_signing(line: &str, team: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_tools_parse_the_inline_signing_requirement() {
+        let requirement = signing_requirement("test.example.app", "TESTTEAM01");
+        let result = Command::new("/usr/bin/csreq")
+            .env_clear()
+            .current_dir(process::EMPTY)
+            .args(["-r", &requirement, "-t"])
+            .output()
+            .unwrap();
+
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("anchor apple generic"));
+        assert!(text.contains("test.example.app"));
+        assert!(text.contains("TESTTEAM01"));
+    }
 
     #[test]
     fn release_settings_and_export_refuse_platform_or_signing_substitution() {

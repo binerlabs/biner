@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.12.0
+# Biner Labs CLI 0.12.1
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.12.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.12.1. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -243,6 +243,8 @@ The simulator commands select the exact pinned **primary** iPhone 17 by default.
 | `screenshot` | A complete device PNG, pixel dimensions and capture time | Foreground app, feature correctness or visual parity |
 | `archive` | Release device target, signed `.xcarchive` identity and, with `--export`, signed App Store IPA identity and SHA-256 | Apple processing, distribution approval or QA |
 | `release` | Local plan or explicitly authorized, freshly reconciled ASC delivery stages | Apple review timing or storefront availability from submission alone |
+
+Version 0.12.1 fixes an archive verification error that could reject a valid signature after Xcode successfully archived. If 0.12.0 exited with `signing_unverified` and produced no receipt, rerun `archive` with the fixed binary. Do not change valid signing credentials or use the unreceipted archive for delivery.
 
 - `run --no-build` revalidates the last product verified by `run` against its private receipt, including the app tree digest, bundle and Mach-O platform. It does not compare source inputs or guarantee the last product matches current source. A Biner build or test that may replace the shared product invalidates the receipt. Running again restarts only the selected app and never uninstalls it. `run` and `test` may initialize a missing app manifest; `run --no-build` does not.
 - Use repeated `run --launch-arg=ARG` options only with arguments supported by the selected Debug app, such as an isolated QA fixture. Arguments are appended literally after the bundle identifier, with no shell parsing. Biner does not print their values or read launch arguments from the shared scheme. Limit: 32 arguments, each 1–512 bytes without control characters. Do not pass secrets as launch arguments.
