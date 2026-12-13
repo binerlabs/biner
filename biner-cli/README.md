@@ -159,7 +159,7 @@ Setup covers enabled integrations, or one `--service` from the table below excep
 
 ```sh
 biner scaffold --project "$APP" --name Orchard --slug orchard --bundle-id org.example.orchard \
-  --template-version 1 --deployment-target 17.0 --marketing-version 1.1.0 --build 41 \
+  --template-version 1 --deployment-target 18.0 --marketing-version 1.1.0 --build 41 \
   --no-integrations --workflow-source "$RULES" --astro --plan --json
 ```
 
