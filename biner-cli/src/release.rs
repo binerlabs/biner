@@ -59,9 +59,13 @@ pub(crate) struct ResultFields {
     pub upload_id: Option<String>,
     pub build_id: Option<String>,
     pub submission_id: Option<String>,
+    pub discarded_upload_reservation: Option<String>,
     #[serde(skip)]
     pub receipt: Option<PathBuf>,
 }
+
+/// Upper bound for waiting on Apple processing inside one invocation; `--timeout` still applies.
+const PROCESSING_WAIT: Duration = Duration::from_secs(20 * 60);
 
 // Ship authorizes one version, never an extra review item or a replacement
 // upload. Standalone release continues to use its own explicit evidence scope.
@@ -328,7 +332,8 @@ pub(crate) fn execute(
         journal,
         expected_version: initial.id,
         deadline: d,
-        poll_interval: Duration::from_secs(4),
+        poll_interval: Duration::from_secs(10),
+        processing_wait: PROCESSING_WAIT,
     };
     let outcome = engine.deliver(mode, ship.as_ref().map(|s| &s.approval), report);
     if let Some(mode) = report.result.release_mode {
@@ -930,6 +935,7 @@ struct Engine<'a, T> {
     expected_version: String,
     deadline: Deadline,
     poll_interval: Duration,
+    processing_wait: Duration,
 }
 
 impl<T: Transport> Engine<'_, T> {
@@ -1032,17 +1038,29 @@ impl<T: Transport> Engine<'_, T> {
             }
             id
         } else {
-            if uploads.is_some()
-                || builds.is_some()
-                || self.journal.state.upload_started.is_some()
-                || version.attached.is_some()
+            let unclaimed = builds.is_none()
+                && self.journal.state.upload_started.is_none()
+                && version.attached.is_none();
+            // An empty slot (for example from xcodebuild's export symbols step) is not a delivery.
+            let reservation = if uploads.is_some()
+                && unclaimed
+                && mode != Mode::Publish
+                && version.state == VersionState::Editable
             {
+                self.asc.empty_reservation(self.app, self.identity, d)?
+            } else {
+                None
+            };
+            if !unclaimed || (uploads.is_some() && reservation.is_none()) {
                 return Err(ambiguous());
             }
             if mode == Mode::Publish || version.state != VersionState::Editable {
                 return Err(ineligible());
             }
             self.readiness(&version, delivery_readiness, report)?;
+            if let Some(id) = reservation {
+                self.discard_reservation(&id, report)?;
+            }
             // Reconcile both server resources again immediately before upload, after validation and export.
             version = self.fresh_version(report)?;
             if version.state != VersionState::Editable
@@ -1110,10 +1128,32 @@ impl<T: Transport> Engine<'_, T> {
         Ok(())
     }
 
+    // Recheck the slot once after a pause so an upload that is just starting is never deleted.
+    fn discard_reservation(&mut self, id: &str, report: &mut Report<ResultFields>) -> Outcome {
+        let d = self.deadline;
+        thread::sleep(self.poll_interval.min(d.left()?));
+        if self
+            .asc
+            .empty_reservation(self.app, self.identity, d)?
+            .as_deref()
+            != Some(id)
+        {
+            return Err(ambiguous());
+        }
+        report.stage = "reservation_discard_requested";
+        let sent = self.asc.discard_reservation(id, d);
+        if self.asc.uploads(self.app, self.identity, d)?.is_some() {
+            return Err(sent.err().unwrap_or_else(uncertain));
+        }
+        report.result.discarded_upload_reservation = Some(id.to_owned());
+        Ok(())
+    }
+
     fn processed(&mut self, upload_id: &str, report: &mut Report<ResultFields>) -> Outcome<String> {
-        let wait = self.deadline.capped(Duration::from_secs(50));
-        for pass in 0..5 {
-            let upload = self.asc.upload_state(upload_id, self.identity, wait)?;
+        let wait = self.deadline.capped(self.processing_wait);
+        let d = self.deadline;
+        loop {
+            let upload = self.asc.upload_state(upload_id, self.identity, d)?;
             if upload.id != upload_id || upload.state == BuildState::Invalid {
                 return Err(Failed::blocked(
                     "asc_build_invalid",
@@ -1130,7 +1170,7 @@ impl<T: Transport> Engine<'_, T> {
                 {
                     return Err(ambiguous());
                 }
-                if let Some(build) = self.asc.builds(self.app, self.identity, wait)? {
+                if let Some(build) = self.asc.builds(self.app, self.identity, d)? {
                     if build.id != build_id {
                         return Err(ambiguous());
                     }
@@ -1153,13 +1193,10 @@ impl<T: Transport> Engine<'_, T> {
                 }
             }
             report.stage = "PROCESSING";
-            if pass == 4 || wait.left().is_err() {
+            let Ok(left) = wait.left() else {
                 break;
-            }
-            thread::sleep(self.poll_interval.min(wait.left()?));
-            if wait.left().is_err() {
-                break;
-            }
+            };
+            thread::sleep(self.poll_interval.min(left));
         }
         Err(Failed::blocked(
             "asc_processing",

@@ -435,7 +435,7 @@ fn local_metadata_audit_uses_asc_limits_and_never_rewrites_approved_copy() {
         "--storefront",
         "GB",
         "--keywords",
-        "alpha,beta,meal plan",
+        "alpha,beta,meal plan,plan kitchen",
         "--export",
         "metadata.md",
     ]);
@@ -456,6 +456,14 @@ fn local_metadata_audit_uses_asc_limits_and_never_rewrites_approved_copy() {
     assert_eq!(
         audit["exact_phrase_fit"][2]["fields"],
         json!(["subtitle", "keywords"])
+    );
+    assert_eq!(
+        audit["exact_phrase_fit"][3]["finding"],
+        "tokens_across_fields"
+    );
+    assert_eq!(
+        audit["exact_phrase_fit"][3]["fields"],
+        json!(["name", "subtitle", "keywords"])
     );
     assert_eq!(fs::read_to_string(&version).unwrap(), original);
     let export = f.host.cwd.join("metadata.md");

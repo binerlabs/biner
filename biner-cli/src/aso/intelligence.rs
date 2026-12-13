@@ -957,6 +957,11 @@ impl MetadataAudit {
             .filter(|word| name.iter().chain(&subtitle).any(|t| t == word))
             .map(str::to_owned)
             .collect();
+        let field_words: [(&'static str, Vec<&String>); 3] = [
+            ("name", name.iter().collect()),
+            ("subtitle", subtitle.iter().collect()),
+            ("keywords", keyword_fields.iter().flatten().collect()),
+        ];
         for term in requested {
             let phrase = tokens(term);
             let includes = |words: &[String]| {
@@ -975,8 +980,24 @@ impl MetadataAudit {
             if keyword_fields.iter().any(|entry| includes(entry)) {
                 fields.push("keywords");
             }
+            // Apple combines words across these fields, so a split phrase can still be covered.
+            let combined = fields.is_empty()
+                && !phrase.is_empty()
+                && phrase
+                    .iter()
+                    .all(|word| field_words.iter().any(|(_, words)| words.contains(&word)));
+            if combined {
+                fields.extend(
+                    field_words
+                        .iter()
+                        .filter(|(_, words)| phrase.iter().any(|word| words.contains(&word)))
+                        .map(|(field, _)| *field),
+                );
+            }
             let finding = if phrase.is_empty() {
                 "manual_review_tokenization"
+            } else if combined {
+                "tokens_across_fields"
             } else if fields.is_empty() {
                 "potential_keyword_fit_gap"
             } else if fields.len() > 1 {

@@ -904,6 +904,49 @@ impl<T: Transport> Asc<T> {
         }
     }
 
+    /// Returns the only matching upload when it is an empty reservation: `AWAITING_UPLOAD`,
+    /// no build and no upload files. `xcodebuild -exportArchive` creates such a slot during
+    /// its App Store symbols step without uploading the IPA.
+    pub fn empty_reservation(
+        &mut self,
+        app: &str,
+        identity: &Identity,
+        d: Deadline,
+    ) -> Outcome<Option<String>> {
+        let rows = self.upload_rows(app, identity, d)?;
+        let [row] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let id = upload_identity(row, identity)?.to_owned();
+        let path = format!("/v1/buildUploads/{id}");
+        let current: Data<Resource> =
+            self.parse(false, &["api", "GET", &path, "--query", "include=build"], d)?;
+        if upload_identity(&current.data, identity)? != id
+            || current.data.attributes["state"]["state"] != "AWAITING_UPLOAD"
+            || current.data.relation("build", "builds")?.is_some()
+        {
+            return Ok(None);
+        }
+        let files: Data<Vec<Value>> = self.parse(
+            false,
+            &["api", "GET", &format!("{path}/buildUploadFiles")],
+            d,
+        )?;
+        let empty = files.data.is_empty()
+            && files.meta["paging"]["total"]
+                .as_u64()
+                .is_none_or(|n| n == 0);
+        Ok(empty.then_some(id))
+    }
+
+    /// Deletes an empty reservation found by `empty_reservation`; callers read back absence.
+    pub fn discard_reservation(&mut self, id: &str, d: Deadline) -> Outcome {
+        if !identifier(id) {
+            return Err(contract());
+        }
+        self.mutate(&["builds", "uploads", "delete", "--id", id, "--confirm"], d)
+    }
+
     // Status may observe a completed build alongside an abandoned upload slot.
     // A release must still reject non-unique attempts, even with this evidence.
     pub fn observed_upload(

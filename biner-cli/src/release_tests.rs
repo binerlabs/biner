@@ -13,6 +13,7 @@ const DRAFT: &str = "draft-1";
 const IAP: &str = "iap-1";
 const IAP_VERSION: &str = "iap-version-1";
 const IAP_ITEM: &str = "iap-review-item-1";
+const RESERVED: &str = "reserved-1";
 
 fn identity() -> Identity {
     Identity {
@@ -74,6 +75,8 @@ struct Fake {
     cancel_submit: bool,
     unrelated_review_item: bool,
     extra_upload: Option<&'static str>,
+    reservation: Option<(&'static str, usize)>,
+    finish_processing_after: Option<usize>,
 }
 
 impl Default for Fake {
@@ -100,6 +103,8 @@ impl Default for Fake {
             cancel_submit: false,
             unrelated_review_item: false,
             extra_upload: None,
+            reservation: None,
+            finish_processing_after: None,
         }
     }
 }
@@ -126,6 +131,7 @@ impl Transport for Fake {
             matches!(
                 &args[..],
                 ["builds", "upload", ..]
+                    | ["builds", "uploads", "delete", ..]
                     | ["versions", "attach-build" | "release", ..]
                     | ["review", "submissions-create" | "submissions-submit", ..]
                     | ["review", "items", "add", ..]
@@ -170,7 +176,11 @@ impl Transport for Fake {
                 "/v1/appStoreVersions/version-1/relationships/build",
             ] => json!({"data":self.attached.map(|id| linked("builds", id))}),
             ["builds", "uploads", "list", "--app", APP, ..] => {
-                if let Some(state) = self.extra_upload {
+                if let Some((state, _)) = self.reservation {
+                    let mut attributes = attrs_upload;
+                    attributes["state"] = json!({"state":state});
+                    json!({"data":[{"type":"buildUploads","id":RESERVED,"attributes":attributes}]})
+                } else if let Some(state) = self.extra_upload {
                     let mut complete = attrs_upload.clone();
                     complete["state"] = json!({"state":"COMPLETE"});
                     let mut other = attrs_upload;
@@ -195,11 +205,42 @@ impl Transport for Fake {
             [
                 "api",
                 "GET",
+                "/v1/buildUploads/reserved-1",
+                "--query",
+                "include=build",
+            ] => {
+                let (state, _) = self.reservation.expect("reservation");
+                let mut attributes = attrs_upload;
+                attributes["state"] = json!({"state":state});
+                json!({"data":{"type":"buildUploads","id":RESERVED,"attributes":attributes,"relationships":{"build":{"data":null}}}})
+            }
+            ["api", "GET", "/v1/buildUploads/reserved-1/buildUploadFiles"] => {
+                let (_, files) = self.reservation.expect("reservation");
+                let data = (0..files)
+                    .map(|n| linked("buildUploadFiles", &format!("file-{n}")))
+                    .collect::<Vec<_>>();
+                json!({"data":data,"meta":{"paging":{"total":files,"limit":50}}})
+            }
+            ["builds", "uploads", "delete", "--id", RESERVED, "--confirm"] => {
+                assert!(self.reservation.is_some() && !self.uploaded);
+                self.mutations.push("discard_reservation");
+                self.reservation = None;
+                json!({"id":RESERVED,"deleted":true})
+            }
+            [
+                "api",
+                "GET",
                 "/v1/buildUploads/upload-1",
                 "--query",
                 "include=build",
             ] => {
                 assert!(self.uploaded);
+                if let Some(left) = self.finish_processing_after.as_mut() {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        self.processing = false;
+                    }
+                }
                 let mut attributes = attrs_upload;
                 attributes["state"] = json!({"state":if self.invalid {"FAILED"} else if self.processing {"PROCESSING"} else {"COMPLETE"}});
                 json!({"data":{"type":"buildUploads","id":UPLOAD,"attributes":attributes,"relationships":{"build":{"data":(!self.processing && !self.invalid).then(|| linked("builds",BUILD))}}}})
@@ -415,6 +456,7 @@ pub(crate) struct Fixture {
     digest: String,
     qa: QaEvidence,
     asc: Asc<Fake>,
+    processing_wait: Duration,
 }
 
 fn deadline() -> Deadline {
@@ -471,6 +513,7 @@ impl Fixture {
             digest,
             qa,
             asc: Asc(Fake::default()),
+            processing_wait: Duration::ZERO,
         }
     }
 
@@ -552,6 +595,7 @@ impl Fixture {
             expected_version: VERSION.into(),
             deadline: deadline(),
             poll_interval: Duration::ZERO,
+            processing_wait: self.processing_wait,
         };
         engine.deliver(mode, approval, report)
     }
@@ -820,6 +864,49 @@ fn abandoned_slot_does_not_hide_verified_status_or_authorize_delivery() {
         );
     }
     assert!(asc.0.mutations.is_empty());
+}
+
+#[test]
+fn empty_export_reservation_is_discarded_only_after_readiness_then_uploaded() {
+    let mut f = Fixture::new();
+    f.asc.0.reservation = Some(("AWAITING_UPLOAD", 0));
+    f.asc.0.missing_metadata = true;
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
+    assert!(f.asc.0.mutations.is_empty());
+    f.asc.0.missing_metadata = false;
+    let mut report = Report::new("release");
+    f.deliver(Mode::Attach, None, &mut report).unwrap();
+    assert_eq!(report.stage, "BUILD_ATTACHED");
+    assert_eq!(
+        report.result.discarded_upload_reservation.as_deref(),
+        Some(RESERVED)
+    );
+    assert_eq!(
+        f.asc.0.mutations,
+        ["discard_reservation", "upload", "attach"]
+    );
+}
+
+#[test]
+fn reservations_with_files_or_progress_stay_ambiguous_without_writes() {
+    for (state, files) in [("AWAITING_UPLOAD", 1), ("PROCESSING", 0), ("COMPLETE", 0)] {
+        let mut f = Fixture::new();
+        f.asc.0.reservation = Some((state, files));
+        assert_eq!(code(f.drive(Mode::Attach).0), "upload_provenance_ambiguous");
+        assert!(f.asc.0.mutations.is_empty());
+    }
+}
+
+#[test]
+fn processing_wait_attaches_when_apple_finishes_within_the_deadline() {
+    let mut f = Fixture::new();
+    f.asc.0.processing = true;
+    f.asc.0.finish_processing_after = Some(3);
+    f.processing_wait = Duration::from_secs(2);
+    let (result, stage) = f.drive(Mode::Attach);
+    result.unwrap();
+    assert_eq!(stage, "BUILD_ATTACHED");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
 }
 
 #[test]

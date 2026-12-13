@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.15.0
+# Biner Labs CLI 0.16.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -8,7 +8,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Local capability revision 2 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.15.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.16.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -304,6 +304,8 @@ biner release --project /example/App --archive "$ARCHIVE" --qa-evidence "$QA" --
 # Request publication only for an already approved manual-release version.
 biner release --project /example/App --archive "$ARCHIVE" --qa-evidence "$QA" --execute --publish-approved --json
 ```
+
+Since 0.16.0, an execute run waits for Apple processing within `--timeout` (at most 20 minutes, polling every 10 seconds) and attaches in the same invocation; `asc_processing` means that window elapsed, so rerun the same command later. Before the first upload of a version and build, if the only matching ASC upload is an empty reservation (`AWAITING_UPLOAD`, no build, no upload files) and no local upload intent exists, Biner rechecks it after one polling interval, deletes it only after readiness validation passes, reads back its absence and reports the ID in `result.discarded_upload_reservation`. `xcodebuild -exportArchive` (used by `biner archive --export`) creates such a slot during its App Store symbols step. Any other existing upload or build remains `upload_provenance_ambiguous`.
 
 Write actions require the app's owner-only scoped `.asc/config.json` and ASC CLI **7.16.0** from a trusted absolute path outside the project. There is no Keychain, inherited token, or global account fallback. Biner checks the exact iOS version, app and bundle registration under one credential. Apple can omit the app relationship on bundle registrations. In that case, pin `app.asc_app_id`: the numeric ID must match a unique app with the exact bundle ID and a unique iOS-compatible registration on the declared team prefix. Conflicting links and legacy prefixes that differ from the team ID block delivery. Scoped reads use ASC's `--read-only` guard. Raw credentials and ASC responses are not included in reports. No real delivery is required to test this adapter.
 
@@ -684,6 +686,19 @@ event_file = "app-store/events/spring-challenge/draft.json"
 - Default `app-store/ASSET_MANIFEST.json` or one referenced manifest per asset locale: `app`, `ascAppId` (string), `bundleId`, `version`, `build`, `candidateSource` (40- or 64-hex revision), `locale`, `design.approval` reference and `screenshots` map. Each set has `directory`, `cliDeviceType`, `ascDisplayType`, `width`, `height`, `files` in order (`ordinal` starting at 1, `file`, `sha256`). Example: `IPHONE_69`, `APP_IPHONE_67`, 1320 × 2868. Use opaque PNG/JPEG, ≤32 MiB per file, 1–10 per set. Provide the primary locale's Dynamic Island medium or large set. A medium `APPROVED_EXCEPTION` with `note` and no files records scaling from the large set, not generated images. Optional `placements[]` contain `type`, `path`, `width`, `height`, `sha256`: `PRODUCT_PAGE_HEADER_ASSET` (3840 × 1646) and `APP_STORE_SEARCH_RESULTS_ASSET` (3840 × 2560) require a compatible live specification. `SEARCH_RESULTS_MOCKUP`, `PROMOTION_MOCKUP` and files in `app-store/promotions/` are inventory only.
 - Optional manifest `event` has `key`, `deepLink`, and `files[]` in the same image format with `EVENT_CARD_ASSET` and `EVENT_DETAILS_PAGE_ASSET`. The selected `event_file` JSON supplies `key`, `referenceName`, `badge`, matching `deepLink`, `primaryLocale`, and a `localizations` object keyed by locale with `name`, `shortDescription`, `longDescription`. Existing ASC IDs in manifests are constraints, not authority. Artwork is not runtime QA. ASC checksums verify screenshot order; where ASC exposes no source checksum, event/library evidence uses explicit IDs or content-derived upload names, dimensions and processing state, not a claim of remote byte equality or public rendering.
 
+`metadata` does not write the following. Use ASC 7.16.0 directly within the same approval, then read back as shown:
+
+| Field | Write | Read-back |
+| --- | --- | --- |
+| Copyright | `asc versions update --app "$APP_ID" --version-id "$VERSION_ID" --copyright "<text>"` | `asc versions view --version-id "$VERSION_ID"` (the update reply omits attributes) |
+| Content rights | `asc apps update --id "$APP_ID" --content-rights DOES_NOT_USE_THIRD_PARTY_CONTENT` | The reply's `contentRightsDeclaration` |
+| Age rating | `asc age-rating edit --app "$APP_ID" --all-none`, plus explicit answers that apply | The reply's attributes; no null answers |
+| Price | `asc pricing schedule create --app "$APP_ID" --free --base-territory USA` (or a price point) | `asc pricing current --app "$APP_ID"`; `schedule view` returns links only |
+| Availability | `asc pricing availability create --app "$APP_ID" --territory "<ISO alpha-3 list>" --available true --available-in-new-territories false` | `asc pricing availability territory-availabilities --availability "$AVAILABILITY_ID" --paginate`; `availability view` returns only `availableInNewTerritories` |
+| IAP review | `asc iap review-screenshots create --iap-id "$IAP_ID" --file "<png>"` and `asc iap update --id "$IAP_ID" --review-note "<text>"` | `asc iap view --id "$IAP_ID"` reports `READY_TO_SUBMIT` |
+| App Privacy (web session) | `asc web privacy catalog`, `plan`, `apply` (never `--allow-deletes` without approval), `publish --confirm` with `--app "$APP_ID" --file app-store/APP_PRIVACY.json` | `plan` reports 0 adds and 0 deletes; `pull` reports `published: true`. `pull` lists one row per purpose, so compare tuples, not files |
+| DSA trader status | Owner declaration in App Store Connect | `asc web business dsa status` |
+
 [ASC 7.16.0](https://github.com/rorkai/App-Store-Connect-CLI/tree/4ec961f) adapter: fixture-tested, not production-verified. A plan returning 0 is not delivery. Check `blockers`, `changes`, `approval_digest`, `verified` and `delivery`. Exit 1 indicates an invalid input or operation failure; 3 on execution indicates missing authorization, a conflict, pending processing, unresolved intent or a required fresh plan. New parents (locale, asset-library image, event or event localization) may need another authorized plan after read-back. Existing screenshot sets must be exact prefixes; resolve conflicts in ASC rather than replacing content. For uncertain writes inspect the exact target and re-plan, never retry blindly. References: [Apple metadata](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information), [screenshots](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications), [event media](https://developer.apple.com/help/app-store-connect/reference/in-app-events/in-app-event-media-and-audio-specifications).
 
 
@@ -845,7 +860,7 @@ A matching complete snapshot is reused only while both observation and provider 
 
 ### ASO intelligence
 
-Use `aso --opportunities --storefront US`, `aso --competitors "$ASC_IDS" --storefront GB` (up to ten explicit comma-separated IDs), or `aso --compare-storefronts US,ID,GB` with approved keywords and `--project "$APP" --json`. Add `--rankings` only for detailed results. Research supports private create-only `.json` or `.md` exports. `aso --metadata-audit en-US --storefront US` checks local approved metadata only. None changes tracking.
+Use `aso --opportunities --storefront US`, `aso --competitors "$ASC_IDS" --storefront GB` (up to ten explicit comma-separated IDs), or `aso --compare-storefronts US,ID,GB` with approved keywords and `--project "$APP" --json`. Add `--rankings` only for detailed results. Research supports private create-only `.json` or `.md` exports. `aso --metadata-audit en-US --storefront US` checks local approved metadata only. Each `exact_phrase_fit` row reports `exact_phrase_present`, `review_redundancy`, `tokens_across_fields` (no exact phrase, but every word appears across name, subtitle and keywords; `fields` lists where), or `potential_keyword_fit_gap` (at least one word appears nowhere). None changes tracking.
 
 In `biner.automation.toml`, `[aso.relevance.US]` maps quoted normalized terms to approved relevance (0–100); `[aso.non_brand_keywords]` maps storefronts to explicit term arrays. `[aso.scoring]` defaults: `popularity_weight = 40`, `ease_weight = 25`, `relevance_weight = 35`, `momentum_points = 10`, `minimum_non_brand_terms = 3`, `entrant_days = 90`. Rank by the weighted mean of estimated popularity, `100 − difficulty` and relevance, rounded down; missing or stale input has no score. The optional momentum adjustment uses comparable observed ranks, not a forecast. Popularity is not search volume. Top-20 visibility is not commercial viability. Missing review velocity, reach, revenue, subscription terms or brand dependence stay unknown.
 
