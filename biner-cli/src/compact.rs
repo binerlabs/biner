@@ -84,6 +84,8 @@ fn decision(result: &Value) -> Value {
             "counts",
             "app_specific_qa",
             "affected",
+            "attachments_status",
+            "video",
             "unified_log",
             "crash_reports",
             "malformed_events",

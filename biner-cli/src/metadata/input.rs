@@ -1,4 +1,4 @@
-use super::{LocalError, ResultFields, invalid, local::entries, media, read_local};
+use super::{LocalError, ResultFields, invalid, local::entries, media, read_local, submission};
 use crate::{
     config::{AutomationProject, Service},
     operation::{self, Deadline, Failed, Outcome},
@@ -36,6 +36,9 @@ pub(super) struct Inventory {
     pub review_configured: bool,
     pub iap_review_required: bool,
     pub notices: Vec<&'static str>,
+    /// Sections declared in app-store/SUBMISSION.json, in schema order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub submission: Vec<&'static str>,
 }
 
 pub(super) type Fields = BTreeMap<String, Value>;
@@ -48,6 +51,9 @@ pub(super) struct Inputs {
     pub review: Fields,
     pub assets: BTreeMap<String, media::Assets>,
     pub event: Option<Event>,
+    pub submission: Option<submission::Submission>,
+    /// The validated APP_PRIVACY.json bytes, only with `metadata.publish_app_privacy`.
+    pub privacy: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +217,13 @@ impl Documents<'_> {
         relative: &Path,
         required: bool,
     ) -> Outcome<Option<T>> {
+        self.bytes(relative, required)?
+            .map(|bytes| parse(relative, &bytes))
+            .transpose()
+    }
+
+    /// The exact bytes whose hash enters the fingerprint.
+    fn bytes(&mut self, relative: &Path, required: bool) -> Outcome<Option<Vec<u8>>> {
         if relative
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -229,9 +242,7 @@ impl Documents<'_> {
             Err(error) => return Err(metadata_read_error(error)),
         };
         self.hashes.insert(relative.to_owned(), plan::hash(&bytes));
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| invalid(format!("Check the JSON fields in {}.", relative.display())))
+        Ok(Some(bytes))
     }
 
     fn locales(&self, dir: &str, deadline: Deadline) -> Outcome<BTreeSet<String>> {
@@ -242,6 +253,11 @@ impl Documents<'_> {
         }
         Ok(locales)
     }
+}
+
+fn parse<T: DeserializeOwned>(relative: &Path, bytes: &[u8]) -> Outcome<T> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| invalid(format!("Check the JSON fields in {}.", relative.display())))
 }
 
 pub(super) fn locale_files(
@@ -283,14 +299,14 @@ pub(super) fn check_locale(locale: &str) -> Outcome {
     Ok(())
 }
 
-fn text(s: &str, max: usize) -> bool {
+pub(super) fn text(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s == s.trim()
         && s.chars().count() <= max
         && s.chars().all(|c| !c.is_control() || c == '\n')
 }
 
-fn https(url: &str) -> bool {
+pub(super) fn https(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -592,17 +608,24 @@ pub(super) fn collect(
         check_locale(&inputs.primary)?;
     }
     if event.is_none() {
-        inventory.notices.push("Privacy declarations are checked locally, not published. Confirm privacy, review and applicable IAP evidence separately before submission.");
+        inventory.notices.push(if config.publish_app_privacy {
+            "App Privacy is published through the owner's existing Apple web session only after the approved metadata plan; review and IAP evidence remain separate."
+        } else {
+            "Privacy declarations are checked locally, not published. Confirm privacy, review and applicable IAP evidence separately before submission."
+        });
         inventory.iap_review_required = p.enabled(Service::RevenueCat)
             || p.app
                 .asc_store_product_ids
                 .as_ref()
                 .is_some_and(|ids| !ids.is_empty())
             || p.spec.setup.catalog.is_some();
-        if let Some(privacy) =
-            docs.document::<Privacy>(Path::new("app-store/APP_PRIVACY.json"), true)?
-        {
-            inventory.declaration_entries = Some(privacy.validate()?);
+        let declaration = Path::new("app-store/APP_PRIVACY.json");
+        if let Some(bytes) = docs.bytes(declaration, true)? {
+            inventory.declaration_entries =
+                Some(parse::<Privacy>(declaration, &bytes)?.validate()?);
+            if config.publish_app_privacy {
+                inputs.privacy = Some(bytes);
+            }
         }
         if let Some(categories) =
             docs.document::<Fields>(Path::new("app-store/metadata/categories.json"), true)?
@@ -612,6 +635,11 @@ pub(super) fn collect(
                 return Err(invalid("Choose distinct primary and secondary categories."));
             }
             inputs.categories = categories;
+        }
+        if let Some(document) =
+            docs.document::<submission::Document>(Path::new(submission::PATH), false)?
+        {
+            inputs.submission = Some(document.validate(p, inventory, d)?);
         }
         if let Some(path) = &config.review_file {
             let bytes = review_bytes(&p.root, path)?;

@@ -4,7 +4,7 @@ use crate::{
     build::{self, BuildHost},
     config::{self, AutomationProject},
     operation::{Common, Deadline, Failed, Outcome, Report},
-    plan, release,
+    plan, providers, release,
     release_asc::{Asc, Cli},
 };
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,12 @@ mod local;
 pub(crate) mod media;
 pub(crate) mod packaging;
 mod store;
+mod submission;
 use local::read_local;
 pub(crate) use local::{LocalError, read_identified, unique_json};
 pub(crate) use store::{AsoText, aso_text, audit_localizations};
 mod remote;
+pub(crate) use remote::privacy::Web as PrivacyWeb;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +32,8 @@ pub(crate) struct Config {
     review_file: Option<PathBuf>,
     asset_manifests: Vec<PathBuf>,
     event_file: Option<PathBuf>,
+    /// Publish APP_PRIVACY.json through the owner's existing Apple web session on --execute.
+    publish_app_privacy: bool,
 }
 
 #[derive(clap::Args)]
@@ -173,11 +177,26 @@ fn inventory_and_sync(
         plan::target_lock(host, &p.root, &format!("asc:{}", target.identity.bundle_id))?;
     let _version = release::version_lock(host, &p.root, &target.app, &target.identity.version)?;
     report.stage = "discover";
-    let (mut asc, mut scan) = {
+    let (mut asc, mut scan, mut web) = {
         let _phase = crate::profile::phase("metadata_remote_discovery");
         let mut asc = Asc(Cli::verify_root(&p.root, d)?);
-        let scan = remote::inspect(&mut asc, &target, &input, d)?;
-        (asc, scan)
+        let mut scan = remote::inspect(&mut asc, &target, &input, d)?;
+        let mut web = input
+            .privacy
+            .as_ref()
+            .map(|_| providers::apple::AppPrivacy::open(&p.root, d))
+            .transpose()?;
+        if let (Some(web), Some(declaration)) = (web.as_mut(), input.privacy.as_deref()) {
+            // Pushed last, so App Privacy is published only after every ASC write verified.
+            match remote::privacy::discover(web, &target, declaration)? {
+                Some(change) => scan.changes.push(change),
+                None => {
+                    scan.verified
+                        .insert(remote::privacy::SELECTOR.into(), vec![target.app.clone()]);
+                }
+            }
+        }
+        (asc, scan, web)
     };
     result.version_id = Some(scan.version.clone());
     result.verified = std::mem::take(&mut scan.verified);
@@ -225,7 +244,12 @@ fn inventory_and_sync(
     };
     {
         let _phase = crate::profile::phase("metadata_reconcile");
-        session.reconcile(&mut asc, &scan.version, result)?;
+        session.reconcile(
+            &mut asc,
+            &scan.version,
+            result,
+            web.as_mut().map(|w| w as &mut dyn PrivacyWeb),
+        )?;
     }
     result.delivery = if event.is_some() {
         "DRAFT_VERIFIED"

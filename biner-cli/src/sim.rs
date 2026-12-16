@@ -34,8 +34,8 @@ pub(crate) struct Args {
     simulator: Role,
 }
 
-/// Settings apply in this fixed order: appearance, content size, contrast, privacy,
-/// status bar, location, then the URL.
+/// Settings apply in this fixed order: appearance, content size, contrast, Reduce Motion,
+/// privacy, status bar, location, then the URL.
 #[derive(clap::Args, Default)]
 #[group(id = "setting", required = true, multiple = true)]
 pub(crate) struct Settings {
@@ -48,6 +48,9 @@ pub(crate) struct Settings {
     /// Turn Increase Contrast on or off; read back after applying.
     #[arg(long, value_enum)]
     pub increase_contrast: Option<Toggle>,
+    /// Turn Reduce Motion on or off; read back after applying. Relaunch the app (run --no-build) to apply it.
+    #[arg(long, value_enum)]
+    pub reduce_motion: Option<Toggle>,
     /// Grant, revoke or reset a privacy permission for this app only; repeat up to 8.
     #[arg(long, value_name = "ACTION:SERVICE", value_parser = parse_privacy)]
     pub privacy: Vec<Privacy>,
@@ -254,6 +257,41 @@ pub(crate) fn execute(
             ));
         }
         applied(setting, value, "verified");
+    }
+    if let Some(toggle) = settings.reduce_motion {
+        let enabled = toggle == Toggle::Enabled;
+        rt.sim_success(
+            &[
+                "spawn",
+                pin,
+                "defaults",
+                "write",
+                "com.apple.Accessibility",
+                "ReduceMotionEnabled",
+                "-bool",
+                if enabled { "true" } else { "false" },
+            ],
+            "sim_setting_failed",
+        )?;
+        let read = rt.sim(
+            &[
+                "spawn",
+                pin,
+                "defaults",
+                "read",
+                "com.apple.Accessibility",
+                "ReduceMotionEnabled",
+            ],
+            4096,
+        )?;
+        let expected = if enabled { "1" } else { "0" };
+        if !read.status.success() || String::from_utf8_lossy(&read.stdout).trim() != expected {
+            return Err(Failed::new(
+                "sim_read_back_mismatch",
+                "The simulator did not report the requested reduce-motion after applying it.",
+            ));
+        }
+        applied("reduce-motion", value_name(toggle), "verified");
     }
     if !settings.privacy.is_empty() {
         let bundle = rt.bundle_id()?;

@@ -10,7 +10,7 @@ use crate::{
     build::BuildHost,
     operation::{Deadline, Failed, Outcome},
     plan,
-    release_asc::{self, Asc, Transport, VersionState, identifier},
+    release_asc::{self, Asc, Response, Transport, VersionState, identifier},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -24,6 +24,8 @@ use std::{
 };
 
 mod art;
+pub(super) mod privacy;
+mod submission;
 
 #[derive(Serialize)]
 pub(super) struct Change {
@@ -62,6 +64,11 @@ impl Change {
             files: Vec::new(),
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn args(&self) -> &[String] {
+        &self.args
+    }
 }
 
 #[derive(Default)]
@@ -99,6 +106,15 @@ fn relation(row: &Value, field: &str, kind: &str) -> Outcome<Option<String>> {
     id(value, kind).map(Some)
 }
 
+/// The HTTP status of ASC's final JSON error line, if any.
+fn http_status(response: &Response) -> Option<u64> {
+    std::str::from_utf8(&response.stderr)
+        .ok()
+        .and_then(|s| s.lines().last())
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|v| v["error"]["http_status"].as_u64())
+}
+
 fn single<'a>(mut items: impl Iterator<Item = &'a Value>) -> Outcome<Option<&'a Value>> {
     let first = items.next();
     if items.next().is_some() {
@@ -130,12 +146,7 @@ impl<T: Transport> Reader<'_, T> {
                 }
                 return Ok(body);
             }
-            let status = std::str::from_utf8(&response.stderr)
-                .ok()
-                .and_then(|s| s.lines().last())
-                .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                .and_then(|v| v["error"]["http_status"].as_u64());
-            if attempt == 2 || !matches!(status, Some(502 | 504)) {
+            if attempt == 2 || !matches!(http_status(&response), Some(502 | 504)) {
                 return Err(release_asc::response_failure(&response));
             }
             self.d.left()?;
@@ -184,7 +195,10 @@ fn flag(field: &str) -> Outcome<&'static str> {
         "primaryLocale" => "--primary-locale",
         "longDescription" => "--long-description",
         "shortDescription" => "--short-description",
-        _ => return Err(evidence()),
+        "copyright" => "--copyright",
+        "contentRightsDeclaration" => "--content-rights",
+        "reviewNote" => "--review-note",
+        _ => return super::submission::age_flag(field).ok_or_else(evidence),
     })
 }
 
@@ -242,10 +256,12 @@ impl Scan {
                 ]);
             }
             for (field, value) in &after {
-                change.args.extend([
-                    flag(field)?.to_owned(),
-                    value.as_str().ok_or_else(evidence)?.to_owned(),
-                ]);
+                let value = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    _ => return Err(evidence()),
+                };
+                change.args.extend([flag(field)?.to_owned(), value]);
             }
         }
         change.fields.extend(after.into_keys());
@@ -317,7 +333,7 @@ pub(super) fn inspect<T: Transport>(
         "--id",
         &app,
         "--fields",
-        "bundleId,primaryLocale",
+        "bundleId,primaryLocale,contentRightsDeclaration",
     ])?;
     if id(&app_view["data"], "apps")? != app
         || app_view["data"]["attributes"]["bundleId"] != target.identity.bundle_id
@@ -596,6 +612,16 @@ pub(super) fn inspect<T: Transport>(
             "--file",
         ],
     )?;
+    if let Some(s) = &input.submission {
+        let parents = submission::Parents {
+            app: &app,
+            version: &version_id,
+            info: &info_id,
+            app_attrs: &app_view["data"]["attributes"],
+            version_attrs: &row["attributes"],
+        };
+        reader.submission(&mut scan, &parents, s)?;
+    }
     Ok(scan)
 }
 
@@ -658,13 +684,26 @@ impl Session<'_> {
         Ok(intent)
     }
 
+    /// Applies ASC changes in order, each verified by a fresh inspection, then the
+    /// App Privacy change, which discovery always places last.
     pub fn reconcile<T: Transport>(
         &self,
         asc: &mut Asc<T>,
         version: &str,
         result: &mut ResultFields,
+        mut web: Option<&mut dyn privacy::Web>,
     ) -> Outcome {
+        let last_asc = result
+            .changes
+            .iter()
+            .rposition(|c| c.selector != privacy::SELECTOR);
         for (index, action) in result.changes.iter().enumerate() {
+            if action.selector == privacy::SELECTOR {
+                let web = web.as_deref_mut().ok_or_else(plan::unresolved)?;
+                let proof = privacy::execute(self, web, action)?;
+                result.verified.insert(privacy::SELECTOR.into(), proof);
+                continue;
+            }
             let intent = self.apply(asc, action)?;
             let unresolved = plan::unresolved;
             let scan = inspect(asc, self.target, self.input, self.deadline).map_err(|err| {
@@ -686,8 +725,15 @@ impl Session<'_> {
                 return Err(unresolved());
             }
             intent.finish(&(proof, &action.after_sha256))?;
+            let carried = result.verified.remove(privacy::SELECTOR);
             result.verified = scan.verified;
-            for remaining in &result.changes[index + 1..] {
+            if let Some(proof) = carried {
+                result.verified.insert(privacy::SELECTOR.into(), proof);
+            }
+            for remaining in result.changes[index + 1..]
+                .iter()
+                .filter(|c| c.selector != privacy::SELECTOR)
+            {
                 if !scan.changes.iter().any(|c| {
                     c.selector == remaining.selector
                         && c.parent == remaining.parent
@@ -698,7 +744,7 @@ impl Session<'_> {
                     return Err(stale());
                 }
             }
-            if index + 1 == result.changes.len() && !scan.changes.is_empty() {
+            if Some(index) == last_asc && !scan.changes.is_empty() {
                 return Err(Failed::blocked(
                     "metadata_replan",
                     "New parent IDs or changed state require another metadata --plan --auth before further writes.",

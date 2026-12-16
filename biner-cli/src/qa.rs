@@ -8,7 +8,7 @@ use crate::{
     operation::{self, Common, Deadline, Failed, Outcome, Report, Role},
     plan, run,
     runtime::Runtime,
-    testing,
+    testing::{self, AttachmentManifest as Manifest},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -1011,27 +1011,6 @@ fn collect(
         coverage,
         visual_sha256: None,
     })
-}
-
-// xcresulttool 0.5.0 `export attachments --schema`. The JSON inside the
-// attachment is a Biner contract, not an Apple assertion format.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    test_identifier: String,
-    #[serde(rename = "testIdentifierURL")]
-    test_identifier_url: Option<String>,
-    attachments: Vec<Attachment>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Attachment {
-    exported_file_name: String,
-    suggested_human_readable_name: String,
-    is_associated_with_failure: bool,
-    configuration_name: String,
-    device_id: String,
 }
 
 #[derive(Deserialize)]

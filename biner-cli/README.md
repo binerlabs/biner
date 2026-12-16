@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.17.0
+# Biner Labs CLI 0.18.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -6,9 +6,9 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Local capability revision 3 (unreleased)
+## Local capability revision 4 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.17.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.18.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -182,20 +182,29 @@ From 0.17.0, repeated `test` runs reuse built test products. After a run that ve
 biner test --project /example/App --only 'UnitTests/SmokeTests' --json
 ```
 
+From 0.18.0, a `test` run with failures exports the failure-associated XCResult attachments (for example screenshots and UI hierarchies) into a private `failure-attachments` directory next to the result bundle (artifact `failure_attachments`). Each `result.failures[]` entry whose test is uniquely identified lists up to 8 files in `attachment_files` (`name`, `path`). `result.attachments_status` is `exported`, `none` (no failure attachment), or the export failure code such as `attachments_unavailable`; an export problem never hides the test failure. QA batches are unchanged.
+
 `run --observe` (0.17.0+) follows a successful launch with one observation in `result.observation`: a settled screenshot path (`screenshot_status`, artifact `device_screenshot`), interactable accessibility elements from trusted idb (`accessibility_status`, `ui_tool_unavailable` when idb is missing) and app logs since launch (`logs`, `logs_status`). Each part records `captured` or its own failure code without failing the run; an attributed crash fails with `app_crashed`.
 
 ```sh
 biner run --project /example/App --if-changed --observe --json
 ```
 
-`ui` (0.17.0+) drives the active pinned simulator through trusted `idb` and `idb_companion` executables on `PATH` outside the project; Biner never installs them. Each call starts a private companion on a socket in a new `0700` temporary directory and stops it afterwards. Repeat `--action` up to 16 times: `tap:X,Y`, `tap-id:ID`, `tap-label:LABEL`, `type:TEXT`, `swipe:X1,Y1,X2,Y2`, `wait-id:ID`, `wait-label:LABEL` (coordinates 0–4096 points, text 1–256 bytes). Actions run in order and stop at the first failure; `result.actions` reports each as `done`, `failed` or `not_run` and never echoes text values. With `--describe`, or without actions, `result.elements` lists up to 200 interactable elements (label, id, value, role, frame). `--wait-timeout` bounds waits (1–60 s, default 10). Failure codes: `ui_tool_unavailable`, `ui_companion_failed`, `ui_action_failed`, `ui_element_not_found`, `ui_describe_unverified`. It never boots or switches simulators.
+`ui` (0.17.0+) drives the active pinned simulator through trusted `idb` and `idb_companion` executables on `PATH` outside the project; Biner never installs them. Each call starts a private companion on a socket in a new `0700` temporary directory and stops it afterwards. Repeat `--action` up to 16 times: `tap:X,Y`, `tap-id:ID`, `tap-label:LABEL`, `type:TEXT`, `swipe:X1,Y1,X2,Y2`, `wait-id:ID`, `wait-label:LABEL` (coordinates 0–4096 points, text 1–256 bytes), and from 0.18.0 `pause:MS` (1–10000 ms, local wait, no idb call). Actions run in order and stop at the first failure; `result.actions` reports each as `done`, `failed` or `not_run` and never echoes text values. With `--describe`, or without actions, `result.elements` lists up to 200 interactable elements (label, id, value, role, frame). `--wait-timeout` bounds waits (1–60 s, default 10). Failure codes: `ui_tool_unavailable`, `ui_companion_failed`, `ui_action_failed`, `ui_element_not_found`, `ui_describe_unverified`. It never boots or switches simulators.
 
 ```sh
 biner ui --project /example/App --action tap-id:onboarding.continue --action type:Ada --action wait-label:Home --json
 biner ui --project /example/App --describe --json
 ```
 
-`sim` (0.17.0+) changes settings on the active pinned simulator in a fixed order: `--appearance light|dark`, `--content-size` (simctl Dynamic Type sizes, such as `large` or `accessibility-extra-large`), `--increase-contrast enabled|disabled`, repeated `--privacy grant|revoke|reset:SERVICE` (at most 8, always scoped to the app's bundle identifier), `--status-bar clean|clear`, `--location LAT,LON|clear` and `--open-url URL`. Appearance, content size and contrast are read back (`sim_read_back_mismatch` otherwise); other settings report `read_back: not_available`. Reports show only the scheme of an opened URL. It never boots or switches simulators.
+From 0.18.0, `ui --record` and `test --record` capture the active pinned simulator with `simctl io recordVideo --codec=h264` around the actions (and description) or the whole test run. Recording starts only after simctl reports the first frame and stops with SIGINT so simctl finalizes the file; the MP4 is validated, made `0600` and kept in a new `0700` directory in the private Biner cache. `result.video` reports `path`, `duration_ms` and `bytes` (artifact `device_video`). Failure codes: `recording_failed` and `recording_unfinalized` (the partial video is discarded). An action or test failure takes precedence over a recording failure. `test --record` cannot combine with `--affected`. Use it as motion evidence, for example with `pause:MS` between steps.
+
+```sh
+biner ui --project /example/App --record --action tap-id:onboarding.continue --action pause:800 --json
+biner test --project /example/App --only 'UITests/OnboardingTests' --record --json
+```
+
+`sim` (0.17.0+) changes settings on the active pinned simulator in a fixed order: `--appearance light|dark`, `--content-size` (simctl Dynamic Type sizes, such as `large` or `accessibility-extra-large`), `--increase-contrast enabled|disabled`, from 0.18.0 `--reduce-motion enabled|disabled`, repeated `--privacy grant|revoke|reset:SERVICE` (at most 8, always scoped to the app's bundle identifier), `--status-bar clean|clear`, `--location LAT,LON|clear` and `--open-url URL`. Appearance, content size, contrast and Reduce Motion are read back (`sim_read_back_mismatch` otherwise); other settings report `read_back: not_available`. Reduce Motion writes the simulator's `com.apple.Accessibility` `ReduceMotionEnabled` default and applies to apps launched afterwards: relaunch with `run --no-build`. Reports show only the scheme of an opened URL. It never boots or switches simulators.
 
 ```sh
 biner sim --project /example/App --appearance dark --content-size accessibility-large --privacy grant:photos --json
@@ -263,11 +272,11 @@ The simulator commands select the exact pinned **primary** iPhone 17 by default.
 | Command | What it verifies | What it does not verify |
 | --- | --- | --- |
 | `run` | Incremental Debug build, target-specific simulator product, installation, exact bundle launch and PID | The process stayed alive or the intended screen appeared |
-| `test` | Shared Debug Test action and default test plan, one pinned destination, actual XCResult counts and selected tests, with parallel testing off | Universal purchase assertions, CloudKit convergence, accessibility matrices or physical-device QA |
+| `test` | Shared Debug Test action and default test plan, one pinned destination, actual XCResult counts and selected tests, with parallel testing off; exported failure attachments (`failure_attachments`) and, with `--record`, a finalized private video (`result.video`, `device_video`) | Universal purchase assertions, CloudKit convergence, accessibility matrices or physical-device QA |
 | `logs` | Recent events attributed to the installed app and matching local crash reports | Complete telemetry, logs purged by the OS, or crash absence |
 | `screenshot` | A complete device PNG, pixel dimensions and capture time | Foreground app, feature correctness or visual parity |
-| `ui` | Ordered idb actions completed on the active pin and the reported interactable elements | Visual correctness or that an action had the intended app effect |
-| `sim` | simctl accepted each setting; appearance, content size and contrast read back | The app's handling of the setting |
+| `ui` | Ordered idb actions completed on the active pin and the reported interactable elements; with `--record`, a finalized private H.264 video (`result.video` with `path`, `duration_ms`, `bytes`; artifact `device_video`) | Visual correctness, animation quality or that an action had the intended app effect |
+| `sim` | simctl accepted each setting; appearance, content size, contrast and Reduce Motion read back | The app's handling of the setting |
 | `archive` | Release device target, signed `.xcarchive` identity and, with `--export`, signed App Store IPA identity and SHA-256 | Apple processing, distribution approval or QA |
 | `release` | Local plan or explicitly authorized, freshly reconciled ASC delivery stages | Apple review timing or storefront availability from submission alone |
 
@@ -695,7 +704,7 @@ biner metadata --project "$APP" --execute --approve "$METADATA_DIGEST" --json
 biner metadata --project "$APP" --event spring-challenge --plan --auth --json
 ```
 
-The default is local inventory. No global Apple session, review submission, scheduling, privacy publication, deletion, replacement, or clearing of fields. The scoped `.asc/config.json`, approved app/team/bundle binding and `[release]` version/build are required for an authenticated diff. `--event KEY` selects only the matching unscheduled in-app event draft, with a separate plan and approval. Omit it to inventory event art without changing events. Reuse the exact selectors when executing.
+The default is local inventory. No global Apple session, review submission, scheduling, deletion, replacement, or clearing of fields. App Privacy is published only with the opt-in below. The scoped `.asc/config.json`, approved app/team/bundle binding and `[release]` version/build are required for an authenticated diff. `--event KEY` selects only the matching unscheduled in-app event draft, with a separate plan and approval. Omit it to inventory event art without changing events. Reuse the exact selectors when executing.
 
 Optional `biner.automation.toml` section (paths relative to the app except the private review file):
 
@@ -706,14 +715,38 @@ eula_url = "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/"
 review_file = "/absolute/private/review.json"
 asset_manifests = ["app-store/ASSET_MANIFEST.json"]
 event_file = "app-store/events/spring-challenge/draft.json"
+publish_app_privacy = false
 ```
 
 - Under `app-store/metadata/`, pair `app-info/<locale>.json` (`name`, `subtitle`, `privacyPolicyUrl`, optional `privacyChoicesUrl`) and `version/<version>/<locale>.json` (`description`, `keywords`, `marketingUrl`, `supportUrl`, `promotionalText`, and `whatsNew` only for updates). Omit `locales` to inspect the union and report missing partners. Include `app.primary_locale`. Use canonical ASC codes, HTTPS links and the exact approved EULA URL in the description (Apple standard by default). Keywords are limited to 100 UTF-8 bytes. Supply `metadata/categories.json` with `primaryCategory` and optional `secondaryCategory`. No unselected locale is removed.
-- `app-store/APP_PRIVACY.json` uses `schemaVersion: 1` and nonempty `dataUsages` containing `category`, `purposes` and `dataProtections`, or a single `{"dataProtections":["DATA_NOT_COLLECTED"]}` when actually approved. This is structural validation only; verify declarations and applicable IAP/review evidence separately. The absolute canonical review file must be 0600, outside the project and all Git worktrees. Set `contactFirstName`, `contactLastName`, `contactEmail`, international `contactPhone`, `demoAccountRequired` and optional `notes`. When `demoAccountRequired` is true, supply the matching `demoAccountName` and configure credentials directly in ASC first. Biner passes a private file to `asc review details set` rather than putting review content in argv. It never provisions passwords.
+- `app-store/APP_PRIVACY.json` uses `schemaVersion: 1` and nonempty `dataUsages` containing `category`, `purposes` and `dataProtections`, or a single `{"dataProtections":["DATA_NOT_COLLECTED"]}` when actually approved. Without `publish_app_privacy` this is structural validation only; verify declarations and applicable IAP/review evidence separately. The absolute canonical review file must be 0600, outside the project and all Git worktrees. Set `contactFirstName`, `contactLastName`, `contactEmail`, international `contactPhone`, `demoAccountRequired` and optional `notes`. When `demoAccountRequired` is true, supply the matching `demoAccountName` and configure credentials directly in ASC first. Biner passes a private file to `asc review details set` rather than putting review content in argv. It never provisions passwords.
 - Default `app-store/ASSET_MANIFEST.json` or one referenced manifest per asset locale: `app`, `ascAppId` (string), `bundleId`, `version`, `build`, `candidateSource` (40- or 64-hex revision), `locale`, `design.approval` reference and `screenshots` map. Each set has `directory`, `cliDeviceType`, `ascDisplayType`, `width`, `height`, `files` in order (`ordinal` starting at 1, `file`, `sha256`). Example: `IPHONE_69`, `APP_IPHONE_67`, 1320 × 2868. Use opaque PNG/JPEG, ≤32 MiB per file, 1–10 per set. Provide the primary locale's Dynamic Island medium or large set. A medium `APPROVED_EXCEPTION` with `note` and no files records scaling from the large set, not generated images. Optional `placements[]` contain `type`, `path`, `width`, `height`, `sha256`: `PRODUCT_PAGE_HEADER_ASSET` (3840 × 1646) and `APP_STORE_SEARCH_RESULTS_ASSET` (3840 × 2560) require a compatible live specification. `SEARCH_RESULTS_MOCKUP`, `PROMOTION_MOCKUP` and files in `app-store/promotions/` are inventory only.
+- From 0.18.0, optional `app-store/SUBMISSION.json` declares approved Step 12 submission fields; `metadata` diffs only the sections present and writes them after the same approval digest. Omit the file to leave these fields untouched. Example:
+
+  ```json
+  {
+    "schemaVersion": 1,
+    "copyright": "2026 Example Studio",
+    "contentRights": "DOES_NOT_USE_THIRD_PARTY_CONTENT",
+    "ageRating": {"advertising": false, "violenceCartoonOrFantasy": "NONE"},
+    "price": {"baseTerritory": "USA", "customerPrice": "0"},
+    "availability": {"allTerritories": false, "territories": ["USA", "IDN"], "availableInNewTerritories": false},
+    "iapReviews": [{"iapId": "6740000000", "reviewNote": "Open Settings > Plus.", "screenshot": {"file": "app-store/review/plus.png", "sha256": "<hex>"}}]
+  }
+  ```
+
+  The `ageRating` object above is abbreviated; a real file answers every required attribute below. `copyright` (one line, ≤200 characters) updates the editable version; `contentRights` is `DOES_NOT_USE_THIRD_PARTY_CONTENT` or `USES_THIRD_PARTY_CONTENT`. `ageRating` uses ASC declaration attribute names and must answer every frequency attribute (`NONE`, `INFREQUENT` or `FREQUENT`: `alcoholTobaccoOrDrugUseOrReferences`, `contests`, `gamblingSimulated`, `gunsOrOtherWeapons`, `horrorOrFearThemes`, `matureOrSuggestiveThemes`, `medicalOrTreatmentInformation`, `profanityOrCrudeHumor`, `sexualContentGraphicAndNudity`, `sexualContentOrNudity`, `violenceCartoonOrFantasy`, `violenceRealistic`, `violenceRealisticProlongedGraphicOrSadistic`) and every boolean (`advertising`, `ageAssurance`, `datingAndRelationships`, `gambling`, `healthOrWellnessTopics`, `lootBox`, `messagingAndChat`, `parentalControls`, `sharedLocation`, `socialMedia`, `socialMediaAgeRestricted`, `unrestrictedWebAccess`, `userGeneratedContent`); optional `kidsAgeBand`, `ageRatingOverrideV2`, `koreaAgeRatingOverride`, `developerAgeRatingInfoUrl` (HTTPS) and `gracRatingClassificationNumber`. `socialMedia` requires `userGeneratedContent`; `socialMediaAgeRestricted` requires `ageAssurance` and `socialMedia`. The deprecated `ageRatingOverride` is rejected. `price` is a 3-letter base territory and a customer price with at most two decimals (`0` sets the app free); a change replaces the whole schedule (`operation: replace`). `availability` is `allTerritories: true` or 1–200 unique 3-letter `territories`, plus `availableInNewTerritories`; Biner creates a missing record, or enables and disables territories in separate changes. ASC cannot change `availableInNewTerritories` after creation (`availability_policy_conflict`). `iapReviews` (≤20) set the review note and upload a missing review screenshot (opaque PNG/JPEG with the declared SHA-256) for each in-app purchase pinned in `app.asc_iap_resource_ids` (`iap_unpinned` otherwise); an existing screenshot with another checksum is a conflict and is never replaced.
+- From 0.18.0, `publish_app_privacy = true` publishes `APP_PRIVACY.json` on `--execute` through the owner's existing Apple web session (`ASC_WEB_APPLE_ID` with its sole `~/.asc/web` file session; no login). Discovery runs `asc web privacy pull` and `plan` with `--public-provider-id` set to the app's Apple team. The plan blocks on unrepresentable entries (`app_privacy_unrepresentable`), stale catalog tokens (`app_privacy_stale_tokens`) and any tuple ASC has but the file omits (`app_privacy_deletes`; Biner never deletes). The `app-privacy` change runs after every ASC change: `apply` when tuples are missing, then `publish --confirm` when unpublished, then one read-back; a lost reply is never replayed (`mutation_unresolved`). Run `asc web auth login` yourself before planning when the session has expired.
 - Optional manifest `event` has `key`, `deepLink`, and `files[]` in the same image format with `EVENT_CARD_ASSET` and `EVENT_DETAILS_PAGE_ASSET`. The selected `event_file` JSON supplies `key`, `referenceName`, `badge`, matching `deepLink`, `primaryLocale`, and a `localizations` object keyed by locale with `name`, `shortDescription`, `longDescription`. Existing ASC IDs in manifests are constraints, not authority. Artwork is not runtime QA. ASC checksums verify screenshot order; where ASC exposes no source checksum, event/library evidence uses explicit IDs or content-derived upload names, dimensions and processing state, not a claim of remote byte equality or public rendering.
 
 `metadata` does not write the following. Use ASC 7.16.0 directly within the same approval, then read back as shown:
+
+| Field | Write | Read-back |
+| --- | --- | --- |
+| DSA trader status | Owner declaration in App Store Connect | `asc web business dsa status` |
+| Subscription review screenshot | `asc subscriptions review screenshots create --subscription-id "$SUB_ID" --file "<png>"` | `asc subscriptions review app-store-screenshot view --subscription-id "$SUB_ID"` |
+
+With a binary older than 0.18.0, or for a field missing from `SUBMISSION.json`, set the Step 12 fields directly:
 
 | Field | Write | Read-back |
 | --- | --- | --- |
@@ -724,7 +757,6 @@ event_file = "app-store/events/spring-challenge/draft.json"
 | Availability | `asc pricing availability create --app "$APP_ID" --territory "<ISO alpha-3 list>" --available true --available-in-new-territories false` | `asc pricing availability territory-availabilities --availability "$AVAILABILITY_ID" --paginate`; `availability view` returns only `availableInNewTerritories` |
 | IAP review | `asc iap review-screenshots create --iap-id "$IAP_ID" --file "<png>"` and `asc iap update --id "$IAP_ID" --review-note "<text>"` | `asc iap view --id "$IAP_ID"` reports `READY_TO_SUBMIT` |
 | App Privacy (web session) | `asc web privacy catalog`, `plan`, `apply` (never `--allow-deletes` without approval), `publish --confirm` with `--app "$APP_ID" --file app-store/APP_PRIVACY.json` | `plan` reports 0 adds and 0 deletes; `pull` reports `published: true`. `pull` lists one row per purpose, so compare tuples, not files |
-| DSA trader status | Owner declaration in App Store Connect | `asc web business dsa status` |
 
 [ASC 7.16.0](https://github.com/rorkai/App-Store-Connect-CLI/tree/4ec961f) adapter: fixture-tested, not production-verified. A plan returning 0 is not delivery. Check `blockers`, `changes`, `approval_digest`, `verified` and `delivery`. Exit 1 indicates an invalid input or operation failure; 3 on execution indicates missing authorization, a conflict, pending processing, unresolved intent or a required fresh plan. New parents (locale, asset-library image, event or event localization) may need another authorized plan after read-back. Existing screenshot sets must be exact prefixes; resolve conflicts in ASC rather than replacing content. For uncertain writes inspect the exact target and re-plan, never retry blindly. References: [Apple metadata](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information), [screenshots](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications), [event media](https://developer.apple.com/help/app-store-connect/reference/in-app-events/in-app-event-media-and-audio-specifications).
 

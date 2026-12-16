@@ -10,7 +10,7 @@ use crate::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-fn conflict() -> Failed {
+pub(super) fn conflict() -> Failed {
     Failed::blocked(
         "metadata_asset_conflict",
         "Resolve mismatched ASC media IDs, order, checksums or occupied slots. Existing assets are never deleted or replaced.",
@@ -28,7 +28,7 @@ fn matches_dimensions(attrs: &Value, image: &Image) -> bool {
     attrs["imageAsset"]["width"] == image.width && attrs["imageAsset"]["height"] == image.height
 }
 
-fn delivered(attrs: &Value, image: &Image) -> Outcome {
+pub(super) fn delivered(attrs: &Value, image: &Image) -> Outcome {
     match attrs["assetDeliveryState"]["state"].as_str() {
         Some("COMPLETE")
             if matches_dimensions(attrs, image) && attrs["fileSize"] == image.bytes =>

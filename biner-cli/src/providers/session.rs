@@ -1,5 +1,6 @@
-//! Explicit local CLI sessions. Reads are observation only; the only writes are
-//! the exact approved rc setup argument shapes in `writable`. No login or token fallback.
+//! Explicit local CLI sessions. Reads are observation only; writes are the exact
+//! approved rc setup shapes in `writable` and the App Privacy apply/publish shapes
+//! in `web_writable`. No login or token fallback.
 use crate::{
     config,
     operation::{self, Deadline, Failed, Outcome},
@@ -8,8 +9,9 @@ use crate::{
 use serde_json::Value;
 use std::{
     ffi::OsString,
-    fs::Permissions,
-    os::unix::fs::PermissionsExt,
+    fs::{self, OpenOptions, Permissions},
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -95,6 +97,32 @@ fn allowed(name: &str, args: &[&str]) -> bool {
                 "--output",
                 "json",
             ] => release_asc::identifier(team),
+            [
+                "web",
+                "privacy",
+                "pull",
+                "--app",
+                app,
+                "--public-provider-id",
+                team,
+                "--output",
+                "json",
+            ] => release_asc::identifier(app) && release_asc::identifier(team),
+            [
+                "web",
+                "privacy",
+                "plan",
+                "--app",
+                app,
+                "--file",
+                file,
+                "--public-provider-id",
+                team,
+                "--output",
+                "json",
+            ] => {
+                release_asc::identifier(app) && release_asc::identifier(team) && privacy_file(file)
+            }
             _ => false,
         },
         "sentry" => matches!(
@@ -185,6 +213,48 @@ fn allowed(name: &str, args: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Only the declaration `stage_privacy` writes into a session scratch directory.
+fn privacy_file(f: &str) -> bool {
+    f.starts_with("/private/tmp/")
+        && f.ends_with("/app-privacy.json")
+        && !f.contains("..")
+        && !f.chars().any(char::is_control)
+}
+
+/// The App Privacy writes `metadata --execute` runs after approval. Deletes are never allowed.
+fn web_writable(name: &str, args: &[&str]) -> bool {
+    let id = release_asc::identifier;
+    name == "asc"
+        && match args {
+            [
+                "web",
+                "privacy",
+                "apply",
+                "--app",
+                app,
+                "--file",
+                file,
+                "--public-provider-id",
+                team,
+                "--output",
+                "json",
+            ] => id(app) && id(team) && privacy_file(file),
+            [
+                "web",
+                "privacy",
+                "publish",
+                "--app",
+                app,
+                "--confirm",
+                "--public-provider-id",
+                team,
+                "--output",
+                "json",
+            ] => id(app) && id(team),
+            _ => false,
+        }
 }
 
 // A display name or lookup key is one argv value, never a flag or control text.
@@ -397,7 +467,7 @@ impl Session {
 
     fn checked(mut self, versions: &[&'static str]) -> Outcome<Self> {
         let name = self.name;
-        let out = self.run(&["--version"], read_failed)?;
+        let out = self.run(&["--version"], read_failed, true)?;
         let actual = std::str::from_utf8(&out).ok().map(str::trim);
         let actual = if name == "asc" {
             actual.and_then(|s| s.split_ascii_whitespace().next())
@@ -422,7 +492,7 @@ impl Session {
         self.version
     }
 
-    fn run(&self, args: &[&str], failed: fn() -> Failed) -> Outcome<Vec<u8>> {
+    fn run(&self, args: &[&str], failed: fn() -> Failed, read_only: bool) -> Outcome<Vec<u8>> {
         let dir = self.scratch.path();
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.env_clear()
@@ -449,10 +519,12 @@ impl Session {
                     ("ASC_BYPASS_KEYCHAIN", "1"),
                     ("ASC_WEB_NO_AUTO_LOGIN", "1"),
                     ("ASC_MAX_RETRIES", "0"),
-                    ("ASC_READ_ONLY", "1"),
                 ])
                 .env("ASC_WEB_SESSION_CACHE_DIR", &self.local)
                 .env("HOME", dir);
+                if read_only {
+                    cmd.env("ASC_READ_ONLY", "1");
+                }
             } else {
                 cmd.env("CLOUDFLARE_ACCOUNT_ID", id);
             }
@@ -464,7 +536,10 @@ impl Session {
         }
         cmd.args(["-p", GUARD]).arg(&self.exe);
         if self.name == "asc" {
-            cmd.args(["--read-only", "--no-telemetry"]);
+            if read_only {
+                cmd.arg("--read-only");
+            }
+            cmd.arg("--no-telemetry");
         }
         cmd.args(args);
         let out = operation::capture_with_stderr(
@@ -493,7 +568,7 @@ impl Session {
         if !allowed(self.name, args) {
             return Err(unsupported());
         }
-        serde_json::from_slice(&self.run(args, read_failed)?).map_err(|_| {
+        serde_json::from_slice(&self.run(args, read_failed, true)?).map_err(|_| {
             Failed::blocked(
                 "cli_session_invalid",
                 "The provider CLI did not return a single valid JSON response.",
@@ -507,7 +582,38 @@ impl Session {
         if !writable(self.name, args) {
             return Err(unsupported());
         }
-        serde_json::from_slice(&self.run(args, failed)?).map_err(|_| failed())
+        serde_json::from_slice(&self.run(args, failed, false)?).map_err(|_| failed())
+    }
+
+    /// Runs one approved App Privacy write through the existing Apple web session.
+    /// Like `mutate`, an unreadable reply leads only to read-back, never a replay.
+    pub(super) fn web_mutate(&self, args: &[&str], failed: fn() -> Failed) -> Outcome<Value> {
+        if !web_writable(self.name, args) || self.account.is_none() {
+            return Err(unsupported());
+        }
+        serde_json::from_slice(&self.run(args, failed, false)?).map_err(|_| failed())
+    }
+
+    /// Writes the App Privacy declaration to this session's private scratch directory.
+    pub(super) fn stage_privacy(&self, bytes: &[u8]) -> Outcome<String> {
+        let path = self.scratch.path().join("app-privacy.json");
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        path.into_os_string()
+            .into_string()
+            .ok()
+            .filter(|p| privacy_file(p))
+            .ok_or_else(unsupported)
     }
 }
 
@@ -639,6 +745,94 @@ mod tests {
         ] {
             assert!(!allowed(name, args));
         }
+    }
+
+    #[test]
+    fn app_privacy_shapes_are_exact_and_never_delete() {
+        let file = "/private/tmp/.tmpAbC123/app-privacy.json";
+        let pull = [
+            "web",
+            "privacy",
+            "pull",
+            "--app",
+            "123",
+            "--public-provider-id",
+            "TEAM",
+            "--output",
+            "json",
+        ];
+        let planned = [
+            "web",
+            "privacy",
+            "plan",
+            "--app",
+            "123",
+            "--file",
+            file,
+            "--public-provider-id",
+            "TEAM",
+            "--output",
+            "json",
+        ];
+        let apply = [
+            "web",
+            "privacy",
+            "apply",
+            "--app",
+            "123",
+            "--file",
+            file,
+            "--public-provider-id",
+            "TEAM",
+            "--output",
+            "json",
+        ];
+        let publish = [
+            "web",
+            "privacy",
+            "publish",
+            "--app",
+            "123",
+            "--confirm",
+            "--public-provider-id",
+            "TEAM",
+            "--output",
+            "json",
+        ];
+        assert!(allowed("asc", &pull) && allowed("asc", &planned));
+        assert!(web_writable("asc", &apply) && web_writable("asc", &publish));
+        // Reads never write, writes never pass the read allowlist, and no other tool writes.
+        assert!(!allowed("asc", &apply) && !allowed("asc", &publish));
+        assert!(!web_writable("asc", &pull) && !web_writable("asc", &planned));
+        assert!(!web_writable("rc", &publish) && !writable("asc", &publish));
+        let mut deletes = apply.to_vec();
+        deletes.insert(7, "--allow-deletes");
+        let mut confirmed_deletes = apply.to_vec();
+        confirmed_deletes.extend(["--allow-deletes", "--confirm"]);
+        let mut unconfirmed = publish.to_vec();
+        unconfirmed.remove(5);
+        let mut other_team = publish.to_vec();
+        other_team[6] = "--provider-id";
+        for args in [deletes, confirmed_deletes, unconfirmed, other_team] {
+            assert!(!web_writable("asc", &args), "{args:?}");
+        }
+        for path in [
+            "/tmp/x/app-privacy.json",
+            "/private/tmp/../etc/app-privacy.json",
+            "/private/tmp/x/privacy.json",
+            "/private/tmp/x/app-privacy.json\n",
+            "app-privacy.json",
+        ] {
+            let mut read = planned;
+            read[6] = path;
+            let mut write = apply;
+            write[6] = path;
+            assert!(!allowed("asc", &read), "{path}");
+            assert!(!web_writable("asc", &write), "{path}");
+        }
+        let mut traversal = pull;
+        traversal[4] = "../123";
+        assert!(!allowed("asc", &traversal));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.21 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.25 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
@@ -83,3 +83,11 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 
 - **Jika kamu menerima email verifikasi penerusan:** buka email di kotak masuk tujuan → klik tautan verifikasi → kabari OMP apakah email uji masuk.
 - **Begitu situs live dan OMP meminta tes mailbox:** dari akun email yang **bukan** alamat tujuan penerusan (Gmail menyembunyikan email yang kamu kirim ke diri sendiri), kirim email ke alamat kontak app dengan subjek yang diberikan OMP → cek kotak masuk tujuan, termasuk Spam dan All Mail → balas "masuk" atau "tidak masuk".
+
+## Step 12
+
+**Sebelum:**
+
+- **Hanya jika OMP menyalakan `publish_app_privacy` (App Privacy dipublikasikan lewat Biner) dan melaporkan sesi web Apple belum aktif:** Terminal → `asc web auth login` → masukkan kata sandi Apple → selesaikan MFA → balas OMP "sesi Apple aktif". Kalau opsi itu mati, lewati.
+
+**Sesudah:** -

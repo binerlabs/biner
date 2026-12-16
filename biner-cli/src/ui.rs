@@ -2,7 +2,9 @@
 use crate::{
     build_process,
     operation::{self, Common, Failed, Outcome, Report, Role},
-    process, release_asc,
+    process,
+    record::{self, Recorder},
+    release_asc,
     runtime::{self, Runtime},
 };
 use serde::Serialize;
@@ -29,7 +31,7 @@ pub(crate) struct Args {
     #[command(flatten)]
     common: Common,
     /// Ordered UI action, repeat up to 16: tap:X,Y | tap-id:ID | tap-label:LABEL | type:TEXT |
-    /// swipe:X1,Y1,X2,Y2 | wait-id:ID | wait-label:LABEL. Stops at the first failure.
+    /// swipe:X1,Y1,X2,Y2 | wait-id:ID | wait-label:LABEL | pause:MS. Stops at the first failure.
     #[arg(long = "action", value_name = "ACTION", value_parser = parse_action)]
     actions: Vec<UiAction>,
     /// Return interactable accessibility elements after the actions (default when no action is given).
@@ -38,6 +40,9 @@ pub(crate) struct Args {
     /// Seconds a wait-id or wait-label action waits for its element.
     #[arg(long, value_name = "SECONDS", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60))]
     wait_timeout: u64,
+    /// Record the screen during the actions as a private H.264 video (result.video).
+    #[arg(long)]
+    record: bool,
     /// Use the peer only for an explicit sequential CloudKit QA phase.
     #[arg(long, value_enum, default_value = "primary")]
     simulator: Role,
@@ -52,6 +57,7 @@ pub(crate) enum UiAction {
     Swipe { x1: u32, y1: u32, x2: u32, y2: u32 },
     WaitId(String),
     WaitLabel(String),
+    Pause(u64),
 }
 
 impl UiAction {
@@ -64,11 +70,13 @@ impl UiAction {
             Self::Swipe { .. } => "swipe",
             Self::WaitId(_) => "wait-id",
             Self::WaitLabel(_) => "wait-label",
+            Self::Pause(_) => "pause",
         }
     }
 
     /// `idb ui` arguments and the failure code; free text always follows `--`.
-    fn argv(&self, wait_timeout: u64) -> (Vec<String>, &'static str) {
+    /// A pause runs locally and has no idb arguments.
+    fn argv(&self, wait_timeout: u64) -> Option<(Vec<String>, &'static str)> {
         let owned = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let marker = |command: &str, key: &str, value: &str| {
             owned(&[command, "--match-key", key, "--json", "--", value])
@@ -85,7 +93,7 @@ impl UiAction {
                 value,
             ])
         };
-        match self {
+        Some(match self {
             Self::Tap { x, y } => (
                 owned(&["tap", &x.to_string(), &y.to_string(), "--json"]),
                 "ui_action_failed",
@@ -101,7 +109,8 @@ impl UiAction {
             }
             Self::WaitId(id) => (wait("AXUniqueId", id), "ui_element_not_found"),
             Self::WaitLabel(label) => (wait("AXLabel", label), "ui_element_not_found"),
-        }
+            Self::Pause(_) => return None,
+        })
     }
 }
 
@@ -145,9 +154,16 @@ pub(crate) fn parse_action(raw: &str) -> Result<UiAction, &'static str> {
         "type" => UiAction::Type(text(value)?),
         "wait-id" => UiAction::WaitId(text(value)?),
         "wait-label" => UiAction::WaitLabel(text(value)?),
+        "pause" => UiAction::Pause(
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| (1..=10_000).contains(ms) && value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or("pause takes 1–10000 milliseconds")?,
+        ),
         _ => {
             return Err(
-                "unknown UI action; use tap, tap-id, tap-label, type, swipe, wait-id or wait-label",
+                "unknown UI action; use tap, tap-id, tap-label, type, swipe, wait-id, wait-label or pause",
             );
         }
     })
@@ -381,6 +397,8 @@ pub(crate) struct ResultFields {
     pub actions: Vec<ActionOutcome>,
     pub elements: Option<Vec<Element>>,
     pub elements_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<record::Video>,
 }
 
 fn too_many(actions: &[UiAction]) -> Outcome {
@@ -399,6 +417,7 @@ pub(crate) fn run(args: Args) -> u8 {
         actions,
         describe,
         wait_timeout,
+        record,
         simulator,
     } = args;
     Report::<ResultFields>::perform("ui", &common, |report, deadline| {
@@ -414,17 +433,20 @@ pub(crate) fn run(args: Args) -> u8 {
             deadline,
         )?;
         let idb = Idb::resolve(&rt.root)?;
-        execute(&rt, &idb, &actions, describe, wait_timeout, report)
+        execute(&rt, &idb, &actions, describe, wait_timeout, record, report)
     })
 }
 
 /// Runs the actions in order, stopping at the first failure, then optionally describes the screen.
+/// With `record`, a private video covers the actions and description; an action failure
+/// takes precedence over a recording failure.
 pub(crate) fn execute(
     rt: &Runtime<'_>,
     idb: &Idb,
     actions: &[UiAction],
     describe: bool,
     wait_timeout: u64,
+    record: bool,
     report: &mut Report<ResultFields>,
 ) -> Outcome {
     report.result.simulator_role = rt.role;
@@ -440,9 +462,50 @@ pub(crate) fn execute(
         .collect();
     report.stage = "ui_session";
     let session = Session::start(rt, idb)?;
+    let recorder = if record {
+        report.stage = "ui_record";
+        Some(Recorder::start(rt)?)
+    } else {
+        None
+    };
     report.stage = "ui_actions";
+    let outcome = perform(rt, idb, &session, actions, describe, wait_timeout, report);
+    let mut video_error = None;
+    if let Some(recorder) = recorder {
+        match recorder.finish(rt) {
+            Ok((path, video)) => {
+                report.artifact("device_video", &path);
+                report.result.video = Some(video);
+            }
+            Err(e) => video_error = Some(e),
+        }
+    }
+    drop(session);
+    outcome?;
+    if let Some(e) = video_error {
+        return Err(e);
+    }
+    report.stage = "ui_done";
+    Ok(())
+}
+
+fn perform(
+    rt: &Runtime<'_>,
+    idb: &Idb,
+    session: &Session,
+    actions: &[UiAction],
+    describe: bool,
+    wait_timeout: u64,
+    report: &mut Report<ResultFields>,
+) -> Outcome {
     for (index, action) in actions.iter().enumerate() {
-        let (argv, code) = action.argv(wait_timeout);
+        let Some((argv, code)) = action.argv(wait_timeout) else {
+            if let UiAction::Pause(ms) = action {
+                thread::sleep(Duration::from_millis(*ms).min(rt.deadline.left()?));
+            }
+            report.result.actions[index].status = "done";
+            continue;
+        };
         let outcome = session.idb(idb, rt, &argv);
         if !outcome.as_ref().is_ok_and(|output| output.status.success()) {
             report.result.actions[index].status = "failed";
@@ -460,12 +523,10 @@ pub(crate) fn execute(
     }
     if describe || actions.is_empty() {
         report.stage = "ui_describe";
-        let (elements, truncated) = self::describe(&session, idb, rt)?;
+        let (elements, truncated) = self::describe(session, idb, rt)?;
         report.result.elements = Some(elements);
         report.result.elements_truncated = truncated;
     }
-    drop(session);
-    report.stage = "ui_done";
     Ok(())
 }
 
@@ -499,18 +560,24 @@ mod tests {
             "swipe:1,2,3",
             "bogus:1",
             "tap",
+            "pause:0",
+            "pause:10001",
+            "pause:+5",
+            "pause:",
         ] {
             assert!(parse_action(invalid).is_err(), "{invalid}");
         }
         assert!(parse_action(&format!("tap-id:{}", "a".repeat(257))).is_err());
+        assert_eq!(parse_action("pause:250"), Ok(UiAction::Pause(250)));
     }
 
     #[test]
     fn free_text_always_follows_the_option_terminator() {
-        let (argv, code) = UiAction::Type("--json".into()).argv(10);
+        let (argv, code) = UiAction::Type("--json".into()).argv(10).unwrap();
         assert_eq!(argv, ["text", "--json", "--", "--json"]);
         assert_eq!(code, "ui_action_failed");
-        let (argv, code) = UiAction::WaitLabel("Done".into()).argv(7);
+        let (argv, code) = UiAction::WaitLabel("Done".into()).argv(7).unwrap();
+        assert!(UiAction::Pause(5).argv(7).is_none());
         assert_eq!(
             argv,
             [

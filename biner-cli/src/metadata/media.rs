@@ -209,15 +209,19 @@ impl Image {
         Ok(bytes)
     }
 
-    fn validate(mut self, root: &Path, inventory: &mut Inventory, d: Deadline) -> Outcome<Self> {
+    fn validate(self, root: &Path, inventory: &mut Inventory, d: Deadline) -> Outcome<Self> {
         d.left()?;
+        let bytes = input::read(root, &self.path, MAX_IMAGE_BYTES)?;
+        self.checked(&bytes, inventory, d)
+    }
+
+    fn checked(mut self, bytes: &[u8], inventory: &mut Inventory, d: Deadline) -> Outcome<Self> {
         let bad = || {
             invalid(
                 "Use an opaque, intact PNG or JPEG with the exact manifest dimensions, extension and SHA-256.",
             )
         };
-        let bytes = input::read(root, &self.path, MAX_IMAGE_BYTES)?;
-        if plan::hash(&bytes) != self.sha256
+        if plan::hash(bytes) != self.sha256
             || self.id.as_deref().is_some_and(|s| !identifier(s))
             || self.placement_id.as_deref().is_some_and(|s| !identifier(s))
         {
@@ -228,7 +232,7 @@ impl Image {
                 "Remove placeholder or not-for-upload creative from production inputs.",
             ));
         }
-        let decoded = decode_image(&bytes, &self.path, 4096).ok_or_else(bad)?;
+        let decoded = decode_image(bytes, &self.path, 4096).ok_or_else(bad)?;
         if decoded.width() != self.width
             || decoded.height() != self.height
             || decoded.color().has_alpha()
@@ -237,11 +241,39 @@ impl Image {
         }
         self.bytes = bytes.len() as u64;
         // Only for comparison with Apple's sourceFileChecksum. Authorization uses SHA-256.
-        self.md5 = crate::archive_fs::hex(&Md5::digest(&bytes));
+        self.md5 = crate::archive_fs::hex(&Md5::digest(bytes));
         inventory.images.push(self.clone());
         d.left()?;
         Ok(self)
     }
+}
+
+/// An in-app purchase App Review screenshot declared in SUBMISSION.json.
+pub(super) fn review_image(
+    root: &Path,
+    path: PathBuf,
+    sha256: String,
+    inventory: &mut Inventory,
+    d: Deadline,
+) -> Outcome<Image> {
+    d.left()?;
+    let bytes = input::read(root, &path, MAX_IMAGE_BYTES)?;
+    let (width, height) = image_reader(&bytes, &path, 4096)
+        .and_then(|reader| reader.into_dimensions().ok())
+        .ok_or_else(|| invalid("Use an opaque, intact PNG or JPEG with the declared SHA-256."))?;
+    Image {
+        locale: String::new(),
+        kind: "IAP_REVIEW".into(),
+        width,
+        height,
+        sha256,
+        bytes: 0,
+        path,
+        md5: String::new(),
+        id: None,
+        placement_id: None,
+    }
+    .checked(&bytes, inventory, d)
 }
 
 // Pinned to `asc screenshots sizes --all` and internal/screenshotcatalog/catalog.go

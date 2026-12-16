@@ -191,6 +191,175 @@ struct Store {
     event: bool,
     reversed: bool,
     screenshots: Option<Value>,
+    submission: Option<SubmissionState>,
+}
+
+/// Remote Step 12 submission state; `availability` is `None` before ASC has a record.
+#[derive(Default)]
+struct SubmissionState {
+    synced: bool,
+    availability: Option<(bool, Vec<(&'static str, bool)>)>,
+    md5: String,
+    bytes: usize,
+}
+
+const NOTE: &str = "Open Settings > Plus.";
+
+fn age_rating() -> Value {
+    let mut fields = serde_json::Map::new();
+    for name in [
+        "alcoholTobaccoOrDrugUseOrReferences",
+        "contests",
+        "gamblingSimulated",
+        "gunsOrOtherWeapons",
+        "horrorOrFearThemes",
+        "matureOrSuggestiveThemes",
+        "medicalOrTreatmentInformation",
+        "profanityOrCrudeHumor",
+        "sexualContentGraphicAndNudity",
+        "sexualContentOrNudity",
+        "violenceCartoonOrFantasy",
+        "violenceRealistic",
+        "violenceRealisticProlongedGraphicOrSadistic",
+    ] {
+        fields.insert(name.into(), json!("NONE"));
+    }
+    for name in [
+        "advertising",
+        "ageAssurance",
+        "datingAndRelationships",
+        "gambling",
+        "healthOrWellnessTopics",
+        "lootBox",
+        "messagingAndChat",
+        "parentalControls",
+        "sharedLocation",
+        "socialMedia",
+        "socialMediaAgeRestricted",
+        "unrestrictedWebAccess",
+        "userGeneratedContent",
+    ] {
+        fields.insert(name.into(), json!(false));
+    }
+    Value::Object(fields)
+}
+
+/// A complete SUBMISSION.json with an opaque review screenshot written under `root`.
+fn submission_document(root: &Path) -> (Value, Vec<u8>) {
+    let shot = root.join("app-store/review/plus.png");
+    fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    ImageBuffer::from_pixel(640, 920, Rgb([9u8, 18, 27]))
+        .save(&shot)
+        .unwrap();
+    let bytes = fs::read(&shot).unwrap();
+    let document = json!({
+        "schemaVersion": 1,
+        "copyright": "2026 Example Studio",
+        "contentRights": "DOES_NOT_USE_THIRD_PARTY_CONTENT",
+        "ageRating": age_rating(),
+        "price": {"baseTerritory": "USA", "customerPrice": "0"},
+        "availability": {"allTerritories": false, "territories": ["USA", "IDN"], "availableInNewTerritories": false},
+        "iapReviews": [{"iapId": "IAP1", "reviewNote": NOTE,
+            "screenshot": {"file": "app-store/review/plus.png", "sha256": plan::hash(&bytes)}}]
+    });
+    (document, bytes)
+}
+
+fn pinned_project(root: &Path, review: &Path) -> AutomationProject {
+    let mut p = project(root, review);
+    p.app.asc_iap_resource_ids = Some(vec!["IAP1".into()]);
+    p
+}
+
+fn validated(p: &AutomationProject, document: Value) -> Outcome<submission::Submission> {
+    serde_json::from_value::<submission::Document>(document)
+        .unwrap()
+        .validate(p, &mut input::Inventory::default(), deadline())
+}
+
+impl Store {
+    fn submission_reply(&self, words: &[&str]) -> Option<Response> {
+        let s = self.submission.as_ref()?;
+        let ok = |reply: Value| {
+            Some(Response {
+                code: 0,
+                stdout: serde_json::to_vec(&reply).unwrap(),
+                stderr: vec![],
+            })
+        };
+        let failed = |stderr: &[u8]| {
+            Some(Response {
+                code: 1,
+                stdout: vec![],
+                stderr: stderr.to_vec(),
+            })
+        };
+        match words {
+            ["age-rating", "view", "--app-info-id", "I1"] => ok(json!({"data":{
+                "type":"ageRatingDeclarations", "id":"AR1",
+                "attributes": if s.synced { age_rating() } else { json!({"advertising":null,"violenceCartoonOrFantasy":null}) }
+            }})),
+            ["pricing", "current", "--app", "123"] if s.synced => {
+                ok(json!({"appId":"123","baseTerritory":"USA","customerPrice":"0.00"}))
+            }
+            ["pricing", "current", "--app", "123"] => {
+                failed(br#"{"schema_version":1,"error":{"exit_code":1,"http_status":404}}"#)
+            }
+            ["pricing", "availability", "view", "--app", "123"] => match &s.availability {
+                None => failed(
+                    b"Error: App 123 has no availability configured yet; create it with: asc pricing availability create\n",
+                ),
+                Some((new_territories, _)) => ok(json!({"data":{
+                    "type":"appAvailabilities", "id":"AV1",
+                    "attributes":{"availableInNewTerritories":new_territories}
+                }})),
+            },
+            [
+                "pricing",
+                "availability",
+                "territory-availabilities",
+                "--app",
+                "123",
+                "--paginate",
+            ] => {
+                let rows: Vec<_> = s.availability.as_ref().unwrap().1.iter().map(|(code, available)| json!({
+                    "type":"territoryAvailabilities", "id":format!("TA-{code}"),
+                    "attributes":{"available":available},
+                    "relationships":{"territory":link("territories", code)}
+                })).collect();
+                ok(json!({"data":rows}))
+            }
+            ["iap", "list", "--app", "123", "--paginate"] => {
+                ok(json!({"data":[{"type":"inAppPurchases","id":"IAP1"}]}))
+            }
+            [
+                "iap",
+                "view",
+                "--id",
+                "IAP1",
+                "--include",
+                "appStoreReviewScreenshot",
+            ] => ok(json!({"data":{
+                "type":"inAppPurchases", "id":"IAP1",
+                "attributes":{"reviewNote": if s.synced { json!(NOTE) } else { Value::Null }},
+                "relationships":{"appStoreReviewScreenshot": if s.synced {
+                    link("inAppPurchaseAppStoreReviewScreenshots", "SHOT1")
+                } else { json!({"data":null}) }}
+            }})),
+            [
+                "iap",
+                "review-screenshots",
+                "view",
+                "--screenshot-id",
+                "SHOT1",
+            ] => ok(json!({"data":{
+                "type":"inAppPurchaseAppStoreReviewScreenshots", "id":"SHOT1",
+                "attributes":{"sourceFileChecksum":s.md5, "fileSize":s.bytes,
+                    "assetDeliveryState":{"state":"COMPLETE"}, "imageAsset":{"width":640,"height":920}}
+            }})),
+            _ => None,
+        }
+    }
 }
 
 fn link(kind: &str, id: &str) -> Value {
@@ -204,6 +373,10 @@ impl Transport for Store {
             *s,
             "submit" | "delete" | "--confirm" | "--replace" | "--publish-start"
         )));
+        if !mutate && let Some(response) = self.submission_reply(&words) {
+            return Ok(response);
+        }
+        let synced = self.submission.as_ref().is_some_and(|s| s.synced);
         if mutate {
             assert_eq!(
                 words,
@@ -223,7 +396,10 @@ impl Transport for Store {
             return Err(Failed::new("timeout", "Lost response"));
         }
         let app = link("apps", "123");
-        let version = json!({"type":"appStoreVersions", "id":"V1", "attributes":{"platform":"IOS", "versionString":if self.conflict {"1.1"} else {"1.0"}, "releaseType":"MANUAL", "appVersionState":"PREPARE_FOR_SUBMISSION"}, "relationships":{"app":app,"appStoreReviewDetail":link("appStoreReviewDetails", "R1")}});
+        let mut version = json!({"type":"appStoreVersions", "id":"V1", "attributes":{"platform":"IOS", "versionString":if self.conflict {"1.1"} else {"1.0"}, "releaseType":"MANUAL", "appVersionState":"PREPARE_FOR_SUBMISSION"}, "relationships":{"app":app,"appStoreReviewDetail":link("appStoreReviewDetails", "R1")}});
+        if synced {
+            version["attributes"]["copyright"] = json!("2026 Example Studio");
+        }
         let (mut name, mut copy) = localized();
         name["locale"] = json!("en-US");
         copy["locale"] = json!("en-US");
@@ -244,7 +420,12 @@ impl Transport for Store {
                 json!({"versionId":"V1","locales":[{"locale":"en-US"}]})
             }
             ["apps", "view", ..] => {
-                json!({"data":{"type":"apps","id":"123","attributes":{"bundleId":"com.example.notes","primaryLocale":"en-US"}}})
+                let rights = if synced {
+                    json!("DOES_NOT_USE_THIRD_PARTY_CONTENT")
+                } else {
+                    Value::Null
+                };
+                json!({"data":{"type":"apps","id":"123","attributes":{"bundleId":"com.example.notes","primaryLocale":"en-US","contentRightsDeclaration":rights}}})
             }
             ["apps", "info", "list", ..] => {
                 json!({"data":[{"type":"appInfos","id":"I1","attributes":{"state":"PREPARE_FOR_SUBMISSION"},"relationships":{"app":app,"primaryCategory":link("appCategories", "PRODUCTIVITY")}}]})
@@ -360,10 +541,14 @@ fn diff_is_stable_and_only_scoped_updates_are_reconciled_after_lost_responses() 
             changes: scan.changes,
             ..Default::default()
         };
-        let outcome = session.reconcile(&mut asc, &scan.version, &mut r);
+        let outcome = session.reconcile(&mut asc, &scan.version, &mut r, None);
         if ambiguous {
             assert_eq!(outcome.unwrap_err().code, "mutation_unresolved");
-            assert!(session.reconcile(&mut asc, &scan.version, &mut r).is_err());
+            assert!(
+                session
+                    .reconcile(&mut asc, &scan.version, &mut r, None)
+                    .is_err()
+            );
         } else {
             outcome.unwrap();
             assert!(
@@ -434,6 +619,504 @@ fn only_a_verified_screenshot_prefix_allows_an_append() {
     asc.0.screenshots = Some(json!({"data":shots}));
     assert!(remote::inspect(&mut asc, &target(), &input, deadline()).is_err());
     assert_eq!(asc.0.writes, 0);
+}
+
+#[test]
+fn submission_fields_plan_exact_writes_then_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let p = pinned_project(&root, &root.join("unused"));
+    let (document, bytes) = submission_document(&root);
+    let mut inventory = input::Inventory::default();
+    let mut input = content();
+    input.submission = Some(
+        serde_json::from_value::<submission::Document>(document)
+            .unwrap()
+            .validate(&p, &mut inventory, deadline())
+            .unwrap(),
+    );
+    assert_eq!(
+        inventory.submission,
+        [
+            "copyright",
+            "contentRights",
+            "ageRating",
+            "price",
+            "availability",
+            "iapReviews"
+        ]
+    );
+    use md5::{Digest, Md5};
+    let mut asc = Asc(Store {
+        updated: true,
+        submission: Some(SubmissionState {
+            md5: crate::archive_fs::hex(&Md5::digest(&bytes)),
+            bytes: bytes.len(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let scan = remote::inspect(&mut asc, &target(), &input, deadline()).unwrap();
+    let diff = serde_json::to_value(&scan.changes).unwrap();
+    let selectors: Vec<_> = diff
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["selector"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        selectors,
+        [
+            "copyright",
+            "content-rights",
+            "age-rating",
+            "price",
+            "availability",
+            "iap-review-note:IAP1",
+            "iap-review-screenshot:IAP1"
+        ]
+    );
+    let args: Vec<_> = scan.changes.iter().map(remote::Change::args).collect();
+    assert_eq!(
+        args[0],
+        [
+            "versions",
+            "update",
+            "--app",
+            "123",
+            "--version-id",
+            "V1",
+            "--copyright",
+            "2026 Example Studio"
+        ]
+    );
+    assert_eq!(
+        args[1],
+        [
+            "apps",
+            "update",
+            "--id",
+            "123",
+            "--content-rights",
+            "DOES_NOT_USE_THIRD_PARTY_CONTENT"
+        ]
+    );
+    assert_eq!(
+        args[2][..6],
+        ["age-rating", "edit", "--app", "123", "--app-info-id", "I1"]
+    );
+    assert_eq!(args[2].len(), 6 + 26 * 2, "every required rating is set");
+    for pair in [
+        ["--advertising", "false"],
+        ["--violence-cartoon", "NONE"],
+        ["--violence-realistic-graphic", "NONE"],
+        ["--user-generated-content", "false"],
+    ] {
+        assert!(args[2].windows(2).any(|w| w == pair), "{pair:?}");
+    }
+    assert_eq!(
+        args[3],
+        [
+            "pricing",
+            "schedule",
+            "create",
+            "--app",
+            "123",
+            "--base-territory",
+            "USA",
+            "--free"
+        ]
+    );
+    assert_eq!(
+        args[4],
+        [
+            "pricing",
+            "availability",
+            "create",
+            "--app",
+            "123",
+            "--territory",
+            "IDN,USA",
+            "--available",
+            "true",
+            "--available-in-new-territories",
+            "false"
+        ]
+    );
+    assert_eq!(
+        args[5],
+        ["iap", "update", "--id", "IAP1", "--review-note", NOTE]
+    );
+    assert_eq!(
+        args[6],
+        [
+            "iap",
+            "review-screenshots",
+            "create",
+            "--iap-id",
+            "IAP1",
+            "--file"
+        ]
+    );
+    assert_eq!(diff[3]["operation"], "replace");
+    assert_eq!(diff[6]["operation"], "upload");
+    let state = asc.0.submission.as_mut().unwrap();
+    state.synced = true;
+    state.availability = Some((false, vec![("USA", true), ("IDN", true), ("GBR", false)]));
+    let scan = remote::inspect(&mut asc, &target(), &input, deadline()).unwrap();
+    assert!(scan.changes.is_empty());
+    for selector in [
+        "copyright",
+        "content-rights",
+        "age-rating",
+        "price",
+        "availability",
+        "availability:enable",
+        "availability:disable",
+        "iap-review-note:IAP1",
+        "iap-review-screenshot:IAP1",
+    ] {
+        assert!(scan.verified.contains_key(selector), "{selector}");
+    }
+    assert_eq!(scan.verified["iap-review-screenshot:IAP1"], ["SHOT1"]);
+    asc.0.submission.as_mut().unwrap().md5 = "other".into();
+    assert_eq!(
+        remote::inspect(&mut asc, &target(), &input, deadline())
+            .err()
+            .unwrap()
+            .code,
+        "metadata_asset_conflict",
+        "an existing review screenshot is never replaced"
+    );
+    assert_eq!(asc.0.writes, 0);
+}
+
+#[test]
+fn availability_edit_splits_enable_and_disable_and_rejects_policy_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let p = pinned_project(&root, &root.join("unused"));
+    let mut input = content();
+    input.submission = Some(
+        validated(
+            &p,
+            json!({"schemaVersion":1, "availability":{"allTerritories":false, "territories":["USA","IDN"], "availableInNewTerritories":false}}),
+        )
+        .unwrap(),
+    );
+    let mut asc = Asc(Store {
+        updated: true,
+        submission: Some(SubmissionState {
+            availability: Some((
+                false,
+                vec![("USA", false), ("IDN", true), ("JPN", true), ("GBR", true)],
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let scan = remote::inspect(&mut asc, &target(), &input, deadline()).unwrap();
+    let diff = serde_json::to_value(&scan.changes).unwrap();
+    assert_eq!(diff[0]["selector"], "availability:enable");
+    assert_eq!(diff[1]["selector"], "availability:disable");
+    assert_eq!(scan.changes.len(), 2);
+    let edit = |territories: &str, available: &str| {
+        [
+            "pricing",
+            "availability",
+            "edit",
+            "--app",
+            "123",
+            "--territory",
+            territories,
+            "--available",
+            available,
+        ]
+        .map(String::from)
+    };
+    assert_eq!(scan.changes[0].args(), edit("USA", "true"));
+    assert_eq!(scan.changes[1].args(), edit("GBR,JPN", "false"));
+    assert_eq!(diff[0]["resource_id"], "AV1");
+    asc.0.submission.as_mut().unwrap().availability = Some((true, vec![("USA", true)]));
+    assert_eq!(
+        remote::inspect(&mut asc, &target(), &input, deadline())
+            .err()
+            .unwrap()
+            .code,
+        "availability_policy_conflict"
+    );
+    asc.0.submission.as_mut().unwrap().availability = Some((false, vec![("USA", true)]));
+    assert_eq!(
+        remote::inspect(&mut asc, &target(), &input, deadline())
+            .err()
+            .unwrap()
+            .code,
+        "metadata_invalid",
+        "a territory ASC does not list is rejected"
+    );
+}
+
+#[test]
+fn submission_input_rejects_unsafe_declarations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let root = home.join("project");
+    let private = home.join("review.json");
+    file(
+        &private,
+        &json!({"contactFirstName":"Ada", "contactLastName":"Reviewer", "contactEmail":"review@example.org", "contactPhone":"+1 408 555 0100", "demoAccountRequired":false}),
+    );
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+    let p = pinned_project(&root, &private);
+    let (valid, _) = submission_document(&root);
+    let path = root.join(submission::PATH);
+    let collect = |document: &Value| {
+        file(&path, document);
+        let mut r = ResultFields::default();
+        input::collect(&p, deadline(), None, &mut r)
+            .map(|inputs| (inputs.submission.is_some(), r.inventory.submission.len()))
+            .map_err(|e| e.code)
+    };
+    assert_eq!(collect(&valid), Ok((true, 6)));
+    let mut cases: Vec<(Value, &str)> = Vec::new();
+    let mut with = |pointer: &str, value: Value, code| {
+        let mut document = valid.clone();
+        *document.pointer_mut(pointer).unwrap() = value;
+        cases.push((document, code));
+    };
+    with("/ageRating/advertising", json!("NONE"), "metadata_invalid");
+    with("/ageRating/socialMedia", json!(true), "metadata_invalid");
+    with("/price/customerPrice", json!("1.999"), "metadata_invalid");
+    with("/price/baseTerritory", json!("US"), "metadata_invalid");
+    with(
+        "/availability/allTerritories",
+        json!(true),
+        "metadata_invalid",
+    );
+    with("/contentRights", json!("UNKNOWN"), "metadata_invalid");
+    with("/iapReviews/0/iapId", json!("IAP2"), "iap_unpinned");
+    with(
+        "/iapReviews/0/screenshot/sha256",
+        json!("0".repeat(64)),
+        "metadata_invalid",
+    );
+    with(
+        "/iapReviews/0/screenshot/file",
+        json!("../plus.png"),
+        "metadata_invalid",
+    );
+    let mut unknown = valid.clone();
+    unknown["ageRating"]["ageRatingOverride"] = json!("NONE");
+    cases.push((unknown, "metadata_invalid"));
+    let mut missing = valid.clone();
+    missing["ageRating"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lootBox");
+    cases.push((missing, "metadata_invalid"));
+    let mut extra = valid.clone();
+    extra["publish"] = json!(true);
+    cases.push((extra, "metadata_invalid"));
+    for (document, code) in &cases {
+        assert_eq!(collect(document), Err(*code), "{document}");
+    }
+    fs::remove_file(&path).unwrap();
+    let mut r = ResultFields::default();
+    assert!(
+        input::collect(&p, deadline(), None, &mut r)
+            .unwrap()
+            .submission
+            .is_none(),
+        "SUBMISSION.json is optional"
+    );
+}
+
+/// The owner's Apple web session for App Privacy; `adds` are tuples ASC still lacks.
+#[derive(Default)]
+struct FakePrivacy {
+    adds: Vec<Value>,
+    deletes: Vec<Value>,
+    published: bool,
+    lose_apply: bool,
+    staged: Vec<u8>,
+    calls: Vec<&'static str>,
+}
+
+const STAGED: &str = "/private/tmp/fixture/app-privacy.json";
+
+impl PrivacyWeb for FakePrivacy {
+    fn read(&mut self, args: &[&str]) -> Outcome<Value> {
+        match args {
+            [
+                "web",
+                "privacy",
+                "pull",
+                "--app",
+                "123",
+                "--public-provider-id",
+                "EXAMPLETEAM",
+                "--output",
+                "json",
+            ] => {
+                self.calls.push("pull");
+                Ok(json!({"appId":"123", "unrepresentableCount":0,
+                    "publishState":{"published":self.published, "publishedKnown":true},
+                    "declaration":{"schemaVersion":1, "dataUsages":[]}}))
+            }
+            [
+                "web",
+                "privacy",
+                "plan",
+                "--app",
+                "123",
+                "--file",
+                STAGED,
+                "--public-provider-id",
+                "EXAMPLETEAM",
+                "--output",
+                "json",
+            ] => {
+                self.calls.push("plan");
+                Ok(json!({"appId":"123", "adds":self.adds, "deletes":self.deletes}))
+            }
+            other => panic!("Unexpected App Privacy read {other:?}"),
+        }
+    }
+
+    fn write(&mut self, args: &[&str]) -> Outcome<Value> {
+        match args {
+            [
+                "web",
+                "privacy",
+                "apply",
+                "--app",
+                "123",
+                "--file",
+                STAGED,
+                "--public-provider-id",
+                "EXAMPLETEAM",
+                "--output",
+                "json",
+            ] => {
+                self.calls.push("apply");
+                if !self.lose_apply {
+                    self.adds.clear();
+                }
+                Err(Failed::new("timeout", "Lost write response"))
+            }
+            [
+                "web",
+                "privacy",
+                "publish",
+                "--app",
+                "123",
+                "--confirm",
+                "--public-provider-id",
+                "EXAMPLETEAM",
+                "--output",
+                "json",
+            ] => {
+                self.calls.push("publish");
+                self.published = true;
+                Ok(json!({"published":true}))
+            }
+            other => panic!("Unexpected App Privacy write {other:?}"),
+        }
+    }
+
+    fn stage(&mut self, bytes: &[u8]) -> Outcome<String> {
+        self.staged = bytes.to_vec();
+        Ok(STAGED.into())
+    }
+}
+
+#[test]
+fn app_privacy_publishes_once_and_refuses_deletes() {
+    let declaration =
+        br#"{"schemaVersion":1,"dataUsages":[{"category":"EMAIL_ADDRESS","purposes":["APP_FUNCTIONALITY"],"dataProtections":["DATA_LINKED_TO_YOU"]}]}"#;
+    let tuple = json!({"category":"EMAIL_ADDRESS","purpose":"APP_FUNCTIONALITY","dataProtection":"DATA_LINKED_TO_YOU"});
+    let target = target();
+    let input = input::Inputs {
+        privacy: Some(declaration.to_vec()),
+        ..Default::default()
+    };
+    let run = |web: &mut FakePrivacy| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = plan::host().unwrap();
+        host.home = tmp.path().canonicalize().unwrap();
+        let root = host.home.join("app");
+        fs::create_dir(&root).unwrap();
+        let change = remote::privacy::discover(web, &target, declaration)
+            .unwrap()
+            .unwrap();
+        let args = change.args().to_vec();
+        let fields = serde_json::to_value(&change).unwrap()["fields"].clone();
+        web.calls.clear();
+        let session = remote::Session {
+            host: &host,
+            root: &root,
+            target: &target,
+            input: &input,
+            deadline: deadline(),
+        };
+        let mut result = ResultFields {
+            changes: vec![change],
+            ..Default::default()
+        };
+        let outcome = session
+            .reconcile(&mut Asc(Store::default()), "V1", &mut result, Some(web))
+            .map_err(|e| e.code);
+        (args, fields, outcome, result.verified)
+    };
+    let mut web = FakePrivacy {
+        adds: vec![tuple.clone()],
+        ..Default::default()
+    };
+    let (args, fields, outcome, verified) = run(&mut web);
+    assert_eq!(args, ["apply"]);
+    assert_eq!(fields, json!(["dataUsages", "published"]));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(verified[remote::privacy::SELECTOR], ["123"]);
+    assert_eq!(
+        web.calls,
+        ["pull", "plan", "apply", "pull", "publish", "pull", "plan"],
+        "one write each, then one read-back"
+    );
+    assert_eq!(web.staged, declaration);
+    assert!(
+        remote::privacy::discover(&mut web, &target, declaration)
+            .unwrap()
+            .is_none()
+    );
+    let mut lost = FakePrivacy {
+        adds: vec![tuple.clone()],
+        lose_apply: true,
+        ..Default::default()
+    };
+    let (_, _, outcome, _) = run(&mut lost);
+    assert_eq!(outcome, Err("mutation_unresolved"));
+    assert_eq!(
+        lost.calls.iter().filter(|c| **c == "apply").count(),
+        1,
+        "a lost apply is never replayed"
+    );
+    let mut deletes = FakePrivacy {
+        deletes: vec![tuple],
+        published: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        remote::privacy::discover(&mut deletes, &target, declaration)
+            .err()
+            .unwrap()
+            .code,
+        "app_privacy_deletes"
+    );
+    let mut unpublished = FakePrivacy::default();
+    let change = remote::privacy::discover(&mut unpublished, &target, declaration)
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.args(), ["publish"]);
 }
 
 struct DraftTransport {
@@ -557,7 +1240,7 @@ fn draft_selector_is_separate_from_storefront_changes() {
     };
     assert_eq!(
         session
-            .reconcile(&mut transport, &plan.version, &mut result)
+            .reconcile(&mut transport, &plan.version, &mut result, None)
             .unwrap_err()
             .code,
         "metadata_replan"

@@ -3,12 +3,16 @@ use crate::{
     build_report::{BuildReport, Evidence},
     config::{self, TestKind, TestSelection},
     operation::{self, Common, Failed, Outcome, Report, Role},
+    record,
     run::{self, inputs},
     runtime::{self, Runtime},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -16,6 +20,8 @@ const EVIDENCE: &str = "Xcode did not produce complete test evidence for the sel
 const MAX_CASES: usize = 200;
 const MAX_FAILURES: usize = 40;
 const MAX_SELECTORS: usize = 32;
+const MAX_FAILURE_FILES: usize = 8;
+const MANIFEST_LIMIT: usize = 1024 * 1024;
 
 #[path = "testing/affected.rs"]
 mod affected;
@@ -46,6 +52,32 @@ pub(crate) struct ResultFields {
     build_reuse: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build_reuse_detail: Option<String>,
+    /// `exported`, `none`, or the export error code when a run had failures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachments_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video: Option<record::Video>,
+}
+
+// xcresulttool 0.5.0 `export attachments --schema`. The JSON inside a QA
+// attachment is a Biner contract, not an Apple assertion format.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttachmentManifest {
+    pub test_identifier: String,
+    #[serde(rename = "testIdentifierURL")]
+    pub test_identifier_url: Option<String>,
+    pub attachments: Vec<ManifestAttachment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManifestAttachment {
+    pub exported_file_name: String,
+    pub suggested_human_readable_name: String,
+    pub is_associated_with_failure: bool,
+    pub configuration_name: String,
+    pub device_id: String,
 }
 
 /// Proves that the test products in the cache slot were built from the current inputs.
@@ -137,6 +169,7 @@ pub(crate) enum Selection<'a> {
         kind: TestKind,
         only: &'a [String],
         env: &'a [TestEnv],
+        record: bool,
     },
     Batch {
         ids: &'a [&'a str],
@@ -262,6 +295,17 @@ struct TestFailure {
     message: String,
     source: Option<Source>,
     attachments: Vec<String>,
+    #[serde(skip)]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachment_files: Vec<AttachmentFile>,
+}
+
+/// One exported failure attachment, such as a screenshot or UI hierarchy.
+#[derive(Serialize)]
+struct AttachmentFile {
+    name: String,
+    path: String,
 }
 
 pub(crate) fn run(
@@ -271,6 +315,7 @@ pub(crate) fn run(
     only: &[String],
     affected: bool,
     env: &[TestEnv],
+    record: bool,
 ) -> u8 {
     Report::<ResultFields>::perform("test", &common, |report, deadline| {
         report.result.simulator_role = role;
@@ -295,7 +340,12 @@ pub(crate) fn run(
                 &rt,
                 &cache,
                 &plan,
-                Selection::Standard { kind, only, env },
+                Selection::Standard {
+                    kind,
+                    only,
+                    env,
+                    record,
+                },
                 report,
             )
         }
@@ -310,14 +360,17 @@ pub(crate) fn execute(
     report: &mut Report<ResultFields>,
 ) -> Outcome {
     let mut env: &[TestEnv] = &[];
+    let mut record = false;
     let (targets, only, filter_targets, batch) = match selection {
         Selection::Standard {
             kind,
             only,
             env: extra,
+            record: recorded,
         } => {
             report.result.test_env = checked_env(extra)?;
             env = extra;
+            record = recorded;
             (
                 selected_targets(plan, kind, only)?,
                 only,
@@ -404,6 +457,11 @@ pub(crate) fn execute(
             report,
         )
     };
+    let recorder = if record {
+        Some(record::Recorder::start(rt)?)
+    } else {
+        None
+    };
     let (mut native, mut result_path, mut has_results) = attempt(
         if warm {
             "test-without-building"
@@ -418,6 +476,16 @@ pub(crate) fn execute(
         (native, result_path, has_results) = attempt("test", report)?;
     } else if warm {
         report.result.build_reuse = Some("reused_current");
+    }
+    let mut video_error = None;
+    if let Some(recorder) = recorder {
+        match recorder.finish(rt) {
+            Ok((path, video)) => {
+                report.artifact("device_video", &path);
+                report.result.video = Some(video);
+            }
+            Err(e) => video_error = Some(e),
+        }
     }
     if let Some(code) = native.failure {
         return Err((code, "Native testing did not complete safely.".into()).into());
@@ -467,6 +535,21 @@ pub(crate) fn execute(
             crate::profile::cache(report.result.build_reuse == Some("reused_current"));
         }
         verified?;
+        if batch.is_none() && report.result.counts.is_some_and(|c| c.failed > 0) {
+            let dir = result_path.with_file_name("failure-attachments");
+            report.result.attachments_status = Some(
+                match export_failure_attachments(rt, &result_path, &dir, &mut report.result) {
+                    Ok(status) => {
+                        if status == "exported" {
+                            report.artifact("failure_attachments", &dir);
+                        }
+                        status
+                    }
+                    Err(e) if run::interrupted(&e) => return Err(e),
+                    Err(e) => e.code,
+                },
+            );
+        }
     } else if native.status.is_some_and(|status| status.success()) {
         return Err(evidence_error());
     }
@@ -484,8 +567,94 @@ pub(crate) fn execute(
             "No passing test was observed. Skipped or expected-failure-only runs do not verify the suite.",
         ));
     }
+    if let Some(e) = video_error {
+        return Err(e);
+    }
     report.stage = "tests_verified";
     Ok(())
+}
+
+fn attachments_unavailable() -> Failed {
+    Failed::new(
+        "attachments_unavailable",
+        "xcresulttool could not export the failure attachments; inspect the private result bundle.",
+    )
+}
+
+/// Exports only failure-associated attachments into a private sibling of the result bundle and
+/// maps them to reported failures by their exact test URL.
+fn export_failure_attachments(
+    rt: &Runtime<'_>,
+    result: &Path,
+    dir: &Path,
+    fields: &mut ResultFields,
+) -> Outcome<&'static str> {
+    build::directory(dir, 0o077)?;
+    let mut command = rt.tool("xcresulttool");
+    command
+        .args([
+            "export",
+            "attachments",
+            "--schema-version",
+            "0.5.0",
+            "--only-failures",
+            "--path",
+        ])
+        .arg(result)
+        .arg("--output-path")
+        .arg(dir);
+    let output = operation::capture(command, rt.deadline, 64 * 1024)?;
+    if !output.status.success() || output.truncated {
+        return Err(attachments_unavailable());
+    }
+    let manifest = dir.join("manifest.json");
+    operation::owned_path(dir, &manifest, false).map_err(|_| attachments_unavailable())?;
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&manifest)?
+        .take(MANIFEST_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MANIFEST_LIMIT {
+        return Err(attachments_unavailable());
+    }
+    let rows = serde_json::from_slice::<Vec<AttachmentManifest>>(&bytes)
+        .map_err(|_| attachments_unavailable())?;
+    let mut truncated = false;
+    let mut exported = false;
+    for failure in &mut fields.failures {
+        let Some(url) = failure.url.as_deref() else {
+            continue;
+        };
+        let mut matching = rows
+            .iter()
+            .filter(|row| row.test_identifier_url.as_deref() == Some(url));
+        let (Some(row), None) = (matching.next(), matching.next()) else {
+            continue;
+        };
+        for attachment in row
+            .attachments
+            .iter()
+            .filter(|a| a.is_associated_with_failure)
+            .take(MAX_FAILURE_FILES)
+        {
+            let name = &attachment.exported_file_name;
+            if !run::single_component(name) {
+                continue;
+            }
+            let file = dir.join(name);
+            if operation::owned_path(dir, &file, false).is_err() {
+                continue;
+            }
+            failure.attachment_files.push(AttachmentFile {
+                name: rt.clean(&attachment.suggested_human_readable_name, &mut truncated),
+                path: build::path_text(&file),
+            });
+            exported = true;
+        }
+    }
+    Ok(if exported { "exported" } else { "none" })
 }
 
 struct NativeSelection<'a> {
@@ -828,6 +997,8 @@ fn verify_results(
                 message: (walk.clean)(&issue.failure_text),
                 source: None,
                 attachments: Vec::new(),
+                url: None,
+                attachment_files: Vec::new(),
             });
         }
     }
@@ -965,6 +1136,8 @@ impl<F: FnMut(&str) -> String> TestWalk<'_, '_, F> {
                         message,
                         source,
                         attachments,
+                        url: node.node_identifier_url.clone(),
+                        attachment_files: Vec::new(),
                     });
                 }
             }

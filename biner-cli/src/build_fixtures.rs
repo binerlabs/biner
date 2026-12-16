@@ -475,6 +475,7 @@ esac"#,
             kind: TestKind::Unit,
             only,
             env: &env,
+            record: false,
         };
         testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report).unwrap();
         assert_eq!(
@@ -502,6 +503,123 @@ esac"#,
     assert_eq!(before, 4);
     assert_eq!(f.spawns() - before, 1);
     eprintln!("Isolated replay: {before} individual native runs vs 1 grouped, identical cases");
+}
+
+#[test]
+fn test_failure_attachments_are_exported_and_mapped_by_test_url() {
+    use crate::{
+        config::{TestKind, TestSelection},
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        testing::{self, Selection},
+    };
+    if !isolated_runtime_fixture("test_failure_attachments_are_exported_and_mapped_by_test_url") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let host = f.host();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    f.native(
+        r#"/bin/mkdir "${18}"
+exit 65"#,
+    );
+    let url = "test://fixture/Unit/Data/testSave";
+    let manifest = json!([{
+        "testIdentifier": "Data/testSave()",
+        "testIdentifierURL": url,
+        "attachments": [
+            {"exportedFileName": "shot.png", "suggestedHumanReadableName": "Screenshot",
+             "isAssociatedWithFailure": true, "configurationName": "Default", "deviceId": PRIMARY},
+            {"exportedFileName": "../escape.png", "suggestedHumanReadableName": "Escape",
+             "isAssociatedWithFailure": true, "configurationName": "Default", "deviceId": PRIMARY},
+            {"exportedFileName": "log.txt", "suggestedHumanReadableName": "Log",
+             "isAssociatedWithFailure": false, "configurationName": "Default", "deviceId": PRIMARY}
+        ]
+    }]);
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ xcresulttool:get) /bin/cat {base}/"$4" ;;
+ xcresulttool:export) [ "$3" = attachments ] && [ "$6" = --only-failures ] && [ "$7" = --path ] && [ "$9" = --output-path ] || exit 91
+  printf png > "${{10}}/shot.png"
+  printf log > "${{10}}/log.txt"
+  printf '%s' {manifest} > "${{10}}/manifest.json" ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            base = shell_path(&f.base),
+            manifest = shell_quote(&manifest.to_string()),
+        ),
+    );
+    let device = json!({"deviceId": PRIMARY});
+    let summary = json!({
+        "result":"Failed","totalTestCount":1,"passedTests":0,"failedTests":1,"skippedTests":0,"expectedFailures":0,
+        "devicesAndConfigurations":[{"device":device}],
+        "testFailures":[{"targetName":"Unit","testIdentifierString":"Data/testSave()","failureText":"XCTAssertTrue failed"}]
+    });
+    let tree = json!({"devices":[device],"testNodes":[{"name":"Unit","nodeType":"Unit test bundle","children":[
+        {"nodeType":"Test Case","name":"testSave","nodeIdentifier":"Data/testSave()","nodeIdentifierURL":url,"result":"Failed",
+         "children":[{"nodeType":"Failure Message","name":"XCTAssertTrue failed"}]}
+    ]}]});
+    write(&f.base.join("summary"), summary.to_string());
+    write(&f.base.join("tests"), tree.to_string());
+    let plan = TestSelection {
+        targets: [("Unit".into(), TestKind::Unit)].into(),
+        plan: None,
+    };
+    let mut report = Report::new("test");
+    let rt = Runtime::resolve(
+        &host,
+        Some(&f.root),
+        Role::Primary,
+        true,
+        &mut report,
+        Deadline(Instant::now() + Duration::from_secs(15)),
+    )
+    .unwrap();
+    let selection = Selection::Standard {
+        kind: TestKind::Unit,
+        only: &[],
+        env: &[],
+        record: false,
+    };
+    let result = testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report);
+    assert_eq!(result.map_err(|e| e.code), Err("tests_failed"));
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(
+        report["result"]["attachments_status"], "exported",
+        "{report}"
+    );
+    let failure = &report["result"]["failures"][0];
+    assert_eq!(failure["identifier"], "Unit/Data/testSave()");
+    let files = failure["attachment_files"].as_array().unwrap();
+    assert_eq!(
+        files.len(),
+        1,
+        "only safe failure-associated files: {files:?}"
+    );
+    assert_eq!(files[0]["name"], "Screenshot");
+    let shot = Path::new(files[0]["path"].as_str().unwrap());
+    assert_eq!(fs::read(shot).unwrap(), b"png");
+    assert!(!report.to_string().contains(url), "test URLs stay private");
+    let dir = shot.parent().unwrap();
+    assert_eq!(
+        fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(
+        report["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "failure_attachments" && a["path"] == dir.to_str().unwrap())
+    );
 }
 
 #[test]
@@ -573,6 +691,7 @@ esac"#,
             kind: TestKind::Unit,
             only: &[],
             env: &[],
+            record: false,
         };
         testing::execute(&rt, &cache, &plan, selection, &mut report).unwrap();
         let action = fs::read_to_string(f.base.join("argv"))
@@ -776,7 +895,7 @@ exit 0"#,
             Deadline(Instant::now() + Duration::from_secs(30)),
         )
         .unwrap();
-        let result = ui::execute(&rt, &idb, actions, false, 10, &mut report);
+        let result = ui::execute(&rt, &idb, actions, false, 10, false, &mut report);
         let pid: i32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
         assert_ne!(
             unsafe { libc::kill(pid, 0) },
@@ -912,6 +1031,226 @@ esac"#,
     assert!(!report.to_string().contains("myapp://x"));
     write(&wrong, "");
     assert_eq!(invoke().0, Err("sim_read_back_mismatch"));
+}
+
+#[test]
+fn sim_reduce_motion_writes_and_reads_back_the_accessibility_default() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        sim::{self, Settings, Toggle},
+    };
+    if !isolated_runtime_fixture(
+        "sim_reduce_motion_writes_and_reads_back_the_accessibility_default",
+    ) {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let log = f.base.join("simctl");
+    let state = f.base.join("reduce-motion");
+    let wrong = f.base.join("report-off");
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:spawn) printf '%s\n' "$*" >> {log}
+  [ "$3" = {PRIMARY} ] && [ "$4" = defaults ] && [ "$6" = com.apple.Accessibility ] && [ "$7" = ReduceMotionEnabled ] || exit 91
+  if [ "$5" = write ]; then
+    [ "$8" = -bool ] || exit 91
+    if [ "$9" = true ]; then printf 1 > {state}; else printf 0 > {state}; fi
+  elif [ -f {wrong} ]; then printf '0\n'
+  else /bin/cat {state}; printf '\n'; fi ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            log = shell_path(&log),
+            state = shell_path(&state),
+            wrong = shell_path(&wrong),
+        ),
+    );
+    let host = f.host();
+    let invoke = |toggle| {
+        let settings = Settings {
+            reduce_motion: Some(toggle),
+            ..Settings::default()
+        };
+        let mut report = Report::new("sim");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(15)),
+        )
+        .unwrap();
+        let result = sim::execute(&rt, &settings, &mut report).map_err(|e| e.code);
+        (result, serde_json::to_value(report).unwrap())
+    };
+    let (result, report) = invoke(Toggle::Enabled);
+    result.unwrap();
+    let calls: Vec<_> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            format!(
+                "simctl spawn {PRIMARY} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true"
+            ),
+            format!(
+                "simctl spawn {PRIMARY} defaults read com.apple.Accessibility ReduceMotionEnabled"
+            ),
+        ]
+    );
+    assert_eq!(
+        report["result"]["applied"],
+        json!([{"setting": "reduce-motion", "value": "enabled", "read_back": "verified"}])
+    );
+    let (result, report) = invoke(Toggle::Disabled);
+    result.unwrap();
+    assert_eq!(report["result"]["applied"][0]["value"], "disabled");
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .any(|line| line.ends_with("ReduceMotionEnabled -bool false"))
+    );
+    write(&wrong, "");
+    assert_eq!(invoke(Toggle::Enabled).0, Err("sim_read_back_mismatch"));
+}
+
+#[test]
+fn ui_record_wraps_actions_in_a_finalized_private_video() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        ui::{self, Idb, UiAction},
+    };
+    if !isolated_runtime_fixture("ui_record_wraps_actions_in_a_finalized_private_video") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let recorder_pid = f.base.join("recorder-pid");
+    let silent = f.base.join("silent");
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:io) [ "$3" = {PRIMARY} ] && [ "$4" = recordVideo ] && [ "$5" = --codec=h264 ] || exit 91
+  printf '%s' "$$" > {pid}
+  if [ -f {silent} ]; then /bin/sleep 0.1; exit 1; fi
+  out="$6"
+  trap 'printf "\000\000\000\030ftypmp42" > "$out"; printf "isom-padding" >> "$out"; exit 0' INT
+  printf 'Recording started\n' >&2
+  while :; do /bin/sleep 0.05; done ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            pid = shell_path(&recorder_pid),
+            silent = shell_path(&silent),
+        ),
+    );
+    let companion = f.base.join("idb_companion");
+    let client = f.base.join("idb");
+    script(
+        &companion,
+        &format!(
+            r#"[ "$1" = --udid ] && [ "$2" = {PRIMARY} ] && [ "$3" = --grpc-domain-sock ] || exit 91
+exec /usr/bin/nc -lU "$4""#
+        ),
+    );
+    script(&client, "exit 91");
+    let idb = Idb { client, companion };
+    let host = f.host();
+    let invoke = || {
+        let mut report = Report::new("ui");
+        let rt = Runtime::resolve(
+            &host,
+            Some(&f.root),
+            Role::Primary,
+            true,
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(30)),
+        )
+        .unwrap();
+        let result = ui::execute(
+            &rt,
+            &idb,
+            &[UiAction::Pause(30)],
+            false,
+            10,
+            true,
+            &mut report,
+        );
+        let group: i32 = fs::read_to_string(&recorder_pid).unwrap().parse().unwrap();
+        assert_ne!(
+            unsafe { libc::kill(-group, 0) },
+            0,
+            "the recorder group is gone when the call returns"
+        );
+        (
+            result.map_err(|e| e.code),
+            serde_json::to_value(report).unwrap(),
+        )
+    };
+    let (result, report) = invoke();
+    assert_eq!(result, Ok(()), "{report}");
+    let video = &report["result"]["video"];
+    let path = Path::new(video["path"].as_str().unwrap());
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert_eq!(video["bytes"], bytes.len());
+    assert!(video["duration_ms"].as_u64().unwrap() >= 30, "{video}");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(path.starts_with(&f.home));
+    assert!(
+        report["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "device_video" && a["path"] == video["path"])
+    );
+    assert_eq!(report["result"]["actions"][0]["status"], "done");
+    assert_eq!(report["stage"], "ui_done");
+    let videos = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("video-")
+            })
+            .count()
+    };
+    let cache = path.parent().unwrap().parent().unwrap().to_owned();
+    assert_eq!(videos(&cache), 1);
+    write(&silent, "");
+    let (result, report) = invoke();
+    assert_eq!(result, Err("recording_failed"), "{report}");
+    assert!(report["result"].get("video").is_none());
+    assert_eq!(
+        videos(&cache),
+        1,
+        "a failed recording leaves no staging directory"
+    );
 }
 
 #[test]

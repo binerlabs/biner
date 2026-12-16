@@ -1976,6 +1976,29 @@ fn portal_association(
     Ok(checks)
 }
 
+/// App Privacy declarations through the owner's existing Apple web session; never logs in.
+pub(crate) struct AppPrivacy(super::session::Session);
+
+impl AppPrivacy {
+    pub(crate) fn open(root: &Path, d: Deadline) -> Outcome<Self> {
+        super::session::Session::apple(root, d).map(Self)
+    }
+}
+
+impl crate::metadata::PrivacyWeb for AppPrivacy {
+    fn read(&mut self, args: &[&str]) -> Outcome<Value> {
+        self.0.json(args)
+    }
+
+    fn write(&mut self, args: &[&str]) -> Outcome<Value> {
+        self.0.web_mutate(args, plan::unresolved)
+    }
+
+    fn stage(&mut self, bytes: &[u8]) -> Outcome<String> {
+        self.0.stage_privacy(bytes)
+    }
+}
+
 pub(crate) fn cloudkit_association(p: &AutomationProject, d: Deadline) -> Outcome<Discovery> {
     let (team, bundle) = scope(p)?;
     let container = cloud_container(p)?;

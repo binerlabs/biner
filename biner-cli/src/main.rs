@@ -25,6 +25,7 @@ mod process;
 mod profile;
 mod providers;
 mod qa;
+mod record;
 mod release;
 mod release_asc;
 mod report;
@@ -122,7 +123,7 @@ enum Action {
     Clean(clean::Args),
     /// Drive the app UI on the active pinned simulator through trusted idb: tap, type, swipe, wait and describe.
     Ui(ui::Args),
-    /// Set appearance, Dynamic Type, contrast, permissions, status bar, location or open a URL on the active pinned simulator.
+    /// Set appearance, Dynamic Type, contrast, Reduce Motion, permissions, status bar, location or open a URL on the active pinned simulator.
     Sim(sim::Args),
     /// Check this Mac and optionally a native iOS project.
     Doctor {
@@ -225,6 +226,9 @@ enum Action {
         /// Only names are reported. BINER_ names are reserved for biner qa.
         #[arg(long, value_name = "NAME=VALUE", value_parser = testing::parse_test_env)]
         test_env: Vec<testing::TestEnv>,
+        /// Record the simulator screen during the test run as a private H.264 video (result.video).
+        #[arg(long, conflicts_with = "affected")]
+        record: bool,
     },
     /// Build, install and launch the intended iOS app on a pinned simulator.
     /// No separate build needed. JSON result.build records compilation even if launch fails.
@@ -366,7 +370,8 @@ fn main() -> ExitCode {
             simulator,
             affected,
             test_env,
-        } => testing::run(common, simulator, kind, &only, affected, &test_env),
+            record,
+        } => testing::run(common, simulator, kind, &only, affected, &test_env, record),
         Action::Doctor {
             json,
             auth,
