@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.25 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.26 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
@@ -11,6 +11,7 @@ Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim 
 **Sebelum:**
 
 - **OpenASO, jika MCP belum aktif:** OpenASO → **Settings → MCP Server** → aktifkan **Enable MCP server**. Biarkan OpenASO tetap terbuka saat dipakai.
+- **Apple Ads, opsional dan hanya jika OMP meminta:** berlaku kalau studio sudah punya akun Apple Ads dengan app yang sudah live. Chrome → login ke [ads.apple.com](https://ads.apple.com/) (Advanced) → balas OMP "Apple Ads aktif". OMP hanya membaca popularity dan suggested bid keyword; tidak menyimpan, membuat, atau mengaktifkan campaign. Tanpa akun, lewati; OMP menandai keyword `ASA_UNVERIFIED`.
 
 **Sesudah:** -
 
