@@ -137,6 +137,7 @@ pub(crate) fn run(
             only: &[],
             env: &[],
             record: false,
+            attachments: false,
         },
     };
     execute(rt, cache, plan, selection, report)?;

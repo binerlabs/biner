@@ -21,6 +21,7 @@ const MAX_CASES: usize = 200;
 const MAX_FAILURES: usize = 40;
 const MAX_SELECTORS: usize = 32;
 const MAX_FAILURE_FILES: usize = 8;
+const MAX_ATTACHMENTS: usize = 200;
 const MANIFEST_LIMIT: usize = 1024 * 1024;
 
 #[path = "testing/affected.rs"]
@@ -52,9 +53,11 @@ pub(crate) struct ResultFields {
     build_reuse: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build_reuse_detail: Option<String>,
-    /// `exported`, `none`, or the export error code when a run had failures.
+    /// `exported`, `none`, or the export error code when a run had failures or `--attachments` was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     attachments_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<ExportedAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     video: Option<record::Video>,
 }
@@ -170,6 +173,7 @@ pub(crate) enum Selection<'a> {
         only: &'a [String],
         env: &'a [TestEnv],
         record: bool,
+        attachments: bool,
     },
     Batch {
         ids: &'a [&'a str],
@@ -308,14 +312,31 @@ struct AttachmentFile {
     path: String,
 }
 
+/// One exported XCTest attachment; `preview` is a ≤960 px PNG to view (null: not a decodable PNG/JPEG).
+#[derive(Serialize)]
+struct ExportedAttachment {
+    test: String,
+    name: String,
+    path: String,
+    failure: bool,
+    preview: Option<String>,
+}
+
+/// Development-only switches for standard (non-QA) selections.
+#[derive(Clone, Copy)]
+pub(crate) struct Options<'a> {
+    pub env: &'a [TestEnv],
+    pub record: bool,
+    pub attachments: bool,
+}
+
 pub(crate) fn run(
     common: Common,
     role: Role,
     kind: TestKind,
     only: &[String],
     affected: bool,
-    env: &[TestEnv],
-    record: bool,
+    options: Options<'_>,
 ) -> u8 {
     Report::<ResultFields>::perform("test", &common, |report, deadline| {
         report.result.simulator_role = role;
@@ -343,8 +364,9 @@ pub(crate) fn run(
                 Selection::Standard {
                     kind,
                     only,
-                    env,
-                    record,
+                    env: options.env,
+                    record: options.record,
+                    attachments: options.attachments,
                 },
                 report,
             )
@@ -361,16 +383,19 @@ pub(crate) fn execute(
 ) -> Outcome {
     let mut env: &[TestEnv] = &[];
     let mut record = false;
+    let mut attachments = false;
     let (targets, only, filter_targets, batch) = match selection {
         Selection::Standard {
             kind,
             only,
             env: extra,
             record: recorded,
+            attachments: all,
         } => {
             report.result.test_env = checked_env(extra)?;
             env = extra;
             record = recorded;
+            attachments = all;
             (
                 selected_targets(plan, kind, only)?,
                 only,
@@ -535,13 +560,19 @@ pub(crate) fn execute(
             crate::profile::cache(report.result.build_reuse == Some("reused_current"));
         }
         verified?;
-        if batch.is_none() && report.result.counts.is_some_and(|c| c.failed > 0) {
-            let dir = result_path.with_file_name("failure-attachments");
+        if batch.is_none() && (attachments || report.result.counts.is_some_and(|c| c.failed > 0)) {
+            let (name, kind) = if attachments {
+                ("attachments", "test_attachments")
+            } else {
+                ("failure-attachments", "failure_attachments")
+            };
+            let dir = result_path.with_file_name(name);
             report.result.attachments_status = Some(
-                match export_failure_attachments(rt, &result_path, &dir, &mut report.result) {
-                    Ok(status) => {
+                match export_attachments(rt, &result_path, &dir, &mut report.result, attachments) {
+                    Ok((status, truncated)) => {
+                        report.diagnostics_truncated |= truncated;
                         if status == "exported" {
-                            report.artifact("failure_attachments", &dir);
+                            report.artifact(kind, &dir);
                         }
                         status
                     }
@@ -577,29 +608,29 @@ pub(crate) fn execute(
 fn attachments_unavailable() -> Failed {
     Failed::new(
         "attachments_unavailable",
-        "xcresulttool could not export the failure attachments; inspect the private result bundle.",
+        "xcresulttool could not export the test attachments; inspect the private result bundle.",
     )
 }
 
-/// Exports only failure-associated attachments into a private sibling of the result bundle and
-/// maps them to reported failures by their exact test URL.
-fn export_failure_attachments(
+/// Exports attachments into a private sibling of the result bundle and maps failure attachments
+/// to reported failures by their exact test URL. With `all`, every attachment is exported and
+/// listed in `fields.attachments` with a preview; otherwise only failure attachments are exported.
+/// Returns the status and whether the listing or its text was truncated.
+fn export_attachments(
     rt: &Runtime<'_>,
     result: &Path,
     dir: &Path,
     fields: &mut ResultFields,
-) -> Outcome<&'static str> {
+    all: bool,
+) -> Outcome<(&'static str, bool)> {
     build::directory(dir, 0o077)?;
     let mut command = rt.tool("xcresulttool");
+    command.args(["export", "attachments", "--schema-version", "0.5.0"]);
+    if !all {
+        command.arg("--only-failures");
+    }
     command
-        .args([
-            "export",
-            "attachments",
-            "--schema-version",
-            "0.5.0",
-            "--only-failures",
-            "--path",
-        ])
+        .arg("--path")
         .arg(result)
         .arg("--output-path")
         .arg(dir);
@@ -654,7 +685,42 @@ fn export_failure_attachments(
             exported = true;
         }
     }
-    Ok(if exported { "exported" } else { "none" })
+    if all {
+        'rows: for row in &rows {
+            for attachment in &row.attachments {
+                let name = &attachment.exported_file_name;
+                if !run::single_component(name) {
+                    continue;
+                }
+                let file = dir.join(name);
+                if operation::owned_path(dir, &file, false).is_err() {
+                    continue;
+                }
+                if fields.attachments.len() == MAX_ATTACHMENTS {
+                    truncated = true;
+                    break 'rows;
+                }
+                let preview = Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| {
+                        ["png", "jpg", "jpeg"]
+                            .iter()
+                            .any(|known| ext.eq_ignore_ascii_case(known))
+                    })
+                    .then(|| crate::preview::write(&file).ok().map(|p| p.path))
+                    .flatten();
+                fields.attachments.push(ExportedAttachment {
+                    test: rt.clean(&row.test_identifier, &mut truncated),
+                    name: rt.clean(&attachment.suggested_human_readable_name, &mut truncated),
+                    path: build::path_text(&file),
+                    failure: attachment.is_associated_with_failure,
+                    preview,
+                });
+            }
+        }
+        exported |= !fields.attachments.is_empty();
+    }
+    Ok((if exported { "exported" } else { "none" }, truncated))
 }
 
 struct NativeSelection<'a> {

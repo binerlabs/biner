@@ -46,6 +46,9 @@ pub(crate) struct ResultFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_reuse_detail: Option<String>,
     installation_disposition: Option<&'static str>,
+    /// `uninstalled` or `not_installed` when `--fresh` removed the app before installing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_disposition: Option<&'static str>,
     process_status: Option<&'static str>,
     installed: bool,
     pub launched: bool,
@@ -61,6 +64,8 @@ pub(crate) struct ResultFields {
 pub(crate) struct Observation {
     pub screenshot: Option<String>,
     pub screenshot_status: &'static str,
+    /// A copy whose long edge is at most 960 px (or the screenshot itself); null: view `screenshot`.
+    pub screenshot_preview: Option<String>,
     pub logs: Option<crate::logs::ResultFields>,
     pub logs_status: &'static str,
     pub accessibility: Option<Vec<crate::ui::Element>>,
@@ -83,6 +88,7 @@ pub(crate) fn run(
     launch_args: &[String],
     if_changed: bool,
     observe: bool,
+    fresh: bool,
 ) -> u8 {
     Report::perform("run", &common, |report, deadline| {
         let host = runtime::system_host()?;
@@ -100,6 +106,7 @@ pub(crate) fn run(
         let launch = Launch {
             args: launch_args,
             observe,
+            fresh,
         };
         execute(&host, project, role, mode, launch, report, deadline)
     })
@@ -111,6 +118,8 @@ pub(crate) struct Launch<'a> {
     pub args: &'a [String],
     /// Capture a screenshot, accessibility elements and logs after launch.
     pub observe: bool,
+    /// Uninstall the app before installing so it starts with an empty data container.
+    pub fresh: bool,
 }
 
 pub(crate) fn validate_launch_args(launch_args: &[String]) -> Outcome {
@@ -146,7 +155,7 @@ pub(crate) fn execute(
     rt.preflight()?;
     let cache = rt.cache()?;
     let started = operation::now();
-    launch_mode(&rt, &cache, mode, launch.args, report)?;
+    launch_mode(&rt, &cache, mode, launch.args, launch.fresh, report)?;
     if launch.observe {
         self::observe(&rt, started, report)?;
     }
@@ -162,6 +171,7 @@ fn observe(rt: &Runtime<'_>, started: u64, report: &mut Report<ResultFields>) ->
             report.artifact("device_screenshot", &path);
             observation.screenshot = Some(build::path_text(&path));
             observation.screenshot_status = "captured";
+            observation.screenshot_preview = crate::preview::write(&path).ok().map(|p| p.path);
         }
         Err(e) if interrupted(&e) => return Err(e),
         Err(e) => observation.screenshot_status = e.code,
@@ -214,7 +224,7 @@ pub(crate) fn launch(
     report: &mut Report<ResultFields>,
 ) -> Outcome<Product> {
     let mode = if no_build { Mode::NoBuild } else { Mode::Build };
-    launch_mode(rt, cache, mode, launch_args, report)
+    launch_mode(rt, cache, mode, launch_args, false, report)
 }
 
 pub(crate) fn watch_launch(
@@ -232,6 +242,7 @@ pub(crate) fn watch_launch(
             already_active: true,
         },
         launch_args,
+        false,
         report,
     )
     .map(|_| ())
@@ -290,6 +301,7 @@ fn launch_mode(
     cache: &Cache,
     mode: Mode<'_>,
     launch_args: &[String],
+    fresh: bool,
     report: &mut Report<ResultFields>,
 ) -> Outcome<Product> {
     let bundle = rt.bundle_id()?;
@@ -328,6 +340,10 @@ fn launch_mode(
     if !matches!(mode, Mode::IfChanged { .. }) {
         report.stage = "simulator_ready";
         rt.ready()?;
+    }
+    if fresh {
+        report.stage = "uninstall";
+        report.result.fresh_disposition = Some(uninstall(rt, bundle)?);
     }
     report.stage = "install";
     let install_phase = crate::profile::phase("simulator_install");
@@ -377,6 +393,27 @@ fn launch_mode(
         path: verified.app,
         sha256: verified.product_sha256,
     })
+}
+
+/// Removes the app and its data container from the pinned simulator, verified by simctl.
+fn uninstall(rt: &Runtime<'_>, bundle: &str) -> Outcome<&'static str> {
+    let installed = || -> Outcome<bool> {
+        Ok(rt
+            .sim(&["get_app_container", rt.pin(), bundle, "app"], 16 * 1024)?
+            .status
+            .success())
+    };
+    if !installed()? {
+        return Ok("not_installed");
+    }
+    rt.sim_success(&["uninstall", rt.pin(), bundle], "uninstall_failed")?;
+    if installed()? {
+        return Err(Failed::new(
+            "uninstall_unverified",
+            "simctl still reports the app as installed after uninstall.",
+        ));
+    }
+    Ok("uninstalled")
 }
 
 fn development_product(

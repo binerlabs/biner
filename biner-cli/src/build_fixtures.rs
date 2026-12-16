@@ -129,6 +129,7 @@ esac"#,
             crate::run::Launch {
                 args,
                 observe: false,
+                fresh: false,
             },
             &mut report,
             Deadline(Instant::now() + Duration::from_secs(15)),
@@ -476,6 +477,7 @@ esac"#,
             only,
             env: &env,
             record: false,
+            attachments: false,
         };
         testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report).unwrap();
         assert_eq!(
@@ -588,6 +590,7 @@ esac"#,
         only: &[],
         env: &[],
         record: false,
+        attachments: false,
     };
     let result = testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report);
     assert_eq!(result.map_err(|e| e.code), Err("tests_failed"));
@@ -620,6 +623,126 @@ esac"#,
             .iter()
             .any(|a| a["kind"] == "failure_attachments" && a["path"] == dir.to_str().unwrap())
     );
+}
+
+#[test]
+fn test_attachments_exports_all_with_previews() {
+    use crate::{
+        config::{TestKind, TestSelection},
+        operation::{Deadline, Report, Role},
+        runtime::Runtime,
+        testing::{self, Selection},
+    };
+    if !isolated_runtime_fixture("test_attachments_exports_all_with_previews") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let host = f.host();
+    let active = inventory(
+        vec![device(PRIMARY, "Booted")],
+        vec![runtime("27.0", "arm64")],
+    );
+    f.native(r#"/bin/mkdir "${18}""#);
+    let board = f.base.join("board.png");
+    image::RgbImage::new(2000, 1000).save(&board).unwrap();
+    let url = "test://fixture/Unit/Data/testSave";
+    let manifest = json!([{
+        "testIdentifier": "Data/testSave()",
+        "testIdentifierURL": url,
+        "attachments": [
+            {"exportedFileName": "board.png", "suggestedHumanReadableName": "Board",
+             "isAssociatedWithFailure": false, "configurationName": "Default", "deviceId": PRIMARY},
+            {"exportedFileName": "log.txt", "suggestedHumanReadableName": "Log",
+             "isAssociatedWithFailure": false, "configurationName": "Default", "deviceId": PRIMARY},
+            {"exportedFileName": "../escape.png", "suggestedHumanReadableName": "Escape",
+             "isAssociatedWithFailure": false, "configurationName": "Default", "deviceId": PRIMARY}
+        ]
+    }]);
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ xcresulttool:get) /bin/cat {base}/"$4" ;;
+ xcresulttool:export) [ "$3" = attachments ] && [ "$6" = --path ] && [ "$8" = --output-path ] || exit 91
+  /bin/cp {board} "$9/board.png"
+  printf log > "$9/log.txt"
+  printf '%s' {manifest} > "$9/manifest.json" ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            base = shell_path(&f.base),
+            board = shell_path(&board),
+            manifest = shell_quote(&manifest.to_string()),
+        ),
+    );
+    let device = json!({"deviceId": PRIMARY});
+    let summary = json!({
+        "result":"Passed","totalTestCount":1,"passedTests":1,"failedTests":0,"skippedTests":0,"expectedFailures":0,
+        "devicesAndConfigurations":[{"device":device}],"testFailures":[]
+    });
+    let tree = json!({"devices":[device],"testNodes":[{"name":"Unit","nodeType":"Unit test bundle","children":[
+        {"nodeType":"Test Case","name":"testSave","nodeIdentifier":"Data/testSave()","nodeIdentifierURL":url,"result":"Passed"}
+    ]}]});
+    write(&f.base.join("summary"), summary.to_string());
+    write(&f.base.join("tests"), tree.to_string());
+    let plan = TestSelection {
+        targets: [("Unit".into(), TestKind::Unit)].into(),
+        plan: None,
+    };
+    let mut report = Report::new("test");
+    let rt = Runtime::resolve(
+        &host,
+        Some(&f.root),
+        Role::Primary,
+        true,
+        &mut report,
+        Deadline(Instant::now() + Duration::from_secs(15)),
+    )
+    .unwrap();
+    let selection = Selection::Standard {
+        kind: TestKind::Unit,
+        only: &[],
+        env: &[],
+        record: false,
+        attachments: true,
+    };
+    testing::execute(&rt, &rt.cache().unwrap(), &plan, selection, &mut report).unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(
+        report["result"]["attachments_status"], "exported",
+        "{report}"
+    );
+    let attachments = report["result"]["attachments"].as_array().unwrap();
+    assert_eq!(
+        attachments.len(),
+        2,
+        "only safe exported files: {attachments:?}"
+    );
+    let board = &attachments[0];
+    assert_eq!(board["name"], "Board");
+    assert_eq!(board["test"], "Data/testSave()");
+    assert_eq!(board["failure"], false);
+    let preview = board["preview"].as_str().unwrap();
+    assert!(preview.ends_with(".preview.png"), "{preview}");
+    let decoded = image::open(preview).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (960, 480));
+    assert_eq!(attachments[1]["name"], "Log");
+    assert!(attachments[1]["preview"].is_null());
+    let dir = Path::new(board["path"].as_str().unwrap()).parent().unwrap();
+    assert_eq!(
+        fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(
+        report["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "test_attachments" && a["path"] == dir.to_str().unwrap())
+    );
+    assert!(!report.to_string().contains(url), "test URLs stay private");
 }
 
 #[test]
@@ -692,6 +815,7 @@ esac"#,
             only: &[],
             env: &[],
             record: false,
+            attachments: false,
         };
         testing::execute(&rt, &cache, &plan, selection, &mut report).unwrap();
         let action = fs::read_to_string(f.base.join("argv"))
@@ -807,6 +931,7 @@ esac"#,
         Launch {
             args: &[],
             observe: true,
+            fresh: false,
         },
         &mut report,
         Deadline(Instant::now() + Duration::from_secs(60)),
@@ -827,6 +952,121 @@ esac"#,
             .unwrap()
             .iter()
             .any(|a| a["kind"] == "device_screenshot" && a["path"] == screenshot)
+    );
+    assert_eq!(
+        observation["screenshot_preview"], screenshot,
+        "a 64 px capture is its own preview"
+    );
+}
+
+#[test]
+fn run_fresh_uninstalls_before_install() {
+    use crate::{
+        operation::{Deadline, Report, Role},
+        run::{Launch, Mode},
+    };
+    if !isolated_runtime_fixture("run_fresh_uninstalls_before_install") {
+        return;
+    }
+    let (_tmp, f) = Fixture::new();
+    let app = f.home.join(format!(
+        "Library/Developer/CoreSimulator/Devices/{PRIMARY}/data/Containers/Bundle/Application/{PEER}/Fixture.app"
+    ));
+    f.native(&format!(
+        r#"case "${{11}}" in
+ build)
+  app="${{10}}/Build/Products/Debug-iphonesimulator/Fixture.app"
+  /bin/mkdir -p "$app"
+  printf '%s' '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.fixture.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>' > "$app/Info.plist"
+  printf executable > "$app/Fixture"
+  /bin/chmod 700 "$app/Fixture"
+  printf "Validate %s (in target '%s' from project '%s')\n" "$app" '{TARGET}' '{PROJECT}' ;;
+ *) exit 91 ;;
+esac"#
+    ));
+    let active = inventory(
+        vec![device(PRIMARY, "Booted"), device(PEER, "Shutdown")],
+        vec![runtime("27.0", "arm64")],
+    );
+    let installed = f.base.join("installed");
+    let ledger = f.base.join("sim-actions");
+    script(
+        &f.tools.join("xcrun"),
+        &format!(
+            r#"case "$1" in
+ vtool) printf ' platform IOSSIMULATOR\n'; exit 0 ;;
+ simctl) printf '%s\n' "$2" >> {ledger} ;;
+esac
+case "$1:$2" in
+ simctl:list) printf '%s' {active} ;;
+ simctl:bootstatus) [ "$3" = {PRIMARY} ] ;;
+ simctl:install) /bin/mkdir -p {app}; /bin/cp "$4/Info.plist" "$4/Fixture" {app}; /usr/bin/touch {installed} ;;
+ simctl:launch) [ "$4" = {PRIMARY} ] || exit 91; printf '%s: 4321\n' "$5" ;;
+ simctl:get_app_container) [ -f {installed} ] || exit 2; printf '%s\n' {app} ;;
+ simctl:uninstall) [ "$3" = {PRIMARY} ] && [ "$4" = com.fixture.app ] || exit 91; /bin/rm -f {installed} ;;
+ *) exit 91 ;;
+esac"#,
+            active = shell_quote(&active.to_string()),
+            app = shell_path(&app),
+            installed = shell_path(&installed),
+            ledger = shell_path(&ledger),
+        ),
+    );
+    let mut seen = 0;
+    let mut invoke = |fresh: bool| {
+        let mut report = Report::new("run");
+        crate::run::execute(
+            &f.host(),
+            Some(&f.root),
+            Role::Primary,
+            Mode::Build,
+            Launch {
+                args: &[],
+                observe: false,
+                fresh,
+            },
+            &mut report,
+            Deadline(Instant::now() + Duration::from_secs(60)),
+        )
+        .unwrap();
+        let actions: Vec<String> = fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .filter(|a| ["get_app_container", "uninstall", "install", "launch"].contains(a))
+            .map(str::to_owned)
+            .collect();
+        let new = actions[seen..].to_vec();
+        seen = actions.len();
+        let report = serde_json::to_value(report).unwrap();
+        (report["result"]["fresh_disposition"].clone(), new)
+    };
+    assert_eq!(
+        invoke(true),
+        (
+            json!("not_installed"),
+            vec![
+                "get_app_container".into(),
+                "install".into(),
+                "launch".into()
+            ]
+        )
+    );
+    assert_eq!(
+        invoke(true),
+        (
+            json!("uninstalled"),
+            vec![
+                "get_app_container".into(),
+                "uninstall".into(),
+                "get_app_container".into(),
+                "install".into(),
+                "launch".into()
+            ]
+        )
+    );
+    assert_eq!(
+        invoke(false),
+        (Value::Null, vec!["install".into(), "launch".into()])
     );
 }
 

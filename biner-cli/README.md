@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.18.0
+# Biner Labs CLI 0.19.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -6,9 +6,9 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Local capability revision 4 (unreleased)
+## Local capability revision 5 (unreleased)
 
-`--version` identifies the package, not a published release. This checkout targets 0.18.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.19.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -28,7 +28,7 @@ Use `--json --compact` only for commands in `compact_commands`. The v1 `format: 
 
 ## Biner repository only: Git, releases and manual installs
 
-These commands target `github.com/binerlabs/biner`, not application repositories, app tags or App Store delivery. Use the actual repository root, a reviewed clean commit and trusted local tools.
+`git status`, `check`, `pr` and `release` target `github.com/binerlabs/biner`, not application repositories, app tags or App Store delivery. Use the actual repository root, a reviewed clean commit and trusted local tools. `git land` (below) works in any GitHub repository.
 
 ```sh
 "$BIN" git status --project "$ROOT" --json
@@ -38,6 +38,13 @@ These commands target `github.com/binerlabs/biner`, not application repositories
 ```
 
 `check` executes reviewed code locally in an isolated snapshot with cached dependencies. Optional `--reuse` verifies exact proof, toolchain and artifacts, never GitHub required checks. Use a feature branch for a PR, exact remote `main` for CLI release. A merge is not authorization to release. Prepare the matching package version and approved notes separately. Local plans do not push. For scoped GitHub discovery add `--auth --actor "$LOGIN"` to a plan. Only after reviewing actor, remote, commit, diff and action replace `--plan --auth` with `--execute --approve "$DIGEST"` retaining actor and inputs. PR creation can push the approved branch without force; it never merges or deletes it. Release uses `gh release create` targeting the exact SHA, with a native ZIP, `SHA256SUMS`, provenance and `biner-manifest.json`. Check tag commit and asset digests. On lost replies reconcile the same authorized attempt; never move a tag, overwrite an asset or assume success. `.github/workflows/biner-local-checks.yml` is optional manual dispatch only on main (Linux formatting and locked metadata, no publishing); dispatch can consume minutes. Native checks stay local.
+
+From 0.19.0, `git land` lands a reviewed branch in any repository whose `origin` is a github.com repository the trusted `gh` login can push to (the Biner repository or an app). Without `--execute` it only plans: it reads the repository, the base and branch refs and matching PRs, and lists `result.actions` (`push_branch`, `create_pr` or `reuse_pr`, `merge_pr`, `sync_local_base`). With `--execute` it pushes the current branch without force, fetches the base, opens a PR (title from `--title` or the HEAD subject, body from `--body-file` or the list of commit subjects) or reuses the single open one, merges it with a merge commit pinned to the local HEAD (`sha`), then fetches and fast-forwards the local base (`--base`, default `main`) and switches to it. `result.pull_request` reports `number`, `url`, `state` and `disposition` (`created`, `reused` or `already_merged`); `merge_commit` and `local_base_head` are verified read-backs. A rerun after a partial failure resumes: an already merged PR only syncs the base. It needs a clean tracked tree on a branch other than the base; untracked files stay in place. It never runs Git hooks, force-pushes, deletes branches or creates tags. Blocked codes: `git_repository_unverified`, `git_land_config_unsupported`, `git_land_remote_unsupported`, `git_land_filters_unsupported`, `git_detached`, `git_dirty`, `git_land_on_base`, `git_land_title_invalid`, `git_land_repository_unavailable`, `git_land_permission_denied`, `git_land_base_missing`, `git_land_pr_conflict`, `git_land_pr_draft`, `git_land_remote_diverged`, `git_land_push_unverified`, `git_land_fetch_failed`, `git_land_no_changes`, `git_land_pr_rejected`, `git_land_head_moved`, `git_land_merge_refused` (required checks, reviews or conflicts; the PR stays open), `git_land_sync_failed` and `git_land_local_base_diverged` (both after the merge).
+
+```sh
+biner git land --project "$APP" --json
+biner git land --project "$APP" --execute --json
+```
 
 ```sh
 "$BIN" update --check --tag "$TAG" --manifest-sha256 "$PIN" --json
@@ -182,12 +189,26 @@ From 0.17.0, repeated `test` runs reuse built test products. After a run that ve
 biner test --project /example/App --only 'UnitTests/SmokeTests' --json
 ```
 
+From 0.19.0, `test --attachments` exports every XCResult attachment, not only failures, into a private `attachments` directory next to the result bundle (artifact `test_attachments`). `result.attachments[]` lists up to 200 files in manifest order with `test`, `name`, `path`, `failure` and `preview`: for a PNG or JPEG, a downscaled PNG whose long edge is at most 960 px (the original itself when already small; `null` for other files or when it cannot be decoded). Failure mapping in `result.failures[].attachment_files` is unchanged. It cannot combine with `--affected`.
+
+```sh
+biner test --project /example/App --only 'UITests/OnboardingTests' --attachments --json
+```
+
 From 0.18.0, a `test` run with failures exports the failure-associated XCResult attachments (for example screenshots and UI hierarchies) into a private `failure-attachments` directory next to the result bundle (artifact `failure_attachments`). Each `result.failures[]` entry whose test is uniquely identified lists up to 8 files in `attachment_files` (`name`, `path`). `result.attachments_status` is `exported`, `none` (no failure attachment), or the export failure code such as `attachments_unavailable`; an export problem never hides the test failure. QA batches are unchanged.
 
 `run --observe` (0.17.0+) follows a successful launch with one observation in `result.observation`: a settled screenshot path (`screenshot_status`, artifact `device_screenshot`), interactable accessibility elements from trusted idb (`accessibility_status`, `ui_tool_unavailable` when idb is missing) and app logs since launch (`logs`, `logs_status`). Each part records `captured` or its own failure code without failing the run; an attributed crash fails with `app_crashed`.
 
 ```sh
 biner run --project /example/App --if-changed --observe --json
+```
+
+From 0.19.0, `result.observation.screenshot_preview` is a copy of the observed screenshot whose long edge is at most 960 px (the screenshot itself when already small; `null` if no preview could be written), and `screenshot --preview` writes the same kind of copy beside the capture (`<name>.preview.png`, `result.preview` with `path`, `width`, `height`); the full-size capture is unchanged. View previews instead of resizing captures by hand.
+
+`run --fresh` (0.19.0+) uninstalls the app from the pinned simulator before installing, so it launches with an empty data container for first-launch and onboarding checks. `result.fresh_disposition` is `uninstalled` or `not_installed`; `uninstall_unverified` fails the run if simctl still reports the app. Keychain items and privacy decisions may persist across reinstalls.
+
+```sh
+biner run --project /example/App --fresh --observe --json
 ```
 
 `ui` (0.17.0+) drives the active pinned simulator through trusted `idb` and `idb_companion` executables on `PATH` outside the project; Biner never installs them. Each call starts a private companion on a socket in a new `0700` temporary directory and stops it afterwards. Repeat `--action` up to 16 times: `tap:X,Y`, `tap-id:ID`, `tap-label:LABEL`, `type:TEXT`, `swipe:X1,Y1,X2,Y2`, `wait-id:ID`, `wait-label:LABEL` (coordinates 0–4096 points, text 1–256 bytes), and from 0.18.0 `pause:MS` (1–10000 ms, local wait, no idb call). Actions run in order and stop at the first failure; `result.actions` reports each as `done`, `failed` or `not_run` and never echoes text values. With `--describe`, or without actions, `result.elements` lists up to 200 interactable elements (label, id, value, role, frame). `--wait-timeout` bounds waits (1–60 s, default 10). Failure codes: `ui_tool_unavailable`, `ui_companion_failed`, `ui_action_failed`, `ui_element_not_found`, `ui_describe_unverified`. It never boots or switches simulators.

@@ -21,9 +21,11 @@ pub(crate) struct ResultFields {
     width: Option<u32>,
     height: Option<u32>,
     captured_at_unix: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<crate::preview::Preview>,
 }
 
-pub(crate) fn run(common: Common, role: Role, output: Option<&Path>) -> u8 {
+pub(crate) fn run(common: Common, role: Role, output: Option<&Path>, preview: bool) -> u8 {
     Report::<ResultFields>::perform("screenshot", &common, |report, deadline| {
         report.result.simulator_role = role;
         let host = runtime::system_host()?;
@@ -35,7 +37,18 @@ pub(crate) fn run(common: Common, role: Role, output: Option<&Path>) -> u8 {
             report,
             deadline,
         )?;
-        capture(&rt, output, !common.json, report, |_| Ok(true)).map(|_| ())
+        let published = capture(&rt, output, !common.json, report, |_| Ok(true))?;
+        if preview {
+            let small = crate::preview::write(&published)?;
+            if !common.json {
+                report.text.push(format!(
+                    "Preview {} × {}: {}",
+                    small.width, small.height, small.path
+                ));
+            }
+            report.result.preview = Some(small);
+        }
+        Ok(())
     })
 }
 
