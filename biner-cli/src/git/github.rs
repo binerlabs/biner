@@ -1,5 +1,6 @@
 use super::{BASE, Context, REMOTE, REPOSITORY, SLUG, checks::Asset, repo, unavailable};
 use crate::{
+    build::BuildHost,
     operation::{self, Deadline, Failed, Outcome},
     process,
 };
@@ -16,8 +17,12 @@ use std::{
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const PAGE: usize = 100;
 const PAGES: usize = 10;
+#[cfg(not(test))]
+const GIT_PROTOCOLS: &str = "https";
+#[cfg(test)]
+const GIT_PROTOCOLS: &str = "https:file";
 
-fn unverified() -> Failed {
+pub(super) fn unverified() -> Failed {
     unavailable(
         "github_evidence_unverified",
         "GitHub did not provide complete evidence for the pinned repository and actor. Check scoped authorization and connectivity; no unverified observation permits a write.",
@@ -90,9 +95,9 @@ pub(super) struct GitHub {
 }
 
 #[derive(Debug)]
-struct Response {
-    status: u16,
-    value: Value,
+pub(super) struct Response {
+    pub(super) status: u16,
+    pub(super) value: Value,
 }
 
 fn http(stdout: &[u8]) -> Outcome<Response> {
@@ -139,13 +144,17 @@ impl GitHub {
     }
 
     pub(super) fn connect(ctx: &Context<'_>) -> Outcome<Self> {
-        let mut tools = process::Tools::new(Some(&ctx.repo.root));
+        Self::connect_at(ctx.host, &ctx.repo.root, ctx.deadline)
+    }
+
+    pub(super) fn connect_at(host: &BuildHost, root: &Path, d: Deadline) -> Outcome<Self> {
+        let mut tools = process::Tools::new(Some(root));
         let gh = crate::release_asc::trusted_tool(&mut tools, "gh", "github_cli_unavailable")?
             .to_owned();
         if gh.file_name().is_none_or(|name| name != "gh") {
             return Err(unverified());
         }
-        let home = ctx.host.home.clone();
+        let home = host.home.clone();
         for config in [
             home.join(".config"),
             home.join(".config/gh"),
@@ -158,8 +167,8 @@ impl GitHub {
         Ok(Self {
             gh,
             home,
-            cwd: plan_dir(ctx)?,
-            d: ctx.deadline,
+            cwd: crate::plan::dir(host, root, "git-remote")?,
+            d,
         })
     }
 
@@ -194,7 +203,7 @@ impl GitHub {
         command
     }
 
-    fn request(
+    pub(super) fn request(
         &self,
         method: &str,
         endpoint: &str,
@@ -235,7 +244,7 @@ impl GitHub {
         Ok(response)
     }
 
-    fn get(
+    pub(super) fn get(
         &self,
         endpoint: &str,
         fields: &[(&str, &str)],
@@ -374,9 +383,9 @@ impl GitHub {
         Ok(found.pop())
     }
 
-    pub(super) fn push(&self, snapshot: &Path, head: &str, branch: &str) {
-        let _phase = crate::profile::phase("git.github.push");
-        let mut cmd = repo::command(snapshot);
+    /// Hermetic Git in `cwd` whose only credential source is `gh auth git-credential`.
+    pub(super) fn credentialed_git(&self, cwd: &Path) -> Outcome<Command> {
+        let mut cmd = repo::command(cwd);
         self.authenticate_env(&mut cmd);
         let path = env::join_paths(
             self.gh
@@ -384,24 +393,32 @@ impl GitHub {
                 .into_iter()
                 .map(Path::to_owned)
                 .chain(env::split_paths(process::SYSTEM_PATH)),
-        );
-        if let Ok(path) = path {
-            cmd.env("PATH", path)
-                .env("GIT_ALLOW_PROTOCOL", "https")
-                .args([
-                    "-c",
-                    "credential.helper=",
-                    "-c",
-                    "credential.helper=!gh auth git-credential",
-                    "-c",
-                    "http.followRedirects=false",
-                    "push",
-                    "--no-verify",
-                    "--no-follow-tags",
-                    "--porcelain",
-                    REMOTE,
-                ])
-                .arg(format!("{head}:refs/heads/{branch}"));
+        )
+        .map_err(|_| unverified())?;
+        cmd.env("PATH", path)
+            .env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS)
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+                "-c",
+                "http.followRedirects=false",
+            ]);
+        Ok(cmd)
+    }
+
+    pub(super) fn push(&self, snapshot: &Path, head: &str, branch: &str) {
+        let _phase = crate::profile::phase("git.github.push");
+        if let Ok(mut cmd) = self.credentialed_git(snapshot) {
+            cmd.args([
+                "push",
+                "--no-verify",
+                "--no-follow-tags",
+                "--porcelain",
+                REMOTE,
+            ])
+            .arg(format!("{head}:refs/heads/{branch}"));
             let _ = operation::capture(cmd, self.d.capped(Duration::from_secs(120)), 8192);
         }
     }
@@ -505,10 +522,6 @@ impl GitHub {
         }
         Ok(required)
     }
-}
-
-fn plan_dir(ctx: &Context<'_>) -> Outcome<PathBuf> {
-    crate::plan::dir(ctx.host, &ctx.repo.root, "git-remote")
 }
 
 fn object(value: &Value) -> Outcome<(String, String)> {

@@ -175,7 +175,7 @@ fn existing_branch(
     Ok(current)
 }
 
-fn valid_title(value: &str) -> bool {
+pub(super) fn valid_title(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value == value.trim()

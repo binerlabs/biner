@@ -1,4 +1,4 @@
-//! Local-first automation for the Biner CLI repository, not app delivery.
+//! Local-first Git automation: checks, PRs and CLI releases for the Biner repository, and `land` for any reviewed GitHub branch.
 use crate::{
     operation::{Common, Deadline, Failed, Outcome, Report},
     plan::{self, Remote},
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 mod checks;
 mod github;
+mod land;
 mod repo;
 mod workflows;
 
@@ -71,6 +72,23 @@ enum Action {
         /// Owned regular UTF-8 file containing the approved changelog and compatibility notes.
         #[arg(long, value_name = "FILE")]
         notes_file: PathBuf,
+    },
+    /// Push the current branch, open or reuse its PR, merge it and fast-forward the local base, in any GitHub repository. Plans unless --execute.
+    Land {
+        #[command(flatten)]
+        common: Common,
+        /// Branch the PR merges into.
+        #[arg(long, default_value = "main", value_parser = land::parse_branch)]
+        base: String,
+        /// Title for a new PR; defaults to the HEAD commit subject.
+        #[arg(long)]
+        title: Option<String>,
+        /// Owned UTF-8 file with the body for a new PR; defaults to the list of commit subjects.
+        #[arg(long, value_name = "FILE")]
+        body_file: Option<PathBuf>,
+        /// Push, open or reuse the PR, merge it and fast-forward the local base.
+        #[arg(long)]
+        execute: bool,
     },
 }
 
@@ -145,5 +163,20 @@ pub(crate) fn run(args: Args) -> u8 {
         } => with_repo("git release", &common, |ctx, r| {
             workflows::release(ctx, r, &remote, actor.as_deref(), &version, &notes_file)
         }),
+        Action::Land {
+            common,
+            base,
+            title,
+            body_file,
+            execute,
+        } => land::run(
+            &common,
+            land::Options {
+                base: &base,
+                title: title.as_deref(),
+                body_file: body_file.as_deref(),
+                execute,
+            },
+        ),
     }
 }

@@ -21,6 +21,7 @@ mod metadata;
 mod metrics;
 mod operation;
 mod plan;
+mod preview;
 mod process;
 mod profile;
 mod providers;
@@ -85,7 +86,7 @@ enum Action {
     Diagnose(compact::Args),
     /// Watch development inputs and serialize relaunches on the active pin.
     Watch(watch::Args),
-    /// Inspect the Biner repository, check a trusted commit or plan a PR or CLI release.
+    /// Inspect the Biner repository, check a trusted commit, plan a PR or CLI release, or land a reviewed branch in any GitHub repository.
     Git(git::Args),
     /// Check, stage or explicitly replace/roll back a trusted manual installation.
     Update(update::Args),
@@ -184,6 +185,9 @@ enum Action {
         /// Publish to a nonexisting PNG path instead of the private Biner cache.
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
+        /// Also write a PNG copy whose long edge is at most 960 px (result.preview) for cheap viewing; the capture stays full size.
+        #[arg(long)]
+        preview: bool,
         /// Capture the peer only during an explicit sequential CloudKit QA phase.
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
@@ -229,6 +233,9 @@ enum Action {
         /// Record the simulator screen during the test run as a private H.264 video (result.video).
         #[arg(long, conflicts_with = "affected")]
         record: bool,
+        /// Export every test attachment (not only failures) with ≤960 px previews into a private directory (result.attachments).
+        #[arg(long, conflicts_with = "affected")]
+        attachments: bool,
     },
     /// Build, install and launch the intended iOS app on a pinned simulator.
     /// No separate build needed. JSON result.build records compilation even if launch fails.
@@ -248,6 +255,9 @@ enum Action {
         /// accessibility elements; fails with app_crashed on an attributed crash.
         #[arg(long)]
         observe: bool,
+        /// Uninstall the app from the pinned simulator before installing, so it starts with an empty data container (first launch). Keychain items and privacy decisions may persist.
+        #[arg(long)]
+        fresh: bool,
         /// Use the peer only for an explicit sequential CloudKit QA phase.
         #[arg(long, value_enum, default_value = "primary")]
         simulator: operation::Role,
@@ -348,8 +358,9 @@ fn main() -> ExitCode {
         Action::Screenshot {
             common,
             output,
+            preview,
             simulator,
-        } => screenshot::run(common, simulator, output.as_deref()),
+        } => screenshot::run(common, simulator, output.as_deref(), preview),
         Action::Logs {
             common,
             since,
@@ -371,7 +382,19 @@ fn main() -> ExitCode {
             affected,
             test_env,
             record,
-        } => testing::run(common, simulator, kind, &only, affected, &test_env, record),
+            attachments,
+        } => testing::run(
+            common,
+            simulator,
+            kind,
+            &only,
+            affected,
+            testing::Options {
+                env: &test_env,
+                record,
+                attachments,
+            },
+        ),
         Action::Doctor {
             json,
             auth,
@@ -399,6 +422,7 @@ fn main() -> ExitCode {
             simulator,
             if_changed,
             observe,
+            fresh,
         } => run::run(
             common,
             simulator,
@@ -406,6 +430,7 @@ fn main() -> ExitCode {
             &launch_arg,
             if_changed,
             observe,
+            fresh,
         ),
     };
     drop(phase);
