@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.17 — Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.21 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
@@ -14,6 +14,17 @@ Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim 
 
 **Sesudah:** -
 
+<a id="figma-mcp"></a>
+
+## Step 5
+
+**Sebelum:**
+
+- **Figma, jika OMP melaporkan Figma MCP belum terhubung:** pastikan akunmu punya seat **Full** di paket Figma Professional, Organization, atau Enterprise (paket Starter atau seat View/Collab tidak bisa mengedit file lewat MCP dan hanya dapat sekitar 20 panggilan baca per bulan) → jalankan langkah koneksi Figma MCP yang diberikan OMP → login ke Figma di browser → izinkan akses → balas OMP "Figma terhubung".
+- **Jika OMP melaporkan font desain belum tersedia di Figma:** unggah file font berlisensi yang disebut OMP ke Figma sesuai panduan [Add a font to Figma](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma) → balas OMP.
+
+**Sesudah:** -
+
 <a id="sesudah-step-06-sebelum-step-08"></a>
 
 ## Step 6
@@ -22,7 +33,7 @@ Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim 
 
 **Sesudah:**
 
-- **Jika OMP belum punya ZIP desain final atau revisinya berubah:** Claude Design → buka revisi final → **Export** → simpan ZIP di luar repo → kirim lokasi file ke OMP sebelum Step 8.
+- **Jika sesi OMP berikutnya belum punya link file Figma:** buka file desain app di Figma → **Share** → **Copy link** → kirim link ke OMP sebelum Step 8. Tidak perlu export desain; OMP membaca versi yang sudah disetujui langsung lewat Figma MCP.
 
 <a id="account-access"></a>
 
