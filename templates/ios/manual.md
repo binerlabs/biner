@@ -1,19 +1,27 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.27 — Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.28 — Step 0–4 dikerjakan di satu chat ChatGPT web, tanpa OMP dan OpenASO; OMP baru dipakai mulai Step 5. Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
-<a id="openaso-mcp"></a>
+<a id="chatgpt-web"></a>
 
 ## Step 0
 
 **Sebelum:**
 
-- **OpenASO, jika MCP belum aktif:** OpenASO → **Settings → MCP Server** → aktifkan **Enable MCP server**. Biarkan OpenASO tetap terbuka saat dipakai.
-- **Apple Ads, opsional dan hanya jika OMP meminta:** berlaku kalau studio sudah punya akun Apple Ads dengan app yang sudah live. Chrome → login ke [ads.apple.com](https://ads.apple.com/) (Advanced) → balas OMP "Apple Ads aktif". OMP hanya membaca popularity dan suggested bid keyword; tidak menyimpan, membuat, atau mengaktifkan campaign. Tanpa akun, lewati; OMP menandai keyword `ASA_UNVERIFIED`.
+- **ChatGPT web:** buka [chatgpt.com](https://chatgpt.com/) → **New chat** → klik nama model di kotak pesan → geser reasoning ke **Medium** atau lebih tinggi, supaya browser bawaan, deep research, dan pembuatan file tersedia → tempel prompt Step 00. Pakai chat yang sama sampai Step 4; tiap step diakhiri pertanyaan "lanjut?", jawab dengan menempel prompt step berikutnya.
+- **Begitu ChatGPT meminta login ke sumber riset (misalnya AppMagic, Sensor Tower, Appfigures):** klik ambil alih (take over) di browser bawaan ChatGPT → login sendiri → kembalikan kontrol ke ChatGPT. Jangan kirim kata sandi lewat chat. Kalau tidak punya akun, balas "lewati"; ChatGPT memakai sumber lain atau mencatat datanya sebagai gap.
 
 **Sesudah:** -
+
+## Step 4
+
+**Sebelum:** -
+
+**Sesudah:**
+
+- **Setelah ChatGPT menutup sesi Step 0–4:** unduh `APP_RESEARCH_RESULT.md` ke root folder app dan `PRODUCT_VISUAL_DESIGN_BRIEF.pdf` ke `docs/` di folder yang sama → salin `AGENTS.md`, `indiehacker.md`, dan `manual.md` ke root folder itu → buka OMP di folder tersebut untuk Step 5. `MARKET_DISCOVERY.md` dan `SELECTED_APP_CONCEPT.md` cukup disimpan di Downloads sebagai cadangan.
 
 <a id="figma-mcp"></a>
 
@@ -49,6 +57,7 @@ Login hanya ke layanan yang sesinya belum aktif dan diperlukan OMP. Kalau semuan
 - **GitHub:** Terminal → `gh auth login` → ikuti petunjuk di browser.
 - **Sentry:** Terminal → `sentry auth login` → buka tautan yang muncul → masukkan kode → izinkan akses.
 - **PostHog:** Terminal → `posthog-cli login` → ikuti petunjuk di browser.
+- <a id="openaso-mcp"></a>**OpenASO, jika OMP melaporkan MCP belum aktif:** OpenASO → **Settings → MCP Server** → aktifkan **Enable MCP server**. Biarkan OpenASO tetap terbuka saat dipakai.
 
 <a id="apple-keys-and-vendor"></a>
 
