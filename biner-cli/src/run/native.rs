@@ -26,6 +26,29 @@ fn unsupported() -> Failed {
     )
 }
 
+// Names the first construct outside the proof so the agent need not read Biner source.
+fn unsupported_by(reason: &str) -> Failed {
+    Failed::blocked(
+        "development_graph_unsupported",
+        format!(
+            "The selected inputs do not fit the supported local Swift project graph ({reason}); use a normal Xcode build or full test suite."
+        ),
+    )
+}
+
+/// Records the first rejection reason while the graph walk keeps `Option` control flow.
+#[derive(Default)]
+struct Why(Option<String>);
+
+impl Why {
+    fn no<T>(&mut self, reason: impl Into<String>) -> Option<T> {
+        self.0.get_or_insert_with(|| reason.into());
+        None
+    }
+}
+
+const PACKAGE_LOCK: &str = "xcshareddata/swiftpm/Package.resolved";
+
 impl ClosedProject {
     pub fn read(rt: &Runtime<'_>) -> Outcome<Self> {
         let _phase = crate::profile::phase("development_native_graph");
@@ -33,7 +56,9 @@ impl ClosedProject {
             || rt.selected.bundle != rt.selected.app_project
             || rt.selected.app_project.parent() != Some(&rt.root)
         {
-            return Err(unsupported());
+            return Err(unsupported_by(
+                "a workspace or an Xcode project outside the app root",
+            ));
         }
         let file = rt.selected.bundle.join("project.pbxproj");
         let data = rt.host.plist(&file).ok_or_else(unsupported)?;
@@ -45,14 +70,22 @@ impl ClosedProject {
             .ok_or_else(unsupported)?;
         let scheme = bounded_text(&rt.selected.scheme_file).ok_or_else(unsupported)?;
         if !scheme_closed(&scheme, bundle_name) {
-            return Err(unsupported());
+            return Err(unsupported_by(
+                "scheme pre/post actions or references to another container",
+            ));
         }
         // A direct project still uses this implicit workspace. Never prove a
         // reuse if another workspace graph or a user-private scheme can win.
         let workspace = rt.selected.bundle.join("project.xcworkspace");
         match bounded_text(&workspace.join("contents.xcworkspacedata")) {
-            Some(text) if !workspace_closed(&text) => return Err(unsupported()),
-            None if workspace.exists() => return Err(unsupported()),
+            Some(text) if !workspace_closed(&text) => {
+                return Err(unsupported_by(
+                    "an embedded workspace referencing other files",
+                ));
+            }
+            None if workspace.exists() => {
+                return Err(unsupported_by("an unreadable embedded workspace"));
+            }
             _ => (),
         }
         for base in [&rt.selected.bundle, &workspace] {
@@ -71,7 +104,7 @@ impl ClosedProject {
                                                 .is_some_and(|ext| ext == "xcscheme")
                                         })
                                 }) {
-                                    return Err(unsupported());
+                                    return Err(unsupported_by("a user-private scheme"));
                                 }
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -83,24 +116,69 @@ impl ClosedProject {
                 Err(e) => return Err(e.into()),
             }
         }
-        Self::from_pbx(&rt.root, &data).ok_or_else(unsupported)
+        let lock_path = workspace.join(PACKAGE_LOCK);
+        let lock = match lock_path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some(
+                operation::owned_path(&rt.root, &lock_path, false)
+                    .ok()
+                    .and_then(|_| bounded_text(&lock_path))
+                    .ok_or_else(|| unsupported_by("an unreadable Package.resolved"))?,
+            ),
+        };
+        Self::from_pbx(&rt.root, &data, lock.as_deref()).map_err(|why| unsupported_by(&why))
     }
 
     pub fn test_owner(&self, path: &Path) -> Option<&str> {
         self.test_sources.get(path).map(String::as_str)
     }
 
-    fn from_pbx(root: &Path, data: &Value) -> Option<Self> {
+    fn from_pbx(root: &Path, data: &Value, lock: Option<&str>) -> Result<Self, String> {
+        let mut why = Why::default();
+        Self::graph(root, data, lock, &mut why).ok_or_else(|| {
+            why.0
+                .unwrap_or_else(|| "an unrecognized project structure".into())
+        })
+    }
+
+    fn graph(root: &Path, data: &Value, lock: Option<&str>, why: &mut Why) -> Option<Self> {
         let objects = data["objects"].as_object()?;
         let project = object(objects, &data["rootObject"])?;
         if project["isa"] != "PBXProject"
             || present(project, "projectReferences")
-            || present(project, "packageReferences")
             || nonempty(project, "projectDirPath")
             || nonempty(project, "projectRoot")
         {
-            return None;
+            return why.no("a cross-project reference or custom project root");
         }
+        // Remote packages are fixed inputs only when Package.resolved pins every
+        // checkout to a source-control revision; the lock itself is a hashed input.
+        let mut packages = BTreeSet::new();
+        let mut locations = Vec::new();
+        for id in array(project, "packageReferences")? {
+            let reference = object(objects, id)?;
+            if reference["isa"] != "XCRemoteSwiftPackageReference" {
+                return why.no("a local Swift package reference");
+            }
+            locations.push(reference["repositoryURL"].as_str()?.to_owned());
+            packages.insert(id.as_str()?);
+        }
+        if !locations.is_empty()
+            && !lock.is_some_and(|text| crate::qa::pinned_remote(&locations, text.as_bytes()))
+        {
+            return why.no(
+                "Swift packages without a Package.resolved that pins every package to a remote revision",
+            );
+        }
+        let product = |id: &Value| {
+            object(objects, id).is_some_and(|p| {
+                p["isa"] == "XCSwiftPackageProductDependency"
+                    && p["productName"].is_string()
+                    && p["package"]
+                        .as_str()
+                        .is_some_and(|id| packages.contains(id))
+            })
+        };
         let mut sources = BTreeMap::<PathBuf, Option<String>>::new();
         let mut source_inodes = BTreeMap::new();
         let mut target_names = BTreeSet::new();
@@ -110,14 +188,22 @@ impl ClosedProject {
         let targets = project["targets"].as_array()?;
         for target_id in targets {
             let target = object(objects, target_id)?;
-            if target["isa"] != "PBXNativeTarget"
-                || present(target, "fileSystemSynchronizedGroups")
-                || present(target, "packageProductDependencies")
-                || present(target, "buildRules")
-            {
-                return None;
-            }
             let name = target["name"].as_str()?;
+            if target["isa"] != "PBXNativeTarget" {
+                return why.no(format!("target {name} of an unsupported kind"));
+            }
+            if present(target, "fileSystemSynchronizedGroups") {
+                return why.no(format!("synchronized folders in target {name}"));
+            }
+            if present(target, "buildRules") {
+                return why.no(format!("custom build rules in target {name}"));
+            }
+            if !array(target, "packageProductDependencies")?
+                .iter()
+                .all(&product)
+            {
+                return why.no(format!("an unpinned package product in target {name}"));
+            }
             if !target_names.insert(name) {
                 return None;
             }
@@ -127,12 +213,16 @@ impl ClosedProject {
                 "com.apple.product-type.application"
                 | "com.apple.product-type.framework"
                 | "com.apple.product-type.library.static" => false,
-                _ => return None,
+                other => return why.no(format!("product type {other} of target {name}")),
             };
             build_configs.insert(target["buildConfigurationList"].as_str()?);
             for dependency_id in array(target, "dependencies")? {
                 let dep = object(objects, dependency_id)?;
-                let dest = dep.get("target")?.as_str()?;
+                let Some(dest) = dep.get("target").and_then(Value::as_str) else {
+                    return why.no(format!(
+                        "a package plugin or external dependency of target {name}"
+                    ));
+                };
                 if dep["isa"] != "PBXTargetDependency" || !targets.iter().any(|id| id == dest) {
                     return None;
                 }
@@ -146,19 +236,27 @@ impl ClosedProject {
                     "PBXSourcesBuildPhase" | "PBXResourcesBuildPhase" | "PBXFrameworksBuildPhase"
                 ) || present(phase, "alwaysOutOfDate")
                 {
-                    return None;
+                    return why.no(format!("a {kind} in target {name}"));
                 }
                 for id in phase["files"].as_array()? {
                     let build_file = object(objects, id)?;
-                    if build_file["isa"] != "PBXBuildFile"
-                        || present(build_file, "settings")
-                        || present(build_file, "productRef")
-                    {
-                        return None;
+                    if build_file["isa"] != "PBXBuildFile" || present(build_file, "settings") {
+                        return why.no(format!("per-file build settings in target {name}"));
+                    }
+                    if let Some(product_ref) = build_file.get("productRef") {
+                        if kind != "PBXFrameworksBuildPhase"
+                            || build_file.get("fileRef").is_some()
+                            || !product(product_ref)
+                        {
+                            return why.no(format!("an unpinned package product in target {name}"));
+                        }
+                        continue;
                     }
                     let ref_id = &build_file["fileRef"];
                     let reference = object(objects, ref_id)?;
-                    let loc = reference_path(root, objects, ref_id, reference)?;
+                    let Some(loc) = reference_path(root, objects, ref_id, reference) else {
+                        return why.no(format!("a file outside the app root in target {name}"));
+                    };
                     match (kind, loc) {
                         ("PBXSourcesBuildPhase", Location::Local(path))
                             if extension(&path) == Some("swift") =>
@@ -203,13 +301,16 @@ impl ClosedProject {
                                 extension(Path::new(reference["path"].as_str()?)),
                                 Some("framework" | "a")
                             ) => {}
-                        _ => return None,
+                        _ => {
+                            return why.no(format!("an unsupported {kind} input in target {name}"));
+                        }
                     }
                 }
             }
         }
         for (id, value) in objects {
-            match value["isa"].as_str()? {
+            let isa = value["isa"].as_str()?;
+            match isa {
                 "PBXProject"
                 | "PBXNativeTarget"
                 | "PBXTargetDependency"
@@ -220,10 +321,14 @@ impl ClosedProject {
                 | "XCBuildConfiguration"
                 | "XCConfigurationList" => (),
                 "PBXGroup" | "PBXVariantGroup" | "PBXFileReference" => {
-                    reference_path(root, objects, &Value::String(id.clone()), value)?;
+                    if reference_path(root, objects, &Value::String(id.clone()), value).is_none() {
+                        return why.no("a file or group reference outside the app root");
+                    }
                 }
                 "PBXContainerItemProxy" if value["containerPortal"] == data["rootObject"] => (),
-                _ => return None,
+                "XCRemoteSwiftPackageReference" if packages.contains(id.as_str()) => (),
+                "XCSwiftPackageProductDependency" if product(&Value::String(id.clone())) => (),
+                _ => return why.no(format!("a project object of type {isa}")),
             }
         }
         for id in build_configs {
@@ -244,7 +349,9 @@ impl ClosedProject {
                     return None;
                 }
                 for (key, value) in config["buildSettings"].as_object()? {
-                    setting(root, root, key, value)?;
+                    if setting(root, root, key, value).is_none() {
+                        return why.no(format!("Debug build setting {key}"));
+                    }
                 }
                 if let Some(id) = config.get("baseConfigurationReference") {
                     let Location::Local(path) =
@@ -252,7 +359,10 @@ impl ClosedProject {
                     else {
                         return None;
                     };
-                    xcconfig(root, &path, &mut BTreeSet::new(), &mut 128)?;
+                    if xcconfig(root, &path, &mut BTreeSet::new(), &mut 128).is_none() {
+                        let name = path.strip_prefix(root).unwrap_or(&path).display();
+                        return why.no(format!("a setting or include in {name}"));
+                    }
                 }
             }
             if debug != 1 {
@@ -512,6 +622,16 @@ fn xcconfig(
     Some(())
 }
 
+/// `NAME` or `NAME=VALUE` with an identifier name and a plain token value.
+fn definition(word: &str) -> bool {
+    let (name, value) = word.split_once('=').unwrap_or((word, ""));
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 fn setting(root: &Path, base: &Path, key: &str, value: &Value) -> Option<()> {
     if let Some(list) = value.as_array() {
         if !matches!(
@@ -519,6 +639,7 @@ fn setting(root: &Path, base: &Path, key: &str, value: &Value) -> Option<()> {
             "SUPPORTED_PLATFORMS"
                 | "LD_RUNPATH_SEARCH_PATHS"
                 | "SWIFT_ACTIVE_COMPILATION_CONDITIONS"
+                | "GCC_PREPROCESSOR_DEFINITIONS"
                 | "TARGETED_DEVICE_FAMILY"
         ) {
             return None;
@@ -591,6 +712,10 @@ fn setting(root: &Path, base: &Path, key: &str, value: &Value) -> Option<()> {
         "SWIFT_ACTIVE_COMPILATION_CONDITIONS" => text.split_whitespace().all(|word| {
             word == "$(inherited)" || word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }),
+        // XcodeGen and Xcode default to `$(inherited) DEBUG=1`; values stay plain tokens.
+        "GCC_PREPROCESSOR_DEFINITIONS" => text
+            .split_whitespace()
+            .all(|word| word == "$(inherited)" || definition(word)),
         "BUNDLE_LOADER" => text == "$(TEST_HOST)",
         "ALWAYS_SEARCH_USER_PATHS" => text == "NO",
         "TEST_TARGET_NAME"
@@ -632,7 +757,21 @@ fn setting(root: &Path, base: &Path, key: &str, value: &Value) -> Option<()> {
         | "STRING_CATALOG_GENERATE_SYMBOLS"
         | "ASSETCATALOG_COMPILER_APPICON_NAME"
         | "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME"
-        | "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS" => literal(text),
+        | "ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS"
+        // Code-generation, language and platform switches from the XcodeGen and Xcode
+        // project defaults. None of them names a file, search path or tool.
+        | "CLANG_ANALYZER_NONNULL"
+        | "CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION"
+        | "CLANG_CXX_LANGUAGE_STANDARD"
+        | "CLANG_CXX_LIBRARY"
+        | "ENABLE_STRICT_OBJC_MSGSEND"
+        | "GCC_DYNAMIC_NO_PIC"
+        | "GCC_NO_COMMON_BLOCKS"
+        | "SWIFT_APPROACHABLE_CONCURRENCY"
+        | "SUPPORTS_MACCATALYST"
+        | "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD"
+        | "SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD" => literal(text),
+        _ if key.starts_with("SWIFT_UPCOMING_FEATURE_") => matches!(text, "YES" | "NO"),
         // Diagnostic and generated Info.plist settings do not locate code or compiler tools.
         _ if key.starts_with("CLANG_WARN_")
             || key.starts_with("GCC_WARN_")
@@ -675,7 +814,7 @@ mod tests {
                 "D": {"isa":"XCBuildConfiguration","name":"Debug","buildSettings":{}}
             }
         });
-        let graph = ClosedProject::from_pbx(root.path(), &data).unwrap();
+        let graph = ClosedProject::from_pbx(root.path(), &data, None).unwrap();
         assert_eq!(graph.test_owner(Path::new("App.swift")), None);
         assert_eq!(graph.test_owner(Path::new("UnitA.swift")), Some("UnitA"));
         assert_eq!(graph.test_owner(Path::new("UnitB.swift")), Some("UnitB"));
@@ -683,12 +822,84 @@ mod tests {
         data["objects"]["AP"]["files"] = json!(["AF", "BF"]);
         data["objects"]["A"]["dependencies"] = json!(["DEP"]);
         data["objects"]["DEP"] = json!({"isa":"PBXTargetDependency","target":"C"});
-        let graph = ClosedProject::from_pbx(root.path(), &data).unwrap();
+        let graph = ClosedProject::from_pbx(root.path(), &data, None).unwrap();
         assert_eq!(graph.test_owner(Path::new("UnitA.swift")), None);
         assert_eq!(graph.test_owner(Path::new("UnitB.swift")), None);
 
         data["objects"]["AP"]["isa"] = json!("PBXShellScriptBuildPhase");
-        assert!(ClosedProject::from_pbx(root.path(), &data).is_none());
+        let why = ClosedProject::from_pbx(root.path(), &data, None)
+            .err()
+            .unwrap();
+        assert_eq!(why, "a PBXShellScriptBuildPhase in target App");
+    }
+
+    // Every XcodeGen app carries these project defaults, and paid apps link SDKs
+    // through remote packages; both used to disable run and test reuse entirely.
+    #[test]
+    fn xcodegen_defaults_and_revision_pinned_remote_packages_are_reusable() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("App.swift"), "let fixture = 1").unwrap();
+        let url = "https://example.invalid/owner/purchases-ios.git";
+        let mut data = json!({
+            "rootObject": "P", "objects": {
+                "P": {"isa":"PBXProject","targets":["A"],"buildConfigurationList":"L","packageReferences":["R"],"projectDirPath":"","projectRoot":""},
+                "A": {"isa":"PBXNativeTarget","name":"App","productType":"com.apple.product-type.application","buildConfigurationList":"L","buildPhases":["AP","FP"],"buildRules":[],"packageProductDependencies":["D"]},
+                "AP": {"isa":"PBXSourcesBuildPhase","files":["AF"]},
+                "FP": {"isa":"PBXFrameworksBuildPhase","files":["PF"]},
+                "AF": {"isa":"PBXBuildFile","fileRef":"AR"},
+                "PF": {"isa":"PBXBuildFile","productRef":"D"},
+                "AR": {"isa":"PBXFileReference","sourceTree":"SOURCE_ROOT","path":"App.swift"},
+                "R": {"isa":"XCRemoteSwiftPackageReference","repositoryURL":url,"requirement":{"kind":"exactVersion","version":"5.0.0"}},
+                "D": {"isa":"XCSwiftPackageProductDependency","package":"R","productName":"RevenueCat"},
+                "L": {"isa":"XCConfigurationList","buildConfigurations":["G"]},
+                "G": {"isa":"XCBuildConfiguration","name":"Debug","buildSettings":{
+                    "CLANG_ANALYZER_NONNULL":"YES","CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION":"YES_AGGRESSIVE",
+                    "CLANG_CXX_LANGUAGE_STANDARD":"gnu++14","CLANG_CXX_LIBRARY":"libc++",
+                    "ENABLE_STRICT_OBJC_MSGSEND":"YES","GCC_DYNAMIC_NO_PIC":"NO","GCC_NO_COMMON_BLOCKS":"YES",
+                    "GCC_PREPROCESSOR_DEFINITIONS":["$(inherited)","DEBUG=1"],"SUPPORTS_MACCATALYST":"NO",
+                    "SUPPORTED_PLATFORMS":"iphoneos iphonesimulator"}}
+            }
+        });
+        let pin = |kind: &str, location: &str| {
+            json!({"identity":"purchases-ios","kind":kind,"location":location,
+                "state":{"revision":"a".repeat(40),"version":"5.0.0"}})
+        };
+        let lock = |pins: serde_json::Value| json!({"version":3,"pins":pins}).to_string();
+        let pinned = lock(json!([pin("remoteSourceControl", url)]));
+        let from = |data: &Value, lock: Option<&str>| {
+            ClosedProject::from_pbx(root.path(), data, lock).map(|_| ())
+        };
+        assert_eq!(from(&data, Some(&pinned)), Ok(()));
+
+        let unpinned = "Swift packages without a Package.resolved that pins every package to a remote revision";
+        assert_eq!(from(&data, None).unwrap_err(), unpinned);
+        let local = lock(json!([pin(
+            "localSourceControl",
+            "/elsewhere/purchases-ios"
+        )]));
+        assert_eq!(from(&data, Some(&local)).unwrap_err(), unpinned);
+        let other = lock(json!([pin(
+            "remoteSourceControl",
+            "https://example.invalid/fork/purchases-ios.git"
+        )]));
+        assert_eq!(from(&data, Some(&other)).unwrap_err(), unpinned);
+
+        let mut changed = data.clone();
+        changed["objects"]["G"]["buildSettings"]["PUSH_ENVIRONMENT"] = json!("development");
+        assert_eq!(
+            from(&changed, Some(&pinned)).unwrap_err(),
+            "Debug build setting PUSH_ENVIRONMENT"
+        );
+        changed = data.clone();
+        changed["objects"]["G"]["buildSettings"]["GCC_PREPROCESSOR_DEFINITIONS"] =
+            json!("$(inherited) ROOT=$(SRCROOT)");
+        assert!(from(&changed, Some(&pinned)).is_err());
+
+        data["objects"]["R"]["isa"] = json!("XCLocalSwiftPackageReference");
+        assert_eq!(
+            from(&data, Some(&pinned)).unwrap_err(),
+            "a local Swift package reference"
+        );
     }
 
     #[test]

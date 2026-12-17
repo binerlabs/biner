@@ -3304,28 +3304,28 @@ fn rejects_conflicting_or_unverified_debug_settings() {
                 r#"IPHONEOS_DEPLOYMENT_TARGET = "$(UNRESOLVED)";"#,
             )
         }),
-        ("minimum deployment target", |f| {
+        ("iOS Simulator support", |f| {
             f.pbx("SDKROOT = iphoneos;", TARGET_SETTINGS)
         }),
-        ("minimum deployment target", |f| {
+        ("iOS Simulator support", |f| {
             f.pbx(
                 r#"SDKROOT = iphoneos; SUPPORTED_PLATFORMS = "iOS";"#,
                 TARGET_SETTINGS,
             )
         }),
-        ("minimum deployment target", |f| {
+        ("iOS Simulator support", |f| {
             f.pbx(
                 "SDKROOT = iphoneos; SUPPORTED_PLATFORMS = iphoneos;",
                 TARGET_SETTINGS,
             )
         }),
-        ("minimum deployment target", |f| {
+        ("iOS Simulator support", |f| {
             f.pbx(
                 r#"SDKROOT = macosx; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";"#,
                 TARGET_SETTINGS,
             )
         }),
-        ("minimum deployment target", |f| {
+        ("iOS Simulator support", |f| {
             f.pins(
                 Some(PRIMARY),
                 "  supported_platforms: 'iphonesimulator macosx'\n",

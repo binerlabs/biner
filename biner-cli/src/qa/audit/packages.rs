@@ -165,6 +165,26 @@ fn verify(references: &[ReleasePackage], bytes: &[u8]) -> Result<bool, &'static 
     Ok(complete)
 }
 
+/// True when Package.resolved pins only remote source-control checkouts at full
+/// revisions and pins each declared repository location. Version requirements are
+/// not compared: the lock is the hashed input a later build would resolve from.
+pub(crate) fn pinned_remote(locations: &[String], bytes: &[u8]) -> bool {
+    let Ok(lock) = serde_json::from_slice::<Lock>(bytes) else {
+        return false;
+    };
+    let references = locations
+        .iter()
+        .map(|location| ReleasePackage {
+            location: location.clone(),
+            requirement: PackageRequirement::Unsupported,
+        })
+        .collect::<Vec<_>>();
+    lock.pins
+        .iter()
+        .all(|pin| pin.kind == Kind::RemoteSourceControl && pin.state.revision.is_some())
+        && verify(&references, bytes).is_ok()
+}
+
 fn literal(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024

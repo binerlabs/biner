@@ -22,6 +22,7 @@ const INVALID_TARGET: &str =
 const ARCHIVE_CONFIGURATION_MISMATCH: &str =
     "Select Release as the Archive action's build configuration.";
 const INVALID_DEBUG: &str = "Verify the app's Debug iOS Simulator platform and minimum deployment target in its canonical build declarations.";
+const SIMULATOR_PLATFORM: &str = "Declare iOS Simulator support for the app's Debug build: SUPPORTED_PLATFORMS = \"iphoneos iphonesimulator\" in the app target settings (project.yml), or app.supported_platforms = [\"iphoneos\", \"iphonesimulator\"] in biner.toml.";
 
 #[derive(Clone, Copy)]
 pub(crate) enum BundleKind {
@@ -243,7 +244,7 @@ pub(crate) fn resolve_simulator(
     )
     .ok_or(INVALID_DEBUG)?;
     if !simulator_platform(app.supported_platforms.as_ref(), [&settings, &gen_settings]) {
-        return Err(INVALID_DEBUG.into());
+        return Err(SIMULATOR_PLATFORM.into());
     }
     let mut ids = [app.bundle_id, context.bundle_id]
         .into_iter()

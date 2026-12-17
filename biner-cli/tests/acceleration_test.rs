@@ -67,6 +67,9 @@ fn usage_errors_precede_any_operation() {
         &["profile", "--compare", "one"],
         &["guide", "--step", "16"],
         &["guide"],
+        &["guide", "--text"],
+        &["guide", "--step", "07", "--text", "--json"],
+        &["guide", "--step", "07", "--text", "--compact"],
         &["init", "--execute", "--compact", "--json"],
     ] {
         let out = call(temp.path(), args);
@@ -145,6 +148,16 @@ fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
     assert_eq!(current_steps.len(), 2);
     assert_eq!(current_steps[0]["section"], "12 — Phase 12");
     assert_eq!(current_steps[1]["section"], "14 — Phase 14");
+    // The step as Markdown: one call, real newlines, provenance in the first line.
+    let out = call(root, &["guide", "--step", "07", "--text"]);
+    assert_eq!(out.status.code(), Some(0));
+    let markdown = String::from_utf8(out.stdout).unwrap();
+    let (header, body) = markdown.split_once('\n').unwrap();
+    assert!(header.starts_with("<!-- indiehacker.md v23.11 · 07 — Phase 7 · lines "));
+    assert!(header.contains(current["workflow"]["sha256"].as_str().unwrap()));
+    assert!(body.starts_with("## 07 — Phase 7\n**Manual inputs**\n"));
+    assert!(body.contains("```\nlocal-content-07\n```"));
+    assert!(!body.contains("local-content-08") && !body.contains("PRIVATE"));
     let qa = report(root, &["guide", "--step", "09", "--json"], 0);
     let commands = qa["workflow"]["steps"][0]["commands"].as_array().unwrap();
     assert!(commands.iter().any(|c| c.as_str() == Some("archive")));
@@ -174,6 +187,12 @@ fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
     fs::write(path, text).unwrap();
     let rules = root.join("AGENTS.md");
     fs::remove_file(&rules).unwrap();
+    // A pre-Step-07 folder without copies must not send the agent to another app.
+    let missing = report(root, &args, 3);
+    assert_eq!(missing["failure"]["code"], "guide_incomplete");
+    let message = missing["failure"]["message"].as_str().unwrap();
+    assert!(message.starts_with("The selected folder has no AGENTS.md."));
+    assert!(message.contains("Never substitute another app's copy"));
     symlink("PROJECT_CONTEXT.yaml", rules).unwrap();
     assert_eq!(report(root, &args, 3)["status"], "BLOCKED");
 }
