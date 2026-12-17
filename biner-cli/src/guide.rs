@@ -3,7 +3,7 @@ use crate::{config, identity, operation, plan};
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -21,6 +21,9 @@ pub(crate) struct Args {
     command: Option<String>,
     #[arg(long)]
     json: bool,
+    /// Print only the selected step's exact Markdown after the same validation.
+    #[arg(long, requires = "step", conflicts_with_all = ["json", "command"])]
+    text: bool,
 }
 const LEGACY_STEPS: [&[&str]; 16] = [
     &[],
@@ -96,10 +99,18 @@ fn source(root: &Path, name: &str) -> Result<String, String> {
         )
     };
     let path = root.join(name);
-    if !name.ends_with(".md")
-        || name.chars().any(char::is_control)
-        || operation::owned_path(root, &path, false).is_err()
+    if !name.ends_with(".md") || name.chars().any(char::is_control) {
+        return Err(error());
+    }
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
+        return Err(format!(
+            "The selected folder has no {name}. Steps 05–15 expect the approved AGENTS.md and indiehacker.md copies at the app root (Step 05 manual inputs); have them placed there. Never substitute another app's copy or the Biner master."
+        ));
+    }
+    if operation::owned_path(root, &path, false).is_err() {
         return Err(error());
     }
     let mut data = String::new();
@@ -305,7 +316,33 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
     )
 }
 pub(crate) fn run(args: Args, compact: bool) -> u8 {
+    if args.text && compact {
+        eprintln!("error: --text prints the complete step; omit --compact.");
+        return 2;
+    }
     match guide(&args, compact) {
+        Ok(v) if args.text => {
+            let workflow = &v["workflow"];
+            let step = &workflow["steps"][0];
+            let header = format!(
+                "<!-- {} v{} · {} · lines {}–{} · sha256 {} -->",
+                workflow["source"].as_str().unwrap_or_default(),
+                v["workflow_version"].as_str().unwrap_or_default(),
+                step["section"].as_str().unwrap_or_default(),
+                step["lines"][0],
+                step["lines"][1],
+                workflow["sha256"].as_str().unwrap_or_default(),
+            );
+            let mut out = std::io::stdout().lock();
+            u8::from(
+                writeln!(
+                    out,
+                    "{header}\n{}",
+                    step["text"].as_str().unwrap_or_default()
+                )
+                .is_err(),
+            )
+        }
         Ok(v) => identity::emit(&v, args.json),
         Err(message) => {
             identity::emit(

@@ -20,6 +20,7 @@ use std::{
 };
 
 mod audit;
+pub(crate) use audit::pinned_remote;
 mod progress;
 pub(crate) mod settle;
 mod visual;

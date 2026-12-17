@@ -1,6 +1,6 @@
 # Yang perlu kamu lakukan sendiri
 
-Workflow v23.28 — Step 0–4 dikerjakan di satu chat ChatGPT web, tanpa OMP dan OpenASO; OMP baru dipakai mulai Step 5. Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
+Workflow v23.29 — Step 0–4 dikerjakan di satu chat ChatGPT web, tanpa OMP dan OpenASO; OMP baru dipakai mulai Step 5. Riset Step 0–3 tidak lagi memberi vonis NO GO: setiap kandidat diberi skor permintaan 0–10 beserta tingkat keyakinan dan gap datanya, setiap riset selalu menghasilkan minimal tiga pilihan, dan kamu yang memutuskan. Desain dibuat dan dibaca OMP langsung di Figma lewat Figma MCP; tidak ada export file desain. Step 9 hanya QA dan signed archive; Step 10 website/legal/support; Step 12 metadata dan upload build; Step 14 submission/release. Persetujuan upload tetap diperlukan sesuai scope, tetapi upload bukan pekerjaan manual pemilik. Apple build processing adalah proses eksternal, bukan tugas pemilik. OMP menangani delivery dan verifikasi; lanjutkan hanya pekerjaan independen yang sudah disetujui selama Apple processing.
 
 Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim kata sandi, kode MFA, atau file kunci lewat chat.
 
@@ -11,7 +11,7 @@ Ikuti hanya poin yang sesuai. Tanda **-** berarti tidak ada tugas. Jangan kirim 
 **Sebelum:**
 
 - **ChatGPT web:** buka [chatgpt.com](https://chatgpt.com/) → **New chat** → klik nama model di kotak pesan → geser reasoning ke **Medium** atau lebih tinggi, supaya browser bawaan, deep research, dan pembuatan file tersedia → tempel prompt Step 00. Pakai chat yang sama sampai Step 4; tiap step diakhiri pertanyaan "lanjut?", jawab dengan menempel prompt step berikutnya.
-- **Begitu ChatGPT meminta login ke sumber riset (misalnya AppMagic, Sensor Tower, Appfigures):** klik ambil alih (take over) di browser bawaan ChatGPT → login sendiri → kembalikan kontrol ke ChatGPT. Jangan kirim kata sandi lewat chat. Kalau tidak punya akun, balas "lewati"; ChatGPT memakai sumber lain atau mencatat datanya sebagai gap.
+- **Begitu ChatGPT meminta login ke sumber riset (misalnya AppMagic, Sensor Tower, Appfigures):** klik ambil alih (take over) di browser bawaan ChatGPT → login sendiri → kembalikan kontrol ke ChatGPT. Jangan kirim kata sandi lewat chat. Kalau tidak punya akun, balas "lewati"; ChatGPT memakai sumber lain atau mencatat datanya sebagai gap. Kandidat tetap lanjut, hanya skornya yang turun.
 
 **Sesudah:** -
 

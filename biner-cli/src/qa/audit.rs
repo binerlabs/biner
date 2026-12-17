@@ -15,6 +15,7 @@ use std::{
 };
 
 mod packages;
+pub(crate) use packages::pinned_remote;
 mod scan;
 
 const MAX_FINDINGS: usize = 1000;

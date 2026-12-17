@@ -212,6 +212,8 @@ fn project(app: &InitialApp, args: &Args, sdk: &sdk::Spec) -> Outcome<String> {
     application["PRODUCT_BUNDLE_IDENTIFIER"] = json!(app.bundle_id);
     application["INFOPLIST_KEY_UILaunchScreen_Generation"] = json!("YES");
     application["INFOPLIST_KEY_UIApplicationSceneManifest_Generation"] = json!("YES");
+    // XcodeGen leaves SDKROOT = iphoneos only; build and run require explicit simulator support.
+    application["SUPPORTED_PLATFORMS"] = json!("iphoneos iphonesimulator");
     if args.template_version == "2" {
         application["PRODUCT_MODULE_NAME"] = json!(module(app));
     }
