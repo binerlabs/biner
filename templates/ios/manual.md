@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.36
+# Checklist pemilik · v23.37
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -19,6 +19,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **Sebelum — Required:** folder riset di OMP, `AGENTS.md`, `indiehacker.md`, `manual.md`, prompt Step 01.
 - <a id="openaso-mcp"></a>**Sebelum — OpenASO:** buka app → Settings → MCP Server → Enable MCP server. Biarkan terbuka. Jika tidak tersedia, riset tetap lanjut.
 - **Jika diminta:** login dan MFA di Ardia untuk sumber riset, atau pilih “lewati”.
+- **Sesudah:** gunakan deskripsi fungsi dari Step 01 (misalnya “Workout Log Tracker”) untuk meminta setiap board di Step 02. Nama aplikasi baru diusulkan dan disetujui di Step 03.
 
 <a id="figma-mcp"></a>
 
