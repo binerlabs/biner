@@ -2,6 +2,11 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.40
+
+- Step 01 compares what users achieve the first time and why they come back. Separate repeat value from willingness to pay and flag weak assumptions.
+- Steps 02–03 show one concept at a time, with as many screens and images as the task needs. Review and resume each set as one version. Product selection and scope approvals are unchanged.
+
 ## v23.39
 
 - Biner 0.21.0 adds optional offline evidence checks for research, PDF review and design coverage, step-specific shared contract expansion, setup prioritization and read-only release preflight. Keep the direct routes on older installations; approvals and owner tasks are unchanged.
