@@ -45,9 +45,11 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 - **Sesudah — Jika diminta Apple:** [App Store Connect → Business](https://appstoreconnect.apple.com/), selesaikan item yang ditandai.
 - **Sesudah app dibuat — Required:** lengkapi hanya konfigurasi [RevenueCat](https://app.revenuecat.com/) yang belum valid:
-  - **API key dan nomor vendor:** jalankan perintah `rc setup apple` dari OMP. Setujui hanya App Store Connect API key. Tolak pembuatan In-App Purchase key baru.
-  - **In-App Purchase key:** Apps → app Apple → In-app purchase key configuration → Select existing key → pilih kunci studio yang disetujui → Save changes.
-  - Balas `RC07 selesai`.
+- App Store Connect API: Apps → app Apple → App Store Connect API configuration → Select existing key → pilih kunci studio yang disetujui → Save changes
+  - ATAU KALO MAU BUAT BARU: **API key dan nomor vendor:** jalankan perintah `rc setup apple` dari OMP. Setujui hanya App Store Connect API key. Tolak pembuatan In-App Purchase key baru.
+
+* **In-App Purchase key :** Apps → app Apple → In-app purchase key configuration → Select existing key → pilih kunci studio yang disetujui → Save changes.
+* Balas `RC07 selesai`.
 
 <a id="saat-step-09-menandatangani-aplikasi"></a>
 
