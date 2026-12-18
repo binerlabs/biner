@@ -2,6 +2,7 @@ mod archive;
 mod archive_fs;
 mod aso;
 mod assets;
+mod brief;
 mod build;
 mod build_process;
 mod build_report;
@@ -19,6 +20,7 @@ mod localization;
 mod logs;
 mod metadata;
 mod metrics;
+mod offline;
 mod operation;
 mod plan;
 mod preview;
@@ -30,6 +32,7 @@ mod record;
 mod release;
 mod release_asc;
 mod report;
+mod research;
 mod run;
 mod runtime;
 mod scaffold;
@@ -80,6 +83,10 @@ enum Action {
     Capabilities(identity::Args),
     /// Locate the applicable rules and step in this project's own workflow.
     Guide(guide::Args),
+    /// Evaluate supplied market evidence and acquisition economics offline.
+    Research(research::Args),
+    /// Review a product PDF or compare design coverage without editing the app.
+    Brief(brief::Args),
     /// Read or compare retained local execution profiles.
     Profile(profile::Args),
     /// Explain a bounded build, run, test, QA or logs JSON report locally.
@@ -160,6 +167,18 @@ enum Action {
         /// Allow upload and attachment, or the more narrowly selected authorized action.
         #[arg(long)]
         execute: bool,
+        /// Check a bound candidate and App Store Connect readiness without changing delivery.
+        #[arg(long, requires_all = ["auth", "qa_evidence", "bound_candidate"], conflicts_with_all = ["execute", "submit", "publish_approved"])]
+        preflight: bool,
+        /// Permit scoped App Store Connect reads for --preflight only.
+        #[arg(long, requires = "preflight")]
+        auth: bool,
+        /// Exact QA binding for --preflight, not an approval to submit.
+        #[arg(long, requires = "preflight", value_name = "PATH")]
+        bound_candidate: Option<PathBuf>,
+        /// Check this exact launch event in the same review draft during preflight.
+        #[arg(long, requires = "preflight", value_name = "ID")]
+        event_id: Option<String>,
         /// Also submit the exact prepared version for App Review.
         #[arg(long, requires = "execute", conflicts_with = "publish_approved")]
         submit: bool,
@@ -319,6 +338,8 @@ fn main() -> ExitCode {
         Action::Capabilities(args) => identity::run(args),
         Action::Profile(args) => profile::run(args),
         Action::Guide(args) => guide::run(args, cli.compact),
+        Action::Research(args) => research::run(args),
+        Action::Brief(args) => brief::run(args),
         Action::Diagnose(args) => compact::diagnose(args),
         Action::Watch(args) => watch::run(args),
         Action::Git(args) => git::run(args),
@@ -348,12 +369,28 @@ fn main() -> ExitCode {
             submit,
             publish_approved,
             qa_evidence,
-        } => release::run(
-            common,
-            &archive,
-            release::Mode::from_flags(execute, submit, publish_approved),
-            qa_evidence.as_deref(),
-        ),
+            preflight,
+            auth: _,
+            bound_candidate,
+            event_id,
+        } => {
+            if preflight {
+                release::preflight(
+                    common,
+                    archive,
+                    qa_evidence.expect("required by --preflight"),
+                    bound_candidate.expect("required by --preflight"),
+                    event_id,
+                )
+            } else {
+                release::run(
+                    common,
+                    &archive,
+                    release::Mode::from_flags(execute, submit, publish_approved),
+                    qa_evidence.as_deref(),
+                )
+            }
+        }
         Action::Archive { common, export } => archive::run(common, export),
         Action::Screenshot {
             common,

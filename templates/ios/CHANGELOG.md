@@ -2,6 +2,15 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.39
+
+- Biner 0.21.0 adds optional offline evidence checks for research, PDF review and design coverage, step-specific shared contract expansion, setup prioritization and read-only release preflight. Keep the direct routes on older installations; approvals and owner tasks are unchanged.
+- The local 0.20.1 guide fix is included in 0.21.0, not a separate installation prerequisite.
+
+## v23.38
+
+- Use Biner 0.20.1+ for guide navigation on the renumbered workflow. Earlier binaries can still run the workflow by reading the local files directly.
+
 ## v23.37
 
 - Steps 01–02 identify candidates by function in research, boards and selection. Step 03 proposes the first app name and obtains owner approval.
