@@ -2,6 +2,24 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.35
+
+- Steps now run consecutively from 01 to 15. For v23.34 work in progress, map discovery 00 → 01, visual exploration 01 → 02 and product finalization 02 → 03. Match existing research sections by title and reuse approved work. Step 04 onward, filenames and approvals are unchanged.
+
+## v23.34
+
+- Discovery now has four stages: Step 00 researches and validates the top three ideas and recommends one; Step 01 presents visual boards for owner selection; Step 02 combines refinement, business validation, the ASC name recheck and final research; Step 04 creates the PDF brief. Step 03 is retired so existing Step 04–15 references stay valid. Keep both concept and research approvals and their files.
+- When resuming earlier work, reuse the validated shortlist from 01A and boards from 01B. An approved `SELECTED_APP_CONCEPT.md` resumes at validation within Step 02; approved `APP_RESEARCH_RESULT.md` proceeds to Step 04.
+
+## v23.33
+
+- Step 00 uses read-only OpenASO MCP for keyword ideas, popularity, difficulty and competitors alongside public market evidence. Missing data does not stop recommendations. Steps 01–06 reuse the research; Step 07 starts setup and tracking without repeating fresh queries.
+
+## v23.32
+
+- OMP now runs Steps 00–04 in the owner's local research folder. Step 00 starts with user problems and returns at least three buildable app ideas and one recommendation. `PROFESSIONAL_B2C` remains optional. Evidence, demand scores and economics inform the comparison; the owner chooses the app.
+- OMP uses web search for public evidence and Ardia CLI for other interactive research. Only the read-only ASC CLI checks the intended team's portfolio for similar names and jobs in Step 00 and rechecks the selected name in Step 03. Incomplete access leaves uncertainty without stopping discovery. Existing approvals and delivery gates still apply.
+
 ## v23.31
 
 - Steps 00–03 separate demand ranking from the simplest native MVP recommendation. Step 01A returns three concepts even with sparse evidence. Steps 02–03 carry the chosen implementation path and any approved scope adjustments into the existing handoffs. No new owner action or CLI requirement.

@@ -15,7 +15,7 @@ This file governs development of Biner CLI and maintenance of its reusable appli
 | `AGENTS.md` | Biner CLI repository instructions, including this maintenance and release contract. |
 | `biner-cli/` | Rust implementation, command contracts, provider adapters, tests, and CLI documentation. |
 | `templates/ios/AGENTS.template.md` | Canonical reusable iOS application agent policy, distributed as `AGENTS.md` in an app project. |
-| `templates/ios/indiehacker.md` | Canonical reusable iOS application workflow and phase prompts (Steps 00–15). |
+| `templates/ios/indiehacker.md` | Canonical reusable iOS application workflow and phase prompts (Steps 01–15). |
 | `templates/ios/manual.md` | Reusable owner checklist in Bahasa Indonesia for recurring hands-on actions and their timing. |
 | `.omp/skills/biner-improve/SKILL.md` | Explicitly invoked, evidence-driven audit and continuous improvement procedure. |
 | `.omp/skills/biner-session-improve/SKILL.md` | In-session counterpart of `biner-improve`, invoked inside a finished app session: proposes, waits for owner approval, then implements, pushes, releases and installs. Installed for app sessions as the user-level symlink `~/.omp/agent/skills/biner-session-improve`. |
