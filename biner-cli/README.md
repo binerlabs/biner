@@ -1,4 +1,4 @@
-# Biner Labs CLI 0.20.0
+# Biner Labs CLI 0.21.0
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -6,9 +6,9 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Local capability revision 6 (unreleased)
+## Capability revision 7
 
-`--version` identifies the package, not a published release. This checkout targets 0.20.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.21.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
@@ -21,11 +21,25 @@ BIN="$PWD/target/release/biner"  # from biner-cli after the local build
 "$BIN" profile --compare "$FIRST_ID" "$SECOND_ID" --json
 ```
 
+From 0.21.0, `guide` recognizes v23.34 (no Step 03) and v23.35+ (01–15). With earlier released binaries read those local files directly; do not renumber them. On Steps 05–15 with shared prompt citations, `guide --project "$APP" --step 06 --text --with-contracts` appends the cited local rules in prompt order. The provenance line indexes the step, not the appended sections. Missing or ambiguous citations block expansion; read the local files instead.
+
 Guide reads only the selected root's policy and playbook at the applicable studio-relative names (default `AGENTS.md`, `indiehacker.md`). It reindexes versioned v23 sections on each request. Without `--compact`, a selected step includes its full text. From 0.20.0, `--step NN --text` prints only that step's exact Markdown after the same validation, preceded by one `<!-- file version · section · lines · sha256 -->` provenance line; use it to read a step in one call instead of line ranges of the playbook. A folder without the rules or playbook copy reports that explicitly; never point `--project` at another app instead. Command lookup and compact mode show dependencies, gates, section ranges and content hashes. Read all applicable shared sections and the complete step. Missing, ambiguous or incompatible markers block extraction: read the indicated local sources directly. No master fallback, template sync or project-context dump. The compiled command map is not authority to change a project's policy. In 0.12.2, guide selects the dependency-ordered map for local workflow v23.11 and later v23 revisions: Step 09 QA/archive, Step 12 metadata and binary delivery, Step 14 final processed attachment, submission and publication. Existing v23.0–v23.10 files retain the legacy map. Older binaries may show the legacy command map for v23.11; read the actual project-local instructions directly. No release readiness, approval, receipt or provider validation has been relaxed.
 
 Use `--json --compact` only for commands in `compact_commands`. The v1 `format: compact` projection includes an execution ID, actual exit code, status, blocking decisions and service/stage outcomes, not full evidence or approval digests. With `--full-report "$PRIVATE_DIR/new.json"` the same invocation also retains the ordinary JSON in a new 0600 file under an existing canonical, owner-only local directory. Keep it outside repositories and delete it when no longer needed. Check `full_report_error`; never replay a write to recover output. For exact changes, diagnostics, approvals and release evidence use full JSON.
 
 `--profile` opts into local counters only. The effective account's `~/Library/Caches/biner/profiles-v1/` keeps up to 128 atomic 0600 records, 64 KiB and 192 timed spans each. No telemetry, command lines, launch arguments, provider payloads, paths or full reports. Elapsed time is monotonic wall time, not the sum of nested or parallel spans. Counts cover observed Biner subprocesses, explicit responses, retries and instrumented cache decisions. Network totals inside tools are unknown (`total_requests: null`). A partial-profile warning does not alter the operation exit. Compare IDs from the same command and separately confirm equivalent inputs. Execution IDs are not setup, ship or authorization IDs.
+
+## Workflow shortcuts (0.21.0+, capability revision 7)
+
+Use `capabilities --json` to select a supported route. The first three work without an app, credentials or configuration. Pass a regular JSON file or `-` for stdin (4 MiB maximum) to `--input`. Keep private evidence out of Git.
+
+| Need | Command | Evidence boundary |
+| --- | --- | --- |
+| Compare demand and acquisition projections | [`research evaluate --input - --as-of YYYY-MM-DD --json`](docs/research.md) | Supplied observations, not live research or a product decision |
+| Review a candidate PDF | [`brief render --source "$SOURCE" --output "$NEW" --json`](docs/brief-pdf.md) or `brief validate --pdf "$PDF" --output "$NEW" --json` | Add `--baseline "$PRIOR"` for changes. Inspect the rendered pages yourself. |
+| Reconcile a brief with design observations | [`brief coverage --scope all --input - --json`](docs/brief-coverage.md) | Structural comparison only, not a design approval or a remote read |
+| Prioritize setup work | [`setup --project "$APP" --plan --auth --readiness --json`](docs/setup-readiness.md) | One scoped discovery; omit `--auth` for local planning. Review full evidence before approving a change. |
+| Check a delivered build before review | [`release --project "$APP" --archive "$ARCHIVE" --qa-evidence "$QA" --bound-candidate "$BOUND" --preflight --auth --json`](docs/release-preflight.md) | Add `--event-id "$EVENT_ID"` for a launch event. No export, upload, attachment, submission or publication. |
 
 ## Biner repository only: Git, releases and manual installs
 

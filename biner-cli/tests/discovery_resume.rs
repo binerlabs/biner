@@ -123,10 +123,21 @@ fn cloudflare_without_a_website_is_pending_and_revisited_by_only_blocked() {
     let resumed = setup(
         &home,
         &root,
-        &["--resume", run_id, "--only-blocked", "--auth"],
+        &[
+            "--resume",
+            run_id,
+            "--only-blocked",
+            "--auth",
+            "--readiness",
+        ],
         0,
     );
     pending(&resumed);
+    let summary = &resumed["result"]["readiness"];
+    assert_eq!(summary["mode"], "authenticated_resume");
+    assert_eq!(summary["action_groups"][0]["action"], "deferred");
+    assert_eq!(summary["integrations"][0]["status"], "PENDING");
+    assert!(!summary.to_string().contains("--execute"));
     assert_eq!(resumed["result"]["services"][0]["freshness"], "fresh");
 
     let output = Command::new(env!("CARGO_BIN_EXE_biner"))
@@ -136,6 +147,7 @@ fn cloudflare_without_a_website_is_pending_and_revisited_by_only_blocked() {
             "setup",
             "--json",
             "--compact",
+            "--readiness",
             "--plan",
             "--auth",
             "--project",
@@ -145,6 +157,9 @@ fn cloudflare_without_a_website_is_pending_and_revisited_by_only_blocked() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let compact: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let readiness = &compact["result"]["readiness"];
+    assert_eq!(readiness["action_groups"][0]["action"], "deferred");
+    assert!(!readiness.to_string().contains(root.to_str().unwrap()));
     let row = &compact["result"]["services"][0];
     assert_eq!(row["status"], "PENDING", "{compact}");
     assert_eq!(row["deferred"][0]["check"], "cloudflare_website");
@@ -172,6 +187,7 @@ fn unsafe_resume_options_are_rejected_before_project_io() {
         vec!["--resume", id, "--refresh", "--only-blocked", "--auth"],
         vec!["--jobs", "0"],
         vec!["--jobs", "4"],
+        vec!["--readiness", "--execute"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_biner"))
             .args(["setup", "--json"])

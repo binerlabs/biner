@@ -19,6 +19,9 @@ use std::{
     time::Duration,
 };
 
+mod preflight;
+pub(crate) use preflight::preflight;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
@@ -349,11 +352,7 @@ pub(crate) fn execute(
 
 impl ShipApproval<'_> {
     fn verify(&self, qa: &QaEvidence, app: &str, version: &str, mode: Mode) -> Outcome {
-        let policy = match qa.approved_release_mode {
-            ReleaseType::Manual => "manual",
-            ReleaseType::Automatic => "automatic",
-            ReleaseType::Scheduled => "scheduled",
-        };
+        let policy = qa.release_mode();
         if !qa.approved_existing_review_item_ids.is_empty() {
             return Err(review_conflict());
         }
@@ -395,6 +394,14 @@ impl ShipApproval<'_> {
 }
 
 impl QaEvidence {
+    fn release_mode(&self) -> &'static str {
+        match self.approved_release_mode {
+            ReleaseType::Manual => "manual",
+            ReleaseType::Automatic => "automatic",
+            ReleaseType::Scheduled => "scheduled",
+        }
+    }
+
     fn matches_candidate(&self, bound: &crate::qa::Bound) -> Outcome {
         let exact = |attestation: Option<&Attestation>, reference: Option<&String>| {
             reference.is_none_or(|id| {
@@ -416,20 +423,27 @@ impl QaEvidence {
     }
 }
 
-fn read_qa(ctx: &Context<'_>, evidence: &Path, archive: &Receipt) -> Outcome<QaEvidence> {
+fn private_input<T: serde::de::DeserializeOwned>(
+    ctx: &Context<'_>,
+    evidence: &Path,
+    bad: impl Fn() -> Failed,
+) -> Outcome<T> {
     let path: PathBuf = ctx.host.cwd.join(evidence).components().collect();
-    let bad = || {
-        Failed::blocked(
-            "qa_evidence_unavailable",
-            "Use a bounded, owner-only JSON QA evidence file at a canonical path without symlinks.",
-        )
-    };
     if evidence.components().any(|c| c == Component::ParentDir)
         || path.canonicalize().ok().as_deref() != Some(&path)
     {
         return Err(bad());
     }
-    let qa: QaEvidence = operation::read_receipt(&path).map_err(|_| bad())?;
+    operation::read_receipt(&path).map_err(|_| bad())
+}
+
+fn read_qa(ctx: &Context<'_>, evidence: &Path, archive: &Receipt) -> Outcome<QaEvidence> {
+    let qa: QaEvidence = private_input(ctx, evidence, || {
+        Failed::blocked(
+            "qa_evidence_unavailable",
+            "Use a bounded, owner-only JSON QA evidence file at a canonical path without symlinks.",
+        )
+    })?;
     qa.verify(
         &archive.identity,
         &archive.archive_sha256,
@@ -603,6 +617,18 @@ fn sha256(s: &str) -> bool {
 
 pub(crate) fn indexed_upload(bytes: &[u8]) -> Outcome<IndexedUpload> {
     let state: State = serde_json::from_slice(bytes).map_err(|_| evidence_unverified())?;
+    validate_state(&state)?;
+    let upload_unresolved = state.build_id.is_none();
+    Ok(IndexedUpload {
+        app: state.app,
+        identity: state.identity,
+        digest: state.digest,
+        unresolved: upload_unresolved || state.draft_started.is_some() && state.draft_id.is_none(),
+        upload_unresolved,
+    })
+}
+
+fn validate_state(state: &State) -> Outcome {
     let number = |s: &str| archive::valid_number(s) && crate::config::version(s).is_some();
     if state.schema_version != 1
         || !release_asc::identifier(&state.app)
@@ -639,14 +665,7 @@ pub(crate) fn indexed_upload(bytes: &[u8]) -> Outcome<IndexedUpload> {
     {
         return Err(evidence_unverified());
     }
-    let upload_unresolved = state.build_id.is_none();
-    Ok(IndexedUpload {
-        app: state.app,
-        identity: state.identity,
-        digest: state.digest,
-        unresolved: upload_unresolved || state.draft_started.is_some() && state.draft_id.is_none(),
-        upload_unresolved,
-    })
+    Ok(())
 }
 
 #[derive(PartialEq, Eq, Serialize)]

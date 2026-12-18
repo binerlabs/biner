@@ -68,6 +68,7 @@ fn usage_errors_precede_any_operation() {
         &["guide", "--step", "16"],
         &["guide"],
         &["guide", "--text"],
+        &["guide", "--step", "06", "--with-contracts"],
         &["guide", "--step", "07", "--text", "--json"],
         &["guide", "--step", "07", "--text", "--compact"],
         &["init", "--execute", "--compact", "--json"],
@@ -166,8 +167,37 @@ fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
             .iter()
             .any(|c| matches!(c.as_str(), Some("release" | "ship")))
     );
+    for (minor, missing, selected) in [(34, "03", "00"), (35, "00", "03"), (37, "00", "01")] {
+        let version = format!("23.{minor}");
+        fs::write(root.join("AGENTS.md"), policy.replace("23.7", &version)).unwrap();
+        let mut book = format!("_Workflow v{version} local\n## Start Here\n## Workflow Map\n");
+        let numbers = (0..16).filter(|n| format!("{n:02}") != missing);
+        for n in numbers.clone() {
+            book += &format!("| {n:02} | input |\n");
+        }
+        book += "## Manual File Handoffs\n";
+        for n in numbers {
+            book += &format!(
+                "## {n:02} — Phase {n}\n**Manual inputs**\n**Prompt — copy**\nlocal-content-{n:02}\n**Expected output:** gate\n"
+            );
+        }
+        fs::write(&path, &book).unwrap();
+        let step = report(root, &["guide", "--step", selected, "--json"], 0);
+        assert!(
+            step["workflow"]["steps"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("local-content-{selected}"))
+        );
+        report(root, &["guide", "--step", missing, "--json"], 3);
+        assert_eq!(
+            report(root, &release_args, 0)["workflow"]["steps"][0]["section"],
+            "12 — Phase 12"
+        );
+        fs::write(&path, book.replace("## 04 —", "## 03 —")).unwrap();
+        report(root, &args, 3);
+    }
     fs::write(root.join("AGENTS.md"), &policy).unwrap();
-    fs::write(&path, &text).unwrap();
     fs::write(&path, text.replace("content-07", "changed-07")).unwrap();
     assert_ne!(
         report(root, &args, 0)["workflow"]["sha256"],

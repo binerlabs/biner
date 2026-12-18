@@ -13,7 +13,7 @@ pub(crate) struct Args {
     /// Exact app or staging directory. Never falls back to a newer master.
     #[arg(long, default_value = ".")]
     project: PathBuf,
-    /// Workflow step, 00 through 15. --compact returns indexed references and gates.
+    /// Local workflow step, 01–15 (00 in older layouts). --compact returns references and gates.
     #[arg(long,required_unless_present="command",value_parser=clap::value_parser!(u8).range(0..=15))]
     step: Option<u8>,
     /// Look up a command's applicable steps, or narrow a selected step's contract.
@@ -24,6 +24,9 @@ pub(crate) struct Args {
     /// Print only the selected step's exact Markdown after the same validation.
     #[arg(long, requires = "step", conflicts_with_all = ["json", "command"])]
     text: bool,
+    /// Append only the shared contracts cited in this step's prompt (Steps 05–15).
+    #[arg(long, requires = "text")]
+    with_contracts: bool,
 }
 const LEGACY_STEPS: [&[&str]; 16] = [
     &[],
@@ -74,6 +77,13 @@ const LEGACY_STEPS: [&[&str]; 16] = [
 // not an authorization or a release-readiness check.
 fn step_commands(workflow_minor: u16, step: usize) -> &'static [&'static str] {
     if workflow_minor >= 11 {
+        if workflow_minor >= 35 {
+            match step {
+                1 | 3 => return &["research"],
+                4..=6 => return &["brief"],
+                _ => {}
+            }
+        }
         match step {
             9 => &["qa", "test", "logs", "screenshot", "archive", "diagnose"],
             12 => &[
@@ -178,6 +188,58 @@ impl<'a> Index<'a> {
         json!({"section":self.headings[i].1,"lines":[r.start+1,r.end]})
     }
 }
+fn append_contracts(text: &mut String, shared: &[&str], step: &[&str]) -> Result<(), String> {
+    let invalid = || {
+        "Missing or ambiguous shared prompt contracts; read the local step and cited sections directly.".to_owned()
+    };
+    let mut citations = step.iter().filter(|s| s.starts_with("Shared contracts ("));
+    let (_, list) = citations
+        .next()
+        .and_then(|s| s.split_once("): "))
+        .ok_or_else(invalid)?;
+    if citations.next().is_some() {
+        return Err(invalid());
+    }
+    let mut sections = std::collections::BTreeMap::new();
+    let mut in_group = false;
+    let mut fenced = false;
+    let mut active: Option<(&str, usize)> = None;
+    // A final boundary closes the last section without including the workflow map.
+    for (i, line) in shared.iter().copied().chain(["### "]).enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if fenced || !(line.starts_with("### ") || line.starts_with("#### ")) {
+            continue;
+        }
+        if let Some((id, start)) = active.take()
+            && (shared[start + 1..i].iter().all(|s| s.trim().is_empty())
+                || sections.insert(id, start..i).is_some())
+        {
+            return Err(invalid());
+        }
+        if line.starts_with("### ") {
+            in_group = line.starts_with("### Shared OMP prompt contracts");
+        } else if in_group {
+            let (id, _) = line
+                .trim_start_matches("#### ")
+                .split_once(" — ")
+                .ok_or_else(invalid)?;
+            active = Some((id, i));
+        }
+    }
+    for item in list.split(';') {
+        let (id, _) = item.trim().split_once(' ').ok_or_else(invalid)?;
+        let range = sections.remove(id).ok_or_else(invalid)?;
+        text.push('\n');
+        for line in &shared[range] {
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
+    Ok(())
+}
+
 fn guide(args: &Args, compact: bool) -> Result<Value, String> {
     let host = crate::runtime::system_host().map_err(|e| e.message)?;
     config::check_project_input(Some(&args.project), &host).map_err(|e| e.message)?;
@@ -229,13 +291,23 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
             ));
         }
     }
-    if w.headings.len() != 19
+    let workflow_minor = w.version[3..]
+        .parse::<u16>()
+        .map_err(|_| "Invalid workflow version.")?;
+    // v23.34 retired 03; v23.35 renumbered discovery without moving 04–15.
+    let numbers = (0..LEGACY_STEPS.len()).filter(|&n| match workflow_minor {
+        0..=33 => true,
+        34 => n != 3,
+        _ => n != 0,
+    });
+    if w.headings.len() != 3 + numbers.clone().count()
         || !w.headings[0].1.starts_with("Start Here")
         || w.headings[1].1 != "Workflow Map"
         || w.headings[2].1 != "Manual File Handoffs"
     {
         return Err(format!(
-            "Read {workflow}: expected Start Here, Workflow Map, Manual File Handoffs and unique steps 00–15."
+            "Read {workflow}: expected Start Here, Workflow Map, Manual File Handoffs and unique steps for v{}.",
+            w.version
         ));
     }
     let contracts = identity::commands(args.command.as_deref(), false);
@@ -243,13 +315,9 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
         return Err("Unknown compiled command; inspect capabilities.".into());
     }
     let mut steps = Vec::new();
-    // Index::new has already validated the numeric v23 minor revision.
-    let workflow_minor = w.version[3..]
-        .parse::<u16>()
-        .map_err(|_| "Invalid workflow version.")?;
-    for n in 0..LEGACY_STEPS.len() {
+    for (offset, n) in numbers.enumerate() {
         let commands = step_commands(workflow_minor, n);
-        let i = n + 3;
+        let i = offset + 3;
         let invalid = || {
             format!(
                 "Read {workflow} Step {n:02}: check its heading, Workflow Map row, manual inputs, prompt and expected output."
@@ -267,7 +335,7 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
             continue;
         }
         let lines = &w.lines[w.range(i)];
-        let count = if n == 1 { 2 } else { 1 };
+        let count = if workflow_minor < 34 && n == 1 { 2 } else { 1 };
         for prefix in ["**Manual inputs", "**Prompt —", "**Expected output:"] {
             if lines.iter().filter(|l| l.starts_with(prefix)).count() != count {
                 return Err(invalid());
@@ -285,7 +353,11 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
         step["dependency"] = json!(row);
         step["commands"] = json!(commands);
         if !compact && args.step.is_some() {
-            step["text"] = json!(lines.join("\n"));
+            let mut text = lines.join("\n");
+            if args.with_contracts {
+                append_contracts(&mut text, &w.lines[w.range(0)], lines)?;
+            }
+            step["text"] = Value::String(text);
         } else {
             step["gates"] = json!(
                 lines
@@ -380,6 +452,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn contracts_follow_local_citations_and_fail_closed_on_drift() {
+        let group = [
+            "### Shared OMP prompt contracts",
+            "#### S01 — One",
+            "First rule",
+            "#### S02 — Two",
+            "Unrelated rule",
+            "#### S03 — Three",
+            "Last rule",
+        ];
+        let refs = ["Shared contracts (required): S03 Three; S01 One."];
+        let mut text = "Step".to_owned();
+        append_contracts(&mut text, &group, &refs).unwrap();
+        assert_eq!(
+            text,
+            "Step\n\n#### S03 — Three\nLast rule\n\n#### S01 — One\nFirst rule"
+        );
+        assert!(append_contracts(&mut text, &group[..5], &refs).is_err());
+        assert!(append_contracts(&mut text, &group, &[]).is_err());
+        let mut duplicate = group;
+        duplicate[3] = duplicate[1];
+        assert!(append_contracts(&mut text, &duplicate, &refs).is_err());
+    }
+
     #[test]
     fn exact_project_file_freshness_and_ambiguity() {
         let d = tempfile::tempdir().unwrap();

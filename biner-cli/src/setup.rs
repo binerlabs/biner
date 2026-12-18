@@ -9,6 +9,7 @@ use crate::{
 };
 mod attempt;
 pub(crate) mod discovery;
+mod readiness;
 
 use attempt::{Attempt, Saved};
 use serde::Serialize;
@@ -44,6 +45,10 @@ pub(crate) struct Args {
     /// RevenueCat can check a declared current offering and Test Store mappings without writing them.
     #[arg(long,value_parser=["asc","revenuecat","sentry","posthog","cloudkit","cloudflare"])]
     service: Option<String>,
+    /// Prioritize setup prerequisites, changes and later checks in the JSON plan.
+    /// Uses the same observations. Without --auth, remote state is not verified.
+    #[arg(long, requires = "json", conflicts_with = "execute")]
+    readiness: bool,
     /// Maximum concurrent independent read lanes. Use 1 for serial discovery.
     #[arg(long, default_value_t = DEFAULT_JOBS, value_parser = clap::value_parser!(u8).range(1..=3))]
     jobs: u8,
@@ -173,6 +178,8 @@ pub(crate) struct ResultFields {
     pub resumed_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readiness: Option<readiness::Summary>,
 }
 
 pub(crate) fn inspect(p: &AutomationProject, s: Service, d: Deadline) -> Outcome<Discovery> {
@@ -586,6 +593,7 @@ pub(crate) fn perform(
             only_blocked: false,
             refresh: false,
             checkpoint: false,
+            readiness: false,
         },
         r,
     )
@@ -598,6 +606,7 @@ struct Selection<'a> {
     only_blocked: bool,
     refresh: bool,
     checkpoint: bool,
+    readiness: bool,
 }
 
 type Approval = (String, Option<String>, Vec<(String, Vec<Change>)>);
@@ -924,6 +933,16 @@ fn perform_with(
     if execute_now && let Some(checkpoint) = checkpoint {
         checkpoint.replace(host, saved(&r.result.services))?;
     }
+    // Include the entire selected scope, even when --only-blocked hides
+    // historical rows from the detailed output.
+    if selection.readiness {
+        r.result.readiness = Some(readiness::Summary::new(
+            &r.result,
+            p.explicit_bundle.as_deref().unwrap_or(&p.root),
+            auth,
+            &selection,
+        ));
+    }
     let mut index = 0;
     r.result.services.retain(|_| {
         let keep = !hidden.contains(&index);
@@ -988,6 +1007,7 @@ pub(crate) fn run(args: Args) -> u8 {
                 only_blocked: args.only_blocked,
                 refresh: args.refresh,
                 checkpoint: true,
+                readiness: args.readiness,
             },
             r,
         )

@@ -93,6 +93,15 @@ fn decision(result: &Value) -> Value {
             "malformed_events",
         ],
     );
+    if let Some(readiness) = result.get("readiness").filter(|r| r.is_object()) {
+        let mut summary = json!({});
+        copy_fields(
+            readiness,
+            &mut summary,
+            &["action_groups", "integrations", "resume", "next", "mode"],
+        );
+        out["readiness"] = summary;
+    }
     for key in ["approval_digest", "submit_approval_digest"] {
         if result[key].is_string() {
             out[if key == "approval_digest" {
@@ -409,6 +418,17 @@ mod tests {
         assert!(v["result"]["review_plan"] == true);
         assert!(!v.to_string().contains("PRIVATE"));
     }
+    #[test]
+    fn readiness_retains_next_steps_without_private_project_paths() {
+        let value = decision(&json!({"readiness": {
+            "project": "/private/target", "mode": "plan", "next": ["inspect"]
+        }}));
+        assert_eq!(
+            value["readiness"],
+            json!({"mode":"plan","next":["inspect"]})
+        );
+    }
+
     #[test]
     fn untrusted_diagnostics_are_never_echoed() {
         for (code, cat) in [

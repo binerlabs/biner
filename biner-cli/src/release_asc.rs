@@ -1207,7 +1207,21 @@ impl<T: Transport> Asc<T> {
     }
 
     pub fn items(&mut self, draft: &str, d: Deadline) -> Outcome<Vec<ReviewItem>> {
-        let rows = self.list(
+        Self::parse_items(&self.item_rows(draft, false, d)?)
+    }
+
+    fn item_rows(
+        &mut self,
+        draft: &str,
+        include_event: bool,
+        d: Deadline,
+    ) -> Outcome<Vec<Resource>> {
+        let include = if include_event {
+            "appStoreVersion,inAppPurchaseVersion,appEvent"
+        } else {
+            "appStoreVersion,inAppPurchaseVersion"
+        };
+        self.list(
             &[
                 "review",
                 "items",
@@ -1215,11 +1229,61 @@ impl<T: Transport> Asc<T> {
                 "--submission",
                 draft,
                 "--include",
-                "appStoreVersion,inAppPurchaseVersion",
+                include,
                 "--paginate",
             ],
             d,
-        )?;
+        )
+    }
+
+    /// Read the event on the same submission items as the version, not the app's
+    /// event inventory. Missing relationships are not evidence of membership.
+    pub(crate) fn preflight_items(
+        &mut self,
+        draft: &str,
+        event: Option<&str>,
+        d: Deadline,
+    ) -> Outcome<(Vec<ReviewItem>, Option<String>)> {
+        if !identifier(draft) {
+            return Err(contract());
+        }
+        let rows = self.item_rows(draft, event.is_some(), d)?;
+        let items = Self::parse_items(&rows)?;
+        if items.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(contract());
+        }
+        let mut matched = None;
+        for row in &rows {
+            if row.attributes["state"] != "READY_FOR_REVIEW" {
+                return Err(Failed::blocked(
+                    "asc_review_item_not_ready",
+                    "Every staged item must be confirmed READY_FOR_REVIEW in the exact draft.",
+                ));
+            }
+            if let Some(expected) = event
+                && let Some(id) = row.review_relation("appEvent", "appEvents")?
+            {
+                if row
+                    .review_relation("appStoreVersion", "appStoreVersions")?
+                    .is_some()
+                    || row
+                        .review_relation("inAppPurchaseVersion", "inAppPurchaseVersions")?
+                        .is_some()
+                {
+                    return Err(contract());
+                }
+                if id == expected {
+                    if matched.is_some() {
+                        return Err(contract());
+                    }
+                    matched = Some(row.id("reviewSubmissionItems")?.to_owned());
+                }
+            }
+        }
+        Ok((items, matched))
+    }
+
+    fn parse_items(rows: &[Resource]) -> Outcome<Vec<ReviewItem>> {
         let mut items = rows
             .iter()
             .map(|row| {
