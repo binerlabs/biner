@@ -2,6 +2,9 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.41
+
+- Steps 05, 06 and 11 verify Figma access through required operations rather than a plan or seat list. Education is not an automatic blocker. Commercial rights remain separate from technical access.
 ## v23.40
 
 - Step 01 compares what users achieve the first time and why they come back. Separate repeat value from willingness to pay and flag weak assumptions.

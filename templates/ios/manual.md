@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.40
+# Checklist pemilik · v23.41
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -25,7 +25,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 ## Step 05
 
-- **Sebelum — Required:** Figma MCP terhubung, seat Full di paket Professional atau lebih tinggi.
+- **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
 - **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
 
 <a id="sesudah-step-06-sebelum-step-08"></a>
