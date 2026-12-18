@@ -10,11 +10,26 @@ biner ship --project ./Orchard --plan --json
 
 For a configured app, this previews the delivery stages without building, uploading, or submitting anything.
 
-## What makes it useful
+## Commands
 
-- **Catch setup issues early.** `biner doctor` checks your Mac and project without opening Xcode or booting a simulator.
-- **See what changed.** `biner qa` compares simulator screenshots pixel by pixel against approved designs and can bind QA evidence to a specific archive.
-- **Pick up where you stopped.** `biner ship` saves checkpoints so you can pause for visual review and resume the same run. Uploading a build and submitting it for review require distinct approvals.
+| Task | `biner` commands | What you can do |
+| --- | --- | --- |
+| Project setup | `doctor` `init` `scaffold` | Check your Mac, initialize a project, or generate a SwiftUI foundation. |
+| Configuration | `config` `version` `setup` | Validate settings, align app versions, and connect services. |
+| Development | `build` `run` `watch` | Build for the simulator, launch the app, and relaunch on changes. |
+| Simulator | `sim` `ui` `screenshot` | Change device settings, tap through flows, and capture screens. |
+| Testing | `test` `qa` | Run unit and UI tests, compare screenshots pixel by pixel, and bind QA evidence to an archive. |
+| Diagnostics | `logs` `diagnose` `profile` | Stream app logs, explain a failed run, and compare timings. |
+| Storefront | `localization` `assets` `metadata` | Check language coverage, package screenshots, and update store listings. |
+| Website | `deploy` | Build and deploy an Astro site to Cloudflare. |
+| Distribution | `archive` `release` | Verify a signed archive, export an IPA, or deliver a build to App Store Connect. |
+| End-to-end delivery | `ship` | Plan delivery, pause for visual review, and resume the same run. App Review submission requires separate approval. |
+| Monitoring | `status` `metrics` `portfolio` | Check delivery status, inspect app metrics, and compare apps. |
+| App Store research | `aso` | Research keywords and plan which ones to track. |
+| Discovery | `capabilities` `guide` | Inspect the installed CLI and find the relevant project workflow step. |
+| Maintenance | `git` `clean` `update` | Land a reviewed branch, prune old build logs, or update Biner. |
+
+Run `biner <command> --help` for options and subcommands.
 
 ## Try it locally
 
