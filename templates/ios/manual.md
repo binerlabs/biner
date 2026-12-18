@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.35
+# Checklist pemilik · v23.36
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -8,7 +8,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 - **Workflow:** OMP (`omp`), Biner (`biner`, mulai Step 07).
 - **Riset:** App Store Connect (`asc`) untuk cek portofolio, Ardia (`ardia`) untuk web interaktif lain. Pencarian publik lewat OMP.
-- **PDF · Step 04:** HTML/CSS → Google Chrome → PDF. Cek tiap halaman dengan Poppler (`pdfinfo`, `pdftotext`, `pdftoppm`). ReportLab opsional.
+- **PDF · Step 04:** HTML/CSS → Chrome → cek dengan Poppler. OMP menyimpan HTML, CSS, dan gambar di `PRODUCT_VISUAL_DESIGN_BRIEF.source/` untuk revisi.
 - **Proyek iOS:** `git`, GitHub (`gh`), `swift`, `xcodegen`, `xcodebuild`, `xcrun simctl`, `swiftlint`. CloudKit: `xcrun cktool`.
 - **Layanan app:** RevenueCat (`rc`), Sentry (`sentry`), PostHog (`posthog-cli`).
 - **Website:** Node.js (`node`, `npm`), Cloudflare (`cf`).

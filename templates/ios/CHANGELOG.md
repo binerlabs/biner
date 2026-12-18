@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.36
+
+- Step 04 keeps editable HTML, CSS and local assets in the research folder. Revisions use the saved source and verify the exported pages before replacing the single approved PDF.
+
 ## v23.35
 
 - Steps now run consecutively from 01 to 15. For v23.34 work in progress, map discovery 00 → 01, visual exploration 01 → 02 and product finalization 02 → 03. Match existing research sections by title and reuse approved work. Step 04 onward, filenames and approvals are unchanged.

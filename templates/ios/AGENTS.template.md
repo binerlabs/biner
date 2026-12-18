@@ -1,6 +1,6 @@
 # AGENTS.md
 
-_Studio policy v23.35 — Four discovery stages preserve owner approvals and delivery gates. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
+_Studio policy v23.36 — Step 04 preserves editable brief sources. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
 
 Shared, reusable project guidelines for Biner Labs native iOS apps and their Astro websites. This is the canonical project instruction file for **OMP (engineering and Figma design work) and any other agent working on the project**. Do not maintain a separate competing copy of these rules. The approved component-fidelity and automation-first owner-handoff contracts apply throughout; no third reusable component policy file is required.
 
@@ -14,7 +14,7 @@ Read the actual root `AGENTS.md` and `indiehacker.md` (or their explicitly appro
 
 **OMP research (01 → 02 → 03 → 04).** Work in the owner-designated local research folder. Save English artifacts there using the workflow filenames. Step 01 researches and validates opportunities in one pass. Present the three strongest app ideas with specific users, core workflows and feasible native MVPs. Recommend one with reasons. `PROFESSIONAL_B2C` is optional. Use dated evidence, economics and the 0–10 demand score to compare options, never as an automatic veto. Report gaps and confidence even when evidence is sparse.
 
-In Step 02, show one fresh concept board per turn and let the owner choose after viewing the boards. Step 03 refines the chosen concept, validates the business case and finalizes naming and research. Retain the separate owner approvals within this step; a recommendation or image request never approves a product or scope change. Resume from the last approved artifact. Step 04 produces the PDF brief for Step 05 from approved research.
+In Step 02, show one fresh concept board per turn and let the owner choose after viewing the boards. Step 03 refines the chosen concept, validates the business case and finalizes naming and research. Retain the separate owner approvals within this step; a recommendation or image request never approves a product or scope change. Resume from the last approved artifact. Step 04 retains the editable HTML, CSS and local assets in `PRODUCT_VISUAL_DESIGN_BRIEF.source/` in the research folder. Revise and re-export from those files, verify every page and keep the approved PDF as the single brief for Step 05.
 
 In Step 01, use OpenASO MCP directly in read-only mode for keyword discovery, popularity, difficulty and competing apps. Save dated results by query and storefront in `MARKET_DISCOVERY.md`. If access is missing, partial or rate-limited, record gaps and continue with public evidence. Never invent metrics or reject an idea on keyword scores alone. Reuse the evidence without OpenASO calls in Steps 02–06. From Step 07, use Biner first for setup and tracking; reuse fresh matching observations.
 
