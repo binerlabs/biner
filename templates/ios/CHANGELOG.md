@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.31
+
+- Steps 00–03 separate demand ranking from the simplest native MVP recommendation. Step 01A returns three concepts even with sparse evidence. Steps 02–03 carry the chosen implementation path and any approved scope adjustments into the existing handoffs. No new owner action or CLI requirement.
+
 ## v23.30
 
 - `indiehacker.md`: the OMP prompts for Steps 05–15 cite numbered contracts under Start Here › Shared OMP prompt contracts (S01–S22) instead of repeating them in every prompt (about 191 KB less, roughly 18%). The contract text is unchanged and every cited contract still applies in full. The ChatGPT Web prompts for Steps 00–04 stay self-contained.

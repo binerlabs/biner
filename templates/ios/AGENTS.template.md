@@ -1,6 +1,6 @@
 # AGENTS.md
 
-_Studio policy v23.30 — the OMP step prompts in indiehacker.md cite shared numbered contracts instead of repeating them (wording only; every rule and gate is unchanged). Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
+_Studio policy v23.31 — Steps 00–03 pair demand scores with a practical native MVP recommendation; owner approval and delivery gates are unchanged. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
 
 Shared, reusable project guidelines for Biner Labs native iOS apps and their Astro websites. This is the canonical project instruction file for **OMP (engineering and Figma design work) and any other agent working on the project**. Do not maintain a separate competing copy of these rules. The approved component-fidelity and automation-first owner-handoff contracts apply throughout; no third reusable component policy file is required.
 
