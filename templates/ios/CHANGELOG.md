@@ -4,6 +4,8 @@ Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App
 
 ## v23.57
 
+- Omit redundant mobile captions and compare adjacent layouts by task during design and review. Keep useful context and predictable controls.
+
 - Keep Steps 01–06 and consolidate delivery into Steps 07–11. Combine setup and development, website and creative, and App Store preparation through release. Keep QA and growth separate.
 - Resume by checkpoint without repeating verified work. Preserve provider, design, QA, submission and publication approvals. Use Biner 0.22.0+ for checkpoint-aware guide navigation or read local prompts directly on earlier binaries. Existing app copies keep their own numbering.
 
