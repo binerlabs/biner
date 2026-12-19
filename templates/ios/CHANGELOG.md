@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.46
+
+- Step 10 defaults to Ardia CLI for preview and live website QA in agent-owned background tabs. Use an isolated browser for unavailable or unsafe checks. Deployment approvals, required evidence and Step 04 PDF export stay unchanged.
+
 ## v23.45
 
 - Expressive, but composed: balance headline weight, side margins and spacing below system UI. Compare the unframed screen with its scaled presentations so device borders never consume the display. Layout examples are not fixed native dimensions.

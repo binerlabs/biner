@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.41
+# Checklist pemilik · v23.46
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -11,7 +11,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **PDF · Step 04:** HTML/CSS → Chrome → cek dengan Poppler. OMP menyimpan HTML, CSS, dan gambar di `PRODUCT_VISUAL_DESIGN_BRIEF.source/` untuk revisi.
 - **Proyek iOS:** `git`, GitHub (`gh`), `swift`, `xcodegen`, `xcodebuild`, `xcrun simctl`, `swiftlint`. CloudKit: `xcrun cktool`.
 - **Layanan app:** RevenueCat (`rc`), Sentry (`sentry`), PostHog (`posthog-cli`).
-- **Website:** Node.js (`node`, `npm`), Cloudflare (`cf`).
+- **Website:** Node.js (`node`, `npm`), Cloudflare (`cf`). OMP menguji situs lewat Ardia CLI di tab latar baru, atau browser terisolasi jika diperlukan. Tab kerja tidak perlu ditutup.
 - **MCP, bukan CLI:** OpenASO, Figma, Mobbin.
 
 ## Step 01

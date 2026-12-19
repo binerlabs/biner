@@ -1,6 +1,6 @@
 # AGENTS.md
 
-_Studio policy v23.45 — Expressive, but composed. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
+_Studio policy v23.46 — Ardia CLI for website QA. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
 
 Shared, reusable project guidelines for Biner Labs native iOS apps and their Astro websites. This is the canonical project instruction file for **OMP (engineering and Figma design work) and any other agent working on the project**. Do not maintain a separate competing copy of these rules. The approved component-fidelity and automation-first owner-handoff contracts apply throughout; no third reusable component policy file is required.
 
@@ -558,6 +558,8 @@ Use Biner first for supported PostHog operations; `setup --service posthog` uses
 - Use the verified canonical website URL from the app TOML for the home, `/privacy/`, and `/support/` pages. For new sites, propose a hostname from the approved app slug and studio TOML domain, and preserve existing verified URLs. Use the Apple Standard EULA unless an approved custom agreement applies. Write legal copy based on actual data practices, SDK settings, storage/sync, retention, user rights and verified contact information. Do not invent company details or publish legal claims without evidence. Add applicable deletion/privacy choices information when required. Obtain approval before deployment or DNS changes.
 
 ### Astro & Cloudflare website engineering
+
+- Default to Ardia CLI for browser QA of local previews and public website routes, before and after approved deployment. Read `skill://ardia` first. In a fresh QA session use `ardia browse open <url>` for a new background tab and `ardia browse set viewport <w> <h>` for off-screen responsive checks. Never attach to, focus, resize, capture or close owner tabs or windows. Close only the QA session's tabs with `ardia browse close`, including on failure. The profile is shared: do not change logins, clear shared data or automate provider dashboards. If Ardia is unavailable, unsafe or lacks a required check, use an isolated browser for that gap. Reuse valid evidence and report any remaining gaps; never waive a check.
 
 - Apply Approved Component Fidelity to all app-owned website controls and responsive component variants; verify actual fonts, CSS tokens, layout, interaction, accessible semantics and matched representative browser renders under Risk-Based QA & Bounded Execution. Reuse equivalent component evidence; still verify every required route/link and actual published site. Do not normalize the approved design into browser/UI-kit defaults.
 
