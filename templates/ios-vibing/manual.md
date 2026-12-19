@@ -1,0 +1,72 @@
+# Checklist pemilik · iOS Vibing v1.0.0
+
+Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
+
+## CLI dan alat pendukung
+
+Siapkan sesuai step, bukan semuanya di awal.
+
+- **Workflow:** OMP (`omp`), Biner (`biner`, mulai Step 07).
+- **Mulai Step 07:** App Store Connect (`asc`), Ardia (`ardia`) untuk web interaktif jika diperlukan.
+- **Proyek iOS:** `git`, GitHub (`gh`), `swift`, `xcodegen`, `xcodebuild`, `xcrun simctl`, `swiftlint`. CloudKit: `xcrun cktool`.
+- **Layanan app:** RevenueCat (`rc`), Sentry (`sentry`), PostHog (`posthog-cli`).
+- **Website:** Node.js (`node`, `npm`), Cloudflare (`cf`). OMP menguji situs lewat Ardia CLI di tab latar baru, atau browser terisolasi jika diperlukan. Tab kerja tidak perlu ditutup.
+- **MCP, bukan CLI:** OpenASO, Figma, Mobbin.
+
+<a id="figma-mcp"></a>
+
+## Step 05
+
+- **Mulai:** pakai satu set iOS Vibing di folder privat baru. Salin `AGENTS.template.md` sebagai `AGENTS.md`, bersama `indiehacker.md` dan `manual.md`. Mulai dari Step 05. Cukup ceritakan ide dan hal pertama yang ingin dicoba pengguna. Tidak perlu menyiapkan dokumen produk atau membuat file Figma sendiri.
+- **Contoh:** “Step 05. Bikin pelacak langganan. Gue pengen langsung tahu tagihan minggu ini. Coba tunjukin layar utamanya di Figma dulu.”
+- **Saat iterasi:** setujui lingkup edit Figma, lalu komentari layar yang terlihat. Minta perubahan di file yang sama. Memilih satu arah visual belum berarti menyetujui semua fitur atau peluncuran. Kalau pindah sesi, berikan tautan file hanya bila belum ditemukan.
+- **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
+- **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
+- **Alur pertama kali buka:** saat meninjau konsep, cek urutan 13 tahap di S23. Untuk tahap 7, siapkan minimal tiga ulasan pengguna asli jika tersedia. Pastikan ada sumber dan izin penggunaan kutipan, nama, foto profil, serta nilai bintang. Kalau belum cukup, tandai kekurangannya. Panduan dan referensi produk tidak menggantikan ulasan.
+- **Saat menyetujui produk baru:** periksa manfaat berkelanjutan dan biaya layanan untuk tiap aplikasi. Harga AS: Weekly US$1,99 per minggu dan Yearly US$34,99 per tahun diperpanjang otomatis. Lifetime US$39,99 sekali bayar untuk satu aplikasi jadi pilihan utama. Setujui perubahan secara eksplisit jika penawaran ini tidak cocok.
+
+<a id="sesudah-step-06-sebelum-step-08"></a>
+
+## Step 06
+
+- **Saat meninjau desain aplikasi baru:** telusuri 13 tahap dari pembuka sampai beranda dan bandingkan dua jalur kuis. Ubah satu jawaban dan cek apakah rekomendasi dan langkah pertama ikut berubah. Cek apakah cara menyajikan pilihan, alasan rekomendasi, dan hasil bertahap sesuai dengan produk. Hindari pola yang hanya mengganti teks dan gambar. Posisi elemen bebas dan gambar tidak wajib di setiap layar. Jika ada ilustrasi baru, pastikan asetnya berasal dari `generate_image` OMP, bukan vektor Figma. Setelah demo, geser minimal tiga ulasan dan coba navigasinya. Tiap kartu harus memperlihatkan foto profil, nama, bintang dan kutipan pengalaman pengguna. Di prototipe uji internal, pastikan label “Simulated review · Fictional user” terlihat pada setiap kartu simulasi. Jangan setujui kartu simulasi untuk produksi. Dari setiap kartu, pastikan pengguna melihat bagaimana jawaban membentuk rencana, lalu hasil personal, baru harga. Setelah pembelian atau pemulihan berhasil, pastikan rencana diterapkan dan langkah pertama tersedia di beranda. Hard paywall tetap tanpa tombol tutup, lewati, uji coba, atau harga harian. Pastikan opsi pemulihan pembelian dan tautan legal terlihat.
+- **Sebelum menyetujui:** cocokkan alur dan batas fitur dengan Product Decisions di halaman Specs. Setelah persetujuan, OMP menyimpan versi bernama. Jika akses atau penyimpanan versi gagal, lanjutkan di file yang sama setelah kendala selesai.
+- **Sesudah — Required:** link file Figma. Kirim sebelum Step 08 jika OMP belum punya.
+
+<a id="account-access"></a>
+
+## Step 07
+
+- **Sebelum — Required:** login hanya untuk layanan yang diperlukan dan belum aktif: RevenueCat (`rc auth login`), Apple Web (`asc web auth login`), GitHub (`gh auth login`), Sentry (`sentry auth login`), PostHog (`posthog-cli login`).
+- <a id="openaso-mcp"></a>**Sebelum — OpenASO:** buka app → Settings → MCP Server → Enable MCP server. Biarkan terbuka. Jika tidak tersedia, pekerjaan lain tetap lanjut; bukti yang belum tersedia tetap ditandai.
+
+<a id="apple-keys-and-vendor"></a>
+
+- **Sesudah — Jika diminta Apple:** [App Store Connect → Business](https://appstoreconnect.apple.com/), selesaikan item yang ditandai.
+- **Sesudah app dibuat — Required:** lengkapi hanya konfigurasi [RevenueCat](https://app.revenuecat.com/) yang belum valid:
+- App Store Connect API: Apps → app Apple → App Store Connect API configuration → Select existing key → pilih kunci studio yang disetujui → Save changes
+  - ATAU KALO MAU BUAT BARU: **API key dan nomor vendor:** jalankan perintah `rc setup apple` dari OMP. Setujui hanya App Store Connect API key. Tolak pembuatan In-App Purchase key baru.
+
+* **In-App Purchase key :** Apps → app Apple → In-app purchase key configuration → Select existing key → pilih kunci studio yang disetujui → Save changes.
+* Balas `RC07 selesai`.
+
+<a id="saat-step-09-menandatangani-aplikasi"></a>
+
+## Step 09
+
+- **Sebelum — Jika token CloudKit tidak valid:** buat Management Token untuk tim yang benar di [CloudKit Console](https://icloud.developer.apple.com/). Simpan lewat `xcrun cktool save-token --type management --force`.
+- **Saat signing:** pilih Allow di Keychain hanya jika alat dan sertifikat sesuai.
+- **Setelah menerima diff CloudKit:** cocokkan tim, container, dan perubahan Development → Production. Pilih Deploy Schema Changes, bukan Reset. Konfirmasi hasil ke OMP.
+
+## Step 10
+
+- **Sebelum — Jika sesi Cloudflare belum aktif:** `cf auth login`.
+- **Sekali per studio — Untuk deploy via Biner:** simpan `CLOUDFLARE_API_TOKEN` di env studio. Batasi ke akun dan zona studio. Tanpa token, OMP memakai `cf`.
+  - **Account:** Account Settings Read, Workers Scripts Edit, Email Routing Addresses Read.
+  - **Zone:** Zone Read, DNS Read, Workers Routes Edit, Email Routing Rules Read.
+- **Sesudah — Jika diminta:** klik tautan verifikasi penerusan email.
+- **Setelah situs live — Required:** kirim email uji dari akun lain ke alamat kontak app dengan subjek dari OMP. Cek inbox tujuan, Spam, dan All Mail. Balas “masuk” atau “tidak masuk”.
+
+## Step 12
+
+- **Sebelum — Hanya jika `publish_app_privacy` aktif dan sesi Apple Web belum aktif:** `asc web auth login`, selesaikan MFA, lalu konfirmasi ke OMP.
