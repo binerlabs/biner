@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.56
+
+- Raise the US Weekly subscription price for new apps from US$1.99 to US$3.99 per week. Yearly, Lifetime and existing apps’ approved terms remain unchanged.
+
 ## v23.55
 
 - Step 01 requires recent evidence of use or sales for a direct competitor per shortlisted idea, without category quotas or mandatory revenue data. Keep incomplete results in the research ledger until three ideas qualify for Step 02.

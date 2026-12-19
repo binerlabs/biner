@@ -1,4 +1,4 @@
-# Checklist pemilik · iOS Vibing v1.0.0
+# Checklist pemilik · iOS Vibing v1.0.1
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -23,7 +23,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
 - **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
 - **Alur pertama kali buka:** saat meninjau konsep, cek urutan 13 tahap di S23. Untuk tahap 7, siapkan minimal tiga ulasan pengguna asli jika tersedia. Pastikan ada sumber dan izin penggunaan kutipan, nama, foto profil, serta nilai bintang. Kalau belum cukup, tandai kekurangannya. Panduan dan referensi produk tidak menggantikan ulasan.
-- **Saat menyetujui produk baru:** periksa manfaat berkelanjutan dan biaya layanan untuk tiap aplikasi. Harga AS: Weekly US$1,99 per minggu dan Yearly US$34,99 per tahun diperpanjang otomatis. Lifetime US$39,99 sekali bayar untuk satu aplikasi jadi pilihan utama. Setujui perubahan secara eksplisit jika penawaran ini tidak cocok.
+- **Saat menyetujui produk baru:** periksa manfaat berkelanjutan dan biaya layanan untuk tiap aplikasi. Harga AS: Weekly US$3,99 per minggu dan Yearly US$34,99 per tahun diperpanjang otomatis. Lifetime US$39,99 sekali bayar untuk satu aplikasi jadi pilihan utama. Setujui perubahan secara eksplisit jika penawaran ini tidak cocok.
 
 <a id="sesudah-step-06-sebelum-step-08"></a>
 
