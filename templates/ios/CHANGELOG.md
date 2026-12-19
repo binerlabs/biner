@@ -2,6 +2,22 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.45
+
+- Expressive, but composed: balance headline weight, side margins and spacing below system UI. Compare the unframed screen with its scaled presentations so device borders never consume the display. Layout examples are not fixed native dimensions.
+
+## v23.44
+
+- Full iPhone 17 mockups show the status bar and Dynamic Island from exploration through scaled website and store previews. Native builds use system UI and safe areas; genuine captures stay untouched.
+
+## v23.43
+
+- Biner Design DNA now compares the layout beneath the artwork: first touch, focal object and visible feedback. Steps 01–06 distinguish interaction concepts from reskins, 08–09 preserve the approved structure, and 10–11 adapt it for web and store placements. No new owner action or CLI requirement.
+
+## v23.42
+
+- Biner Design DNA connects concept selection and the visual brief (01–04) to design and audit (05–06), native implementation and QA (08–09), the website (10) and App Store artwork (11). Revise interchangeable work before it advances. Preserve approved scope and existing handoffs.
+
 ## v23.41
 
 - Steps 05, 06 and 11 verify Figma access through required operations rather than a plan or seat list. Education is not an automatic blocker. Commercial rights remain separate from technical access.

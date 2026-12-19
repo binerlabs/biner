@@ -1,6 +1,6 @@
 # AGENTS.md
 
-_Studio policy v23.41 — Capability-based Figma access. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
+_Studio policy v23.45 — Expressive, but composed. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
 
 Shared, reusable project guidelines for Biner Labs native iOS apps and their Astro websites. This is the canonical project instruction file for **OMP (engineering and Figma design work) and any other agent working on the project**. Do not maintain a separate competing copy of these rules. The approved component-fidelity and automation-first owner-handoff contracts apply throughout; no third reusable component policy file is required.
 
@@ -238,6 +238,25 @@ Follow the supplied design and product behavior. A feature is complete only when
 
 - Carry the custom-icon policy and app-specific icon family, semantic asset IDs, placements, variants, accessibility, and exception register through discovery, research, PDF and design/implementation handoffs. If an old brief unintentionally defaults to generic symbols, treat it as a policy discrepancy, not an approved exception; reconcile the affected references with the owner before affected work. Keep native behaviors and explicitly approved product decisions intact.
 - In an authorized design task OMP creates or reuses approved artwork with generate_image, adds actual masters/variants to the shared design system and keeps semantic mappings on the Specs page. In implementation/QA tasks OMP imports approved assets into `Assets.xcassets` and uses a reusable asset-backed icon component; report missing artwork as a targeted Figma design revision rather than silently falling back to `Image(systemName:)`, `systemImage:` convenience APIs, icon libraries or emoji for app-owned controls. Audit rendered UI and source usage against documented system/official/owner-approved exceptions; do not treat system-owned rendering as a violation.
+
+## Biner Design DNA
+
+**Expressive, but composed.** Judge spacing from the visible display edge, not the outer mockup bounds. Put bezels outside the display. Leave the system overlay at its device geometry; adjust the content below it. Align the visible edges of headings and supporting text, account for heavy type and rounded corners, and leave room between the title, supporting copy and first control. A bold heading should not overpower the task. Inspect both the actual-size screen and its smallest intended preview. Preserve intentional full-bleed artwork, Dynamic Type and platform safe areas; do not turn one design's measurements into universal insets.
+
+**Show the device context.** Every full iPhone 17 mockup includes one legible iOS status bar (time, cellular, Wi-Fi, battery) and a centered Dynamic Island. Carry them through concept boards, briefs, prototype states and phone previews in web and store artwork. Reuse one device overlay in Figma, scale it with the screen and keep content and touch targets clear of the safe area. Check contrast in each appearance. This is system UI, not a branded header. Never draw either in app code, add them to a bare web page, alter genuine captures or duplicate hardware already shown by a device frame. Respect the actual target device, intentional detail crops and placement rules.
+
+**Design an experience, not a page.** Start with the user's hand, the object of the task and the change they need to see. Place information where the decision happens. A corner can stay empty. A wordmark, top-right metadata, rules, centered hero and full-width bottom button are not a default shell. Keep familiar navigation and controls where they help; do not impose a new signature layout across products.
+
+- **Test the skeleton.** Mentally strip away decorative art, copy and color, retaining the footprint of functional objects and touch targets. Compare the focal point, first touch and where feedback settles. If competing directions are the same stack with different skins, redesign the weaker interaction before advancing. A board's editorial grid is not the app's grid.
+- **Make the focal object earn its space.** Where useful, let people act directly on it and see the result there. Explore scale, off-center balance, depth, edges and responsive motion as the task warrants. Keep actions discoverable, reachable, labeled and operable without precision gestures, motion or vibration. Do not crop essential content, force 3D or turn settings into a spectacle.
+
+Use Not Boring as a benchmark for inventiveness, not a house style to copy. Mobbin informs familiar controls, flows and recovery; derive the art direction from what this product lets someone do. For new or intentionally redesigned work, apply these tests within the existing design and verification gates:
+
+- **Recognize it at rest.** Mentally cover the name and logo. What about the composition, type, artwork or representation of real data still identifies this experience? A stock dashboard with bespoke icons fails. Carry the same visual logic into quiet states without competing with the task.
+- **Feel it in use.** Make the main action change the focal element in a way that explains the result. For example, a mixer could let someone drag sound sources closer to hear them grow louder, with equivalent labeled level controls. Choose a metaphor specific to the task. Keep repeat actions fast, use haptics only where informative and supported, and preserve meaning without motion, sound or touch feedback.
+- **Recognize it beyond the app.** Adapt the signature outcome to the responsive website and static store artwork. At narrow width or thumbnail scale, can someone see the real benefit and a distinctive product detail without relying on a slogan? Preserve approved UI, truthful claims and placement rules.
+
+Generic work cannot pass on polish alone. Revise the affected composition or interaction and inspect it again. If blocked, identify the failing surface and missing proof at the existing gate; continue independent work. Preserve approved designs and scope: correct implementation drift, but route any necessary design change through the existing approval process. Do not infer interaction quality from a still or claim physical feedback from simulator playback.
 
 ## UI design research (Mobbin)
 
