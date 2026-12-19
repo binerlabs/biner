@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.57
+# Checklist pemilik · v23.58
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -80,6 +80,8 @@ Setup dan pengembangan berjalan dalam satu step. Jika ada akses yang belum terse
 - **Setelah situs live — Required:** kirim email uji dari akun lain ke alamat kontak app dengan subjek dari OMP. Cek inbox tujuan, Spam, dan All Mail. Balas “masuk” atau “tidak masuk”.
 
 ## Step 10
+
+- **Sebelum audit metadata:** biarkan [OpenASO](#openaso-mcp) terbuka. Untuk aplikasi baru, tinjau ringkasan 50 locale, judul dan kata kunci lokal, serta selisih dari App Store Connect. Screenshot tetap dalam bahasa Inggris. Jika riset pasar tertentu tidak tersedia, tinjau bukti pengganti dan putuskan pengecualiannya bersama persetujuan metadata. Tidak perlu memasukkan terjemahan satu per satu.
 
 - **Saat diminta:** periksa target aplikasi, versi, build, metadata, pembelian, event peluncuran, dan mode rilis. Setujui perubahan serta upload sesuai lingkupnya. Beri persetujuan eksplisit terpisah untuk pengajuan ke App Review dan otorisasi rilis sesuai mode yang dipilih. Menunggu Apple tidak memerlukan upload ulang.
 
