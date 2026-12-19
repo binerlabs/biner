@@ -2,6 +2,38 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.54
+
+- Require a review carousel at stage 7. Each review has a portrait, name, star rating and first-person quote. Product evidence does not replace reviews. Keep clearly labeled fictional cards confined to internal test prototypes and verify all review content and permissions before production.
+
+## v23.53
+
+- Require all 13 first-use stages for new apps, from emotional hook to main experience. Show verified social proof or checkable trust evidence before plan assembly and the personalized result. Verify the order, answer changes and activation across design and implementation.
+
+## v23.52
+
+- Use approved or OMP-generated imagery when it clarifies an action or expresses the product’s character. Neither illustrated nor image-free onboarding is the default.
+
+## v23.51
+
+- Keep the personalized onboarding journey and paid access rules. Let each product determine layout, pacing, interaction and where artwork helps.
+
+## v23.50
+
+- Use OMP `generate_image` for prototype and production art. A branching quiz shapes the recommendation, preview and first action. Pair verified social proof with illustrated walkthroughs where reviews are unavailable. Keep design notes off the cards.
+
+## v23.49
+
+- Use original OMP-generated illustrations and a swipeable pre-paywall carousel with at least three distinct stories or product demonstrations. People can continue from any card.
+
+## v23.48
+
+- New apps use illustrated, answer-driven onboarding. Show why the recommendation fits, reveal the first action in stages and show a verified user story or a concrete product example before the paywall. Keep labeled fictional stories in separate internal prototypes only.
+
+## v23.47
+
+- New apps personalize the first session before a non-dismissible paywall. Weekly US$1.99 and Yearly US$34.99 renew automatically; Lifetime US$39.99 is the featured one-time purchase per app. No trial or daily equivalents. Existing apps retain their approved terms.
+
 ## v23.46
 
 - Step 10 defaults to Ardia CLI for preview and live website QA in agent-owned background tabs. Use an isolated browser for unavailable or unsafe checks. Deployment approvals, required evidence and Step 04 PDF export stay unchanged.
