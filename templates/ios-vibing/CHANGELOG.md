@@ -1,5 +1,9 @@
 # iOS Vibing changelog
 
+## 2.0.2 — Onboarding review cards
+
+- Develop and ship the complete S23 onboarding review carousel with fictional cards where genuine reviews are unavailable. Remove the internal-only variant and card-label requirement. Keep genuine-review permissions and unrelated storefront and marketing rules.
+
 ## 2.0.1 — MCP-first Figma prototype QA
 
 - Adopt studio v23.59 prototype QA for Steps 05–06. Reuse valid playback evidence and open Ardia only for missing interaction proof. Keep the full audit and simulator QA requirements.

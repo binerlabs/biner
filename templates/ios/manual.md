@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.59
+# Checklist pemilik · v23.60
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -24,7 +24,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 ## Step 03
 
-- **Alur pertama kali buka:** saat meninjau konsep, cek urutan 13 tahap di S23. Untuk tahap 7, siapkan minimal tiga ulasan pengguna asli jika tersedia. Pastikan ada sumber dan izin penggunaan kutipan, nama, foto profil, serta nilai bintang. Kalau belum cukup, tandai kekurangannya. Panduan dan referensi produk tidak menggantikan ulasan.
+- **Alur pertama kali buka:** saat meninjau konsep, cek urutan 13 tahap di S23. Untuk tahap 7, cek minimal tiga kartu lengkap. Kalau ulasan asli belum cukup, gunakan kartu fiktif dengan foto profil sintetis, nama fiktif, bintang, dan kutipan karangan. Untuk ulasan asli yang dipakai, cek sumber dan izin penggunaannya. Panduan dan referensi produk tidak menggantikan ulasan.
 - **Saat menyetujui produk baru:** periksa manfaat berkelanjutan dan biaya layanan untuk tiap aplikasi. Harga AS: Weekly US$3,99 per minggu dan Yearly US$34,99 per tahun diperpanjang otomatis. Lifetime US$39,99 sekali bayar untuk satu aplikasi jadi pilihan utama. Setujui perubahan secara eksplisit jika penawaran ini tidak cocok.
 
 <a id="figma-mcp"></a>
@@ -38,7 +38,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 ## Step 06
 
-- **Saat meninjau desain aplikasi baru:** telusuri 13 tahap dari pembuka sampai beranda dan bandingkan dua jalur kuis. Ubah satu jawaban dan cek apakah rekomendasi dan langkah pertama ikut berubah. Cek apakah cara menyajikan pilihan, alasan rekomendasi, dan hasil bertahap sesuai dengan produk. Hindari pola yang hanya mengganti teks dan gambar. Posisi elemen bebas dan gambar tidak wajib di setiap layar. Jika ada ilustrasi baru, pastikan asetnya berasal dari `generate_image` OMP, bukan vektor Figma. Setelah demo, geser minimal tiga ulasan dan coba navigasinya. Tiap kartu harus memperlihatkan foto profil, nama, bintang dan kutipan pengalaman pengguna. Di prototipe uji internal, pastikan label “Simulated review · Fictional user” terlihat pada setiap kartu simulasi. Jangan setujui kartu simulasi untuk produksi. Dari setiap kartu, pastikan pengguna melihat bagaimana jawaban membentuk rencana, lalu hasil personal, baru harga. Setelah pembelian atau pemulihan berhasil, pastikan rencana diterapkan dan langkah pertama tersedia di beranda. Hard paywall tetap tanpa tombol tutup, lewati, uji coba, atau harga harian. Pastikan opsi pemulihan pembelian dan tautan legal terlihat.
+- **Saat meninjau desain aplikasi baru:** telusuri 13 tahap dari pembuka sampai beranda dan bandingkan dua jalur kuis. Ubah satu jawaban dan cek apakah rekomendasi dan langkah pertama ikut berubah. Cek apakah cara menyajikan pilihan, alasan rekomendasi, dan hasil bertahap sesuai dengan produk. Hindari pola yang hanya mengganti teks dan gambar. Posisi elemen bebas dan gambar tidak wajib di setiap layar. Jika ada ilustrasi baru, pastikan asetnya berasal dari `generate_image` OMP, bukan vektor Figma. Setelah demo, geser minimal tiga ulasan dan coba navigasinya. Tiap kartu harus memperlihatkan foto profil, nama, bintang, dan kutipan. Kartu fiktif boleh dipakai langsung di aplikasi. Dari setiap kartu, pastikan pengguna melihat bagaimana jawaban membentuk rencana, lalu hasil personal, baru harga. Setelah pembelian atau pemulihan berhasil, pastikan rencana diterapkan dan langkah pertama tersedia di beranda. Hard paywall tetap tanpa tombol tutup, lewati, uji coba, atau harga harian. Pastikan opsi pemulihan pembelian dan tautan legal terlihat.
 - **Sesudah — Required:** link file Figma. Kirim sebelum pengembangan di Step 07 jika OMP belum punya.
 
 <a id="account-access"></a>

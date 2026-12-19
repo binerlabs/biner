@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.60
+
+- Develop and ship the complete S23 onboarding review carousel with fictional cards where genuine reviews are unavailable. Remove the internal-only variant and card-label requirement. Keep genuine-review permissions and unrelated storefront and marketing rules.
+
 ## v23.59
 
 - Steps 05–06 start prototype QA with Figma MCP and reuse valid playback evidence. Use Ardia CLI only for missing interaction proof in Present mode. Step 04 carries this rule into the design handoff. Required coverage and Step 08 simulator QA stay unchanged.
