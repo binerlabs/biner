@@ -13,7 +13,7 @@ pub(crate) struct Args {
     /// Exact app or staging directory. Never falls back to a newer master.
     #[arg(long, default_value = ".")]
     project: PathBuf,
-    /// Local workflow step, 01–15 (00 in older layouts). --compact returns references and gates.
+    /// Local step: iOS 01–11, iOS Vibing 05–11, older studio layouts up to 00–15.
     #[arg(long,required_unless_present="command",value_parser=clap::value_parser!(u8).range(0..=15))]
     step: Option<u8>,
     /// Look up a command's applicable steps, or narrow a selected step's contract.
@@ -24,7 +24,7 @@ pub(crate) struct Args {
     /// Print only the selected step's exact Markdown after the same validation.
     #[arg(long, requires = "step", conflicts_with_all = ["json", "command"])]
     text: bool,
-    /// Append only the shared contracts cited in this step's prompt (Steps 05–15).
+    /// Append shared contracts cited by the prompt and its checkpoints, once in citation order.
     #[arg(long, requires = "text")]
     with_contracts: bool,
 }
@@ -72,6 +72,7 @@ const LEGACY_STEPS: [&[&str]; 16] = [
     ],
     &["metrics", "portfolio", "status", "aso", "deploy"],
 ];
+const QA_COMMANDS: &[&str] = &["qa", "test", "logs", "screenshot", "archive", "diagnose"];
 // v23.11 separates native QA/archive from binary delivery. Keep the legacy
 // map for existing project-local v23.0–v23.10 copies; this is navigation,
 // not an authorization or a release-readiness check.
@@ -85,7 +86,7 @@ fn step_commands(workflow_minor: u16, step: usize) -> &'static [&'static str] {
             }
         }
         match step {
-            9 => &["qa", "test", "logs", "screenshot", "archive", "diagnose"],
+            9 => QA_COMMANDS,
             12 => &[
                 "metadata",
                 "version",
@@ -102,6 +103,71 @@ fn step_commands(workflow_minor: u16, step: usize) -> &'static [&'static str] {
         LEGACY_STEPS[step]
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Studio(u16),
+    Vibing,
+}
+
+impl Layout {
+    fn consolidated(self) -> bool {
+        matches!(self, Self::Studio(57..) | Self::Vibing)
+    }
+
+    fn includes(self, n: usize) -> bool {
+        match self {
+            Self::Studio(0..=33) => true,
+            Self::Studio(34) => n != 3,
+            Self::Studio(35..=56) => n != 0,
+            Self::Studio(_) => (1..=11).contains(&n),
+            Self::Vibing => (5..=11).contains(&n),
+        }
+    }
+
+    fn commands(self, n: usize) -> &'static [&'static str] {
+        if let Self::Studio(minor) = self
+            && (!self.consolidated() || n < 7)
+        {
+            return step_commands(minor, n);
+        }
+        match n {
+            7 => &[
+                "init",
+                "scaffold",
+                "config",
+                "setup",
+                "status",
+                "doctor",
+                "build",
+                "run",
+                "aso",
+                "test",
+                "logs",
+                "screenshot",
+                "ui",
+                "sim",
+                "watch",
+                "diagnose",
+                "localization",
+            ],
+            8 => QA_COMMANDS,
+            9 => &["deploy", "aso", "qa", "assets", "metadata"],
+            10 => &[
+                "metadata",
+                "version",
+                "localization",
+                "aso",
+                "assets",
+                "release",
+                "status",
+                "ship",
+            ],
+            11 => LEGACY_STEPS[15],
+            _ => &[], // Vibing design does not use the studio PDF brief.
+        }
+    }
+}
+
 fn source(root: &Path, name: &str) -> Result<String, String> {
     let error = || {
         format!(
@@ -117,7 +183,7 @@ fn source(root: &Path, name: &str) -> Result<String, String> {
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(format!(
-            "The selected folder has no {name}. Steps 05–15 expect the approved AGENTS.md and indiehacker.md copies at the app root (Step 05 manual inputs); have them placed there. Never substitute another app's copy or the Biner master."
+            "The selected folder has no {name}. Place the matching approved policy and workflow copies at the project root. Never substitute another app's copy or the Biner master."
         ));
     }
     if operation::owned_path(root, &path, false).is_err() {
@@ -141,6 +207,7 @@ struct Index<'a> {
     lines: Vec<&'a str>,
     headings: Vec<(usize, &'a str)>,
     version: &'a str,
+    layout: Layout,
 }
 impl<'a> Index<'a> {
     fn new(input: &'a str, name: &str, marker: &str) -> Result<Self, String> {
@@ -156,15 +223,27 @@ impl<'a> Index<'a> {
             if fenced {
                 continue;
             }
-            if let Some(raw) = line.strip_prefix(marker) {
+            let vibing = line.strip_prefix("_iOS Vibing v");
+            if let Some(raw) = line.strip_prefix(marker).or(vibing) {
                 let v = raw.split_whitespace().next().unwrap_or_default();
-                if !v.starts_with("23.")
-                    || v[3..].parse::<u16>().is_err()
-                    || version.replace(v).is_some()
+                let invalid = || format!("Read {name}: ambiguous or unsupported version header.");
+                let layout = if v.starts_with("2.") {
+                    let mut parts = v.split('.');
+                    if parts.clone().count() != 3 || parts.any(|p| p.parse::<u16>().is_err()) {
+                        return Err(invalid());
+                    }
+                    Layout::Vibing
+                } else {
+                    Layout::Studio(
+                        v.strip_prefix("23.")
+                            .and_then(|minor| minor.parse().ok())
+                            .ok_or_else(invalid)?,
+                    )
+                };
+                if vibing.is_some() != (marker == "_Studio policy v" && layout == Layout::Vibing)
+                    || version.replace((v, layout)).is_some()
                 {
-                    return Err(format!(
-                        "Read {name}: ambiguous or unsupported {marker} header."
-                    ));
+                    return Err(invalid());
                 }
             }
             if let Some(title) = line.strip_prefix("## ") {
@@ -174,10 +253,13 @@ impl<'a> Index<'a> {
         if fenced || headings.is_empty() {
             return Err(format!("Read {name}: incomplete section or code fence."));
         }
+        let (version, layout) =
+            version.ok_or_else(|| format!("Read {name}: missing version header."))?;
         Ok(Self {
             lines,
             headings,
-            version: version.ok_or_else(|| format!("Read {name}: missing {marker} header."))?,
+            version,
+            layout,
         })
     }
     fn range(&self, i: usize) -> std::ops::Range<usize> {
@@ -228,8 +310,26 @@ fn append_contracts(text: &mut String, shared: &[&str], step: &[&str]) -> Result
             active = Some((id, i));
         }
     }
-    for item in list.split(';') {
-        let (id, _) = item.trim().split_once(' ').ok_or_else(invalid)?;
+    let mut ids = Vec::new();
+    if let Some(common) = list.strip_prefix("read and apply ") {
+        let (common, _) = common.split_once(" in full under ").ok_or_else(invalid)?;
+        ids.extend(common.split(", "));
+        for line in step.iter().filter(|l| l.starts_with("CHECKPOINT — ")) {
+            if let Some((_, extra)) = line.split_once(" (also apply ") {
+                for id in extra.strip_suffix(')').ok_or_else(invalid)?.split(", ") {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    } else {
+        for item in list.split(';') {
+            let (id, _) = item.trim().split_once(' ').ok_or_else(invalid)?;
+            ids.push(id);
+        }
+    }
+    for id in ids {
         let range = sections.remove(id).ok_or_else(invalid)?;
         text.push('\n');
         for line in &shared[range] {
@@ -291,15 +391,7 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
             ));
         }
     }
-    let workflow_minor = w.version[3..]
-        .parse::<u16>()
-        .map_err(|_| "Invalid workflow version.")?;
-    // v23.34 retired 03; v23.35 renumbered discovery without moving 04–15.
-    let numbers = (0..LEGACY_STEPS.len()).filter(|&n| match workflow_minor {
-        0..=33 => true,
-        34 => n != 3,
-        _ => n != 0,
-    });
+    let numbers = (0..LEGACY_STEPS.len()).filter(|&n| w.layout.includes(n));
     if w.headings.len() != 3 + numbers.clone().count()
         || !w.headings[0].1.starts_with("Start Here")
         || w.headings[1].1 != "Workflow Map"
@@ -316,7 +408,7 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
     }
     let mut steps = Vec::new();
     for (offset, n) in numbers.enumerate() {
-        let commands = step_commands(workflow_minor, n);
+        let commands = w.layout.commands(n);
         let i = offset + 3;
         let invalid = || {
             format!(
@@ -335,9 +427,44 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
             continue;
         }
         let lines = &w.lines[w.range(i)];
-        let count = if workflow_minor < 34 && n == 1 { 2 } else { 1 };
-        for prefix in ["**Manual inputs", "**Prompt —", "**Expected output:"] {
+        let count = if matches!(w.layout, Layout::Studio(0..=33)) && n == 1 {
+            2
+        } else {
+            1
+        };
+        let checkpoints = match (w.layout.consolidated(), n) {
+            (true, 7 | 9) => 2,
+            (true, 10) => 3,
+            _ => 0,
+        };
+        let inputs = if checkpoints > 0 {
+            "**Inputs by checkpoint**"
+        } else if w.layout == Layout::Vibing && n == 5 {
+            "**Start here with an idea.**"
+        } else {
+            "**Manual inputs"
+        };
+        for prefix in [inputs, "**Prompt —", "**Expected output:"] {
             if lines.iter().filter(|l| l.starts_with(prefix)).count() != count {
+                return Err(invalid());
+            }
+        }
+        let mut checkpoint_gates = Vec::new();
+        if checkpoints > 0 {
+            let mut outputs = lines
+                .iter()
+                .skip_while(|l| !l.starts_with("**Expected output:"));
+            for title in lines.iter().filter_map(|l| l.strip_prefix("CHECKPOINT — ")) {
+                let title = title
+                    .split_once(" (also apply ")
+                    .map_or(title, |(name, _)| name);
+                let prefix = format!("**{title}:**");
+                let gate = outputs
+                    .find(|l| l.starts_with(&prefix))
+                    .ok_or_else(invalid)?;
+                checkpoint_gates.push(*gate);
+            }
+            if checkpoint_gates.len() != checkpoints {
                 return Err(invalid());
             }
         }
@@ -365,6 +492,8 @@ fn guide(args: &Args, compact: bool) -> Result<Value, String> {
                     .filter(
                         |l| l.starts_with("**Expected output:") || l.starts_with("**Owner handoff")
                     )
+                    .copied()
+                    .chain(checkpoint_gates)
                     .collect::<Vec<_>>()
             );
         }

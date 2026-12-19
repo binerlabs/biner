@@ -79,10 +79,7 @@ fn usage_errors_precede_any_operation() {
     }
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
 }
-#[test]
-fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+fn guide_policy(header: &str) -> String {
     let titles = [
         "How to use this file",
         "Pinned Environment & Target Discovery",
@@ -96,10 +93,86 @@ fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
         "Command-line tools",
         "Release and post-launch",
     ];
-    let policy = format!(
-        "_Studio policy v23.7 local\n## {}\n",
-        titles.join("\nLocal rule\n## ")
-    );
+    format!("{header} local\n## {}\n", titles.join("\nLocal rule\n## "))
+}
+
+#[test]
+fn guide_consolidates_commands_and_checkpoint_evidence_without_crossing_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join("indiehacker.md");
+    for (header, version, first) in [
+        ("_Studio policy v23.57", "23.57", 1),
+        ("_iOS Vibing v2.0.0", "2.0.0", 5),
+    ] {
+        fs::write(root.join("AGENTS.md"), guide_policy(header)).unwrap();
+        let mut book = format!(
+            "_Workflow v{version} local\n## Start Here\n### Shared OMP prompt contracts\n#### S01 — Common\nBase\n#### S02 — Extra\nAdditional\n## Workflow Map\n"
+        );
+        for n in first..=11 {
+            book += &format!("| {n:02} | input |\n");
+        }
+        book += "## Manual File Handoffs\n";
+        for n in first..=11 {
+            book += &format!("## {n:02} — Phase {n}\n");
+            if n == 10 {
+                book += "**Inputs by checkpoint**\n**Prompt — copy**\n```\nShared contracts (mandatory): read and apply S01 in full under Shared OMP prompt contracts.\nCHECKPOINT — Delivery (also apply S02)\nCHECKPOINT — Event\nCHECKPOINT — Submission (also apply S02)\n```\n**Expected output:** verified\n**Delivery:** receipt\n**Event:** staged\n**Submission:** approval\n";
+            } else {
+                book += if first == 5 && n == 5 {
+                    "**Start here with an idea.**\n"
+                } else {
+                    "**Manual inputs**\n"
+                };
+                book += "**Prompt — copy**\nlocal\n**Expected output:** verified\n";
+            }
+        }
+        fs::write(&path, &book).unwrap();
+        let release = ["guide", "--command", "release", "--compact", "--json"];
+        let result = report(root, &release, 0);
+        assert_eq!(result["workflow_version"], version);
+        let steps = result["workflow"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["section"], "10 — Phase 10");
+        assert_eq!(steps[0]["gates"][3], "**Submission:** approval");
+        let out = call(
+            root,
+            &["guide", "--step", "10", "--text", "--with-contracts"],
+        );
+        assert!(out.status.success());
+        let body = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(body.matches("#### S02").count(), 1);
+        assert!(body.ends_with("#### S01 — Common\nBase\n\n#### S02 — Extra\nAdditional\n"));
+        report(root, &["guide", "--step", "05", "--json"], 0);
+        report(root, &["guide", "--step", "12", "--json"], 3);
+        for command in ["brief", "research"] {
+            report(
+                root,
+                &["guide", "--command", command, "--json"],
+                if first == 5 { 3 } else { 0 },
+            );
+        }
+        fs::write(&path, book.replace("**Event:** staged", "")).unwrap();
+        report(root, &release, 3);
+        fs::write(&path, book.replace("also apply S02", "also apply S99")).unwrap();
+        assert_eq!(
+            call(
+                root,
+                &["guide", "--step", "10", "--text", "--with-contracts"]
+            )
+            .status
+            .code(),
+            Some(3)
+        );
+        fs::write(&path, book.replace(version, "23.56")).unwrap();
+        report(root, &release, 3);
+    }
+}
+
+#[test]
+fn guide_selects_only_app_local_step_and_refuses_missing_rules_or_drift() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let policy = guide_policy("_Studio policy v23.7");
     let mut text = "_Workflow v23.7 local\n## Start Here\n## Workflow Map\n".to_owned();
     for n in 0..16 {
         text += &format!("| {n:02} | approved input |\n");

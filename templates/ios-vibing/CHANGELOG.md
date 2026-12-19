@@ -1,5 +1,10 @@
 # iOS Vibing changelog
 
+## 2.0.0 — Seven-step workflow
+
+- Keep direct Figma entry at Step 05 and consolidate delivery into Steps 07–11. Combine setup and development, website and creative, and App Store preparation through release. Keep QA and growth separate.
+- Resume by checkpoint without repeating verified work. Preserve provider, design, QA, submission and publication approvals. Use Biner 0.22.0+ for checkpoint-aware guide navigation or read local prompts directly on earlier binaries. Existing app copies keep their own numbering.
+
 ## 1.0.1 — Weekly pricing for new apps
 
 - Match studio v23.56: US$3.99 per week for new apps in the US storefront. Yearly, Lifetime and existing apps’ approved terms remain unchanged.

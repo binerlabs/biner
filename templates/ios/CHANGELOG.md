@@ -2,6 +2,11 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.57
+
+- Keep Steps 01–06 and consolidate delivery into Steps 07–11. Combine setup and development, website and creative, and App Store preparation through release. Keep QA and growth separate.
+- Resume by checkpoint without repeating verified work. Preserve provider, design, QA, submission and publication approvals. Use Biner 0.22.0+ for checkpoint-aware guide navigation or read local prompts directly on earlier binaries. Existing app copies keep their own numbering.
+
 ## v23.56
 
 - Raise the US Weekly subscription price for new apps from US$1.99 to US$3.99 per week. Yearly, Lifetime and existing apps’ approved terms remain unchanged.

@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.56
+# Checklist pemilik · v23.57
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -34,16 +34,18 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
 - **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
 
-<a id="sesudah-step-06-sebelum-step-08"></a>
+<a id="sesudah-step-06-sebelum-step-07"></a>
 
 ## Step 06
 
 - **Saat meninjau desain aplikasi baru:** telusuri 13 tahap dari pembuka sampai beranda dan bandingkan dua jalur kuis. Ubah satu jawaban dan cek apakah rekomendasi dan langkah pertama ikut berubah. Cek apakah cara menyajikan pilihan, alasan rekomendasi, dan hasil bertahap sesuai dengan produk. Hindari pola yang hanya mengganti teks dan gambar. Posisi elemen bebas dan gambar tidak wajib di setiap layar. Jika ada ilustrasi baru, pastikan asetnya berasal dari `generate_image` OMP, bukan vektor Figma. Setelah demo, geser minimal tiga ulasan dan coba navigasinya. Tiap kartu harus memperlihatkan foto profil, nama, bintang dan kutipan pengalaman pengguna. Di prototipe uji internal, pastikan label “Simulated review · Fictional user” terlihat pada setiap kartu simulasi. Jangan setujui kartu simulasi untuk produksi. Dari setiap kartu, pastikan pengguna melihat bagaimana jawaban membentuk rencana, lalu hasil personal, baru harga. Setelah pembelian atau pemulihan berhasil, pastikan rencana diterapkan dan langkah pertama tersedia di beranda. Hard paywall tetap tanpa tombol tutup, lewati, uji coba, atau harga harian. Pastikan opsi pemulihan pembelian dan tautan legal terlihat.
-- **Sesudah — Required:** link file Figma. Kirim sebelum Step 08 jika OMP belum punya.
+- **Sesudah — Required:** link file Figma. Kirim sebelum pengembangan di Step 07 jika OMP belum punya.
 
 <a id="account-access"></a>
 
 ## Step 07
+
+Setup dan pengembangan berjalan dalam satu step. Jika ada akses yang belum tersedia, lanjutkan pekerjaan yang tidak bergantung padanya.
 
 - **Sebelum — Required:** login hanya untuk layanan yang diperlukan dan belum aktif: RevenueCat (`rc auth login`), Apple Web (`asc web auth login`), GitHub (`gh auth login`), Sentry (`sentry auth login`), PostHog (`posthog-cli login`).
 - **Jika OpenASO belum aktif:** [aktifkan kembali](#openaso-mcp).
@@ -58,15 +60,17 @@ Siapkan sesuai step, bukan semuanya di awal.
 * **In-App Purchase key :** Apps → app Apple → In-app purchase key configuration → Select existing key → pilih kunci studio yang disetujui → Save changes.
 * Balas `RC07 selesai`.
 
-<a id="saat-step-09-menandatangani-aplikasi"></a>
+<a id="saat-step-08-menandatangani-aplikasi"></a>
 
-## Step 09
+## Step 08
 
 - **Sebelum — Jika token CloudKit tidak valid:** buat Management Token untuk tim yang benar di [CloudKit Console](https://icloud.developer.apple.com/). Simpan lewat `xcrun cktool save-token --type management --force`.
 - **Saat signing:** pilih Allow di Keychain hanya jika alat dan sertifikat sesuai.
 - **Setelah menerima diff CloudKit:** cocokkan tim, container, dan perubahan Development → Production. Pilih Deploy Schema Changes, bukan Reset. Konfirmasi hasil ke OMP.
 
-## Step 10
+## Step 09
+
+- **Saat materi App Store siap:** tinjau dan setujui versi final di Figma. Persetujuan desain tidak mencakup upload atau publikasi.
 
 - **Sebelum — Jika sesi Cloudflare belum aktif:** `cf auth login`.
 - **Sekali per studio — Untuk deploy via Biner:** simpan `CLOUDFLARE_API_TOKEN` di env studio. Batasi ke akun dan zona studio. Tanpa token, OMP memakai `cf`.
@@ -75,6 +79,8 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **Sesudah — Jika diminta:** klik tautan verifikasi penerusan email.
 - **Setelah situs live — Required:** kirim email uji dari akun lain ke alamat kontak app dengan subjek dari OMP. Cek inbox tujuan, Spam, dan All Mail. Balas “masuk” atau “tidak masuk”.
 
-## Step 12
+## Step 10
+
+- **Saat diminta:** periksa target aplikasi, versi, build, metadata, pembelian, event peluncuran, dan mode rilis. Setujui perubahan serta upload sesuai lingkupnya. Beri persetujuan eksplisit terpisah untuk pengajuan ke App Review dan otorisasi rilis sesuai mode yang dipilih. Menunggu Apple tidak memerlukan upload ulang.
 
 - **Sebelum — Hanya jika `publish_app_privacy` aktif dan sesi Apple Web belum aktif:** `asc web auth login`, selesaikan MFA, lalu konfirmasi ke OMP.

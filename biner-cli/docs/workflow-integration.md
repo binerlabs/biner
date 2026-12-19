@@ -1,6 +1,24 @@
 # Using Biner from the iOS workflow
 
-This command mapping describes dependency-ordered workflow v23.11 and later, including renumbered discovery in v23.35. Project-local v23.0–v23.10 copies retain their historical mapping; do not automatically migrate them. The CLI operation contracts and safety gates are unchanged. OMP owns app code, product decisions, evidence review and the approval record. Biner executes the named checks. Use the same canonical `--project "$APP"` everywhere, include `--json`, and retain the process exit status **before** parsing stdout. Never pass an account secret in a flag or launch argument. Where the owner authorizes a PR merge, `git land` (0.19.0+) pushes, opens or reuses the PR, merges and fast-forwards the local base in one call.
+## Consolidated workflows (Biner 0.22.0+)
+
+Use `biner guide --project "$APP" --command release --compact --json` to locate the release gates, or `biner guide --project "$APP" --step 10 --text --with-contracts` for the complete local prompt and its cited rules. On earlier binaries read the matching local files directly. Do not change headers to fit the CLI.
+
+iOS v23.57+ retains discovery and design at 01–06. iOS Vibing v2.x starts at 05 with an idea, without discovery or PDF brief commands. Both use this mapping to the operation details below:
+
+| Current step | Operations in the earlier numbering |
+| --- | --- |
+| 07 | 07 setup and 08 development |
+| 08 | 09 QA and signed archive |
+| 09 | 10 website and 11 creative |
+| 10 | 12 delivery, 13 promotion and 14 submission/release |
+| 11 | 15 growth |
+
+Each checkpoint still needs its own evidence. An accepted upload does not imply processing, submission approval or publication.
+
+## Earlier studio layouts and operation details
+
+This command mapping describes dependency-ordered workflow v23.11–v23.56, including renumbered discovery in v23.35. Project-local v23.0–v23.10 copies retain their historical mapping; do not automatically migrate them. The CLI operation contracts and safety gates are unchanged. OMP owns app code, product decisions, evidence review and the approval record. Biner executes the named checks. Use the same canonical `--project "$APP"` everywhere, include `--json`, and retain the process exit status **before** parsing stdout. Never pass an account secret in a flag or launch argument. Where the owner authorizes a PR merge, `git land` (0.19.0+) pushes, opens or reuses the PR, merges and fast-forwards the local base in one call.
 
 | Workflow | Operation and handoff |
 | --- | --- |
