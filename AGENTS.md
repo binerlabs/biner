@@ -17,6 +17,7 @@ This file governs development of Biner CLI and maintenance of its reusable appli
 | `templates/ios/AGENTS.template.md` | Canonical reusable iOS application agent policy, distributed as `AGENTS.md` in an app project. |
 | `templates/ios/indiehacker.md` | Canonical reusable iOS application workflow and phase prompts (Steps 01–15). |
 | `templates/ios/manual.md` | Reusable owner checklist in Bahasa Indonesia for recurring hands-on actions and their timing. |
+|`templates/ios-vibing/`|Standalone direct-to-Figma workflow (Steps 05–11), with its own `AGENTS.template.md`, `indiehacker.md`, `manual.md` and `CHANGELOG.md`.|
 | `.omp/skills/biner-improve/SKILL.md` | Explicitly invoked, evidence-driven audit and continuous improvement procedure. |
 | `.omp/skills/biner-session-improve/SKILL.md` | In-session counterpart of `biner-improve`, invoked inside a finished app session: proposes, waits for owner approval, then implements, pushes, releases and installs. Installed for app sessions as the user-level symlink `~/.omp/agent/skills/biner-session-improve`. |
 
@@ -33,6 +34,8 @@ The application template owns reusable agent policy; the playbook owns step requ
 - Do not use an iOS simulator for CLI-only work unless the relevant capability genuinely requires it. Never disrupt an active app-development session, use another app's credentials, mutate live provider resources to test a change, or incur unapproved costs. Preserve the approved single-boot, simulator-only and account-free purchase QA policies when applicable.
 
 ## CLI and application workflow alignment — mandatory
+
+For every workflow change, including improvement audits, check both `templates/ios/` and `templates/ios-vibing/`. Apply shared changes to both in the same task, including affected standalone prompts. Match by responsibility, not step number. Preserve each workflow’s entry point, checkpoints and independent version history. If only one applies, report why.
 
 Apply this contract to every Biner CLI development task, including ordinary feature development, bug fixes and explicitly invoked `biner-improve` audits. A change is not fully documented if the affected CLI docs, agent rules and workflow still direct agents toward obsolete behavior.
 

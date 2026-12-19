@@ -1,4 +1,4 @@
-# Checklist pemilik · iOS Vibing v2.0.0
+# Checklist pemilik · iOS Vibing v2.0.1
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -20,7 +20,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 - **Mulai:** pakai satu set iOS Vibing di folder privat baru. Salin `AGENTS.template.md` sebagai `AGENTS.md`, bersama `indiehacker.md` dan `manual.md`. Mulai dari Step 05. Cukup ceritakan ide dan hal pertama yang ingin dicoba pengguna. Tidak perlu menyiapkan dokumen produk atau membuat file Figma sendiri.
 - **Contoh:** “Step 05. Bikin pelacak langganan. Gue pengen langsung tahu tagihan minggu ini. Coba tunjukin layar utamanya di Figma dulu.”
 - **Saat iterasi:** setujui lingkup edit Figma, lalu komentari layar yang terlihat. Minta perubahan di file yang sama. Memilih satu arah visual belum berarti menyetujui semua fitur atau peluncuran. Kalau pindah sesi, berikan tautan file hanya bila belum ditemukan.
-- **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
+- **Sebelum — Required:** Hubungkan Figma MCP. Untuk Step 05–06, OMP hanya memakai Ardia jika bukti interaksi prototipe masih kurang. Tidak perlu membuka prototipe atau mengujinya sendiri. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
 - **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
 - **Alur pertama kali buka:** saat meninjau konsep, cek urutan 13 tahap di S23. Untuk tahap 7, siapkan minimal tiga ulasan pengguna asli jika tersedia. Pastikan ada sumber dan izin penggunaan kutipan, nama, foto profil, serta nilai bintang. Kalau belum cukup, tandai kekurangannya. Panduan dan referensi produk tidak menggantikan ulasan.
 - **Saat menyetujui produk baru:** periksa manfaat berkelanjutan dan biaya layanan untuk tiap aplikasi. Harga AS: Weekly US$3,99 per minggu dan Yearly US$34,99 per tahun diperpanjang otomatis. Lifetime US$39,99 sekali bayar untuk satu aplikasi jadi pilihan utama. Setujui perubahan secara eksplisit jika penawaran ini tidak cocok.

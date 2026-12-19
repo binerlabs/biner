@@ -1,5 +1,9 @@
 # iOS Vibing changelog
 
+## 2.0.1 — MCP-first Figma prototype QA
+
+- Adopt studio v23.59 prototype QA for Steps 05–06. Reuse valid playback evidence and open Ardia only for missing interaction proof. Keep the full audit and simulator QA requirements.
+
 ## 2.0.0 — Seven-step workflow
 
 - Omit redundant mobile captions and compare adjacent layouts by task during design and review. Keep useful context and predictable controls.

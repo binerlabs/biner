@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.59
+
+- Steps 05–06 start prototype QA with Figma MCP and reuse valid playback evidence. Use Ardia CLI only for missing interaction proof in Present mode. Step 04 carries this rule into the design handoff. Required coverage and Step 08 simulator QA stay unchanged.
+
 ## v23.58
 
 - Step 10 prepares and verifies listing text for all 50 App Store locales for new apps and their updates. Use storefront-specific OpenASO evidence and review research gaps with metadata approval. Step 09 keeps English screenshots. Existing apps retain their approved scope unless explicitly migrated.

@@ -1,4 +1,4 @@
-# Checklist pemilik · v23.58
+# Checklist pemilik · v23.59
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -31,7 +31,7 @@ Siapkan sesuai step, bukan semuanya di awal.
 
 ## Step 05
 
-- **Sebelum — Required:** Hubungkan Figma MCP. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
+- **Sebelum — Required:** Hubungkan Figma MCP. Untuk Step 05–06, OMP hanya memakai Ardia jika bukti interaksi prototipe masih kurang. Tidak perlu membuka prototipe atau mengujinya sendiri. Paket Education juga bisa digunakan jika operasi yang diperlukan tersedia. Jika akses ditolak, berikan hanya izin yang kurang untuk membuat atau mengedit file tujuan. Periksa hak penggunaan komersial secara terpisah.
 - **Jika font belum tersedia:** [unggah font berlisensi](https://help.figma.com/hc/en-us/articles/360039956894-Add-a-font-to-Figma).
 
 <a id="sesudah-step-06-sebelum-step-07"></a>
