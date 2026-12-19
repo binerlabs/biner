@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.55
+
+- Step 01 requires recent evidence of use or sales for a direct competitor per shortlisted idea, without category quotas or mandatory revenue data. Keep incomplete results in the research ledger until three ideas qualify for Step 02.
+
 ## v23.54
 
 - Require a review carousel at stage 7. Each review has a portrait, name, star rating and first-person quote. Product evidence does not replace reviews. Keep clearly labeled fictional cards confined to internal test prototypes and verify all review content and permissions before production.
