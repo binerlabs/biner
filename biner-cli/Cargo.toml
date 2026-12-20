@@ -2,6 +2,7 @@
 name = "biner"
 version = "0.22.1"
 edition = "2024"
+license-file = "../LICENSE"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

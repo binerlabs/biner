@@ -42,3 +42,7 @@ cargo build --locked --release
 ```
 
 [Installation & command reference](biner-cli/README.md) · [Plans & approvals](biner-cli/README.md#plans-and-approvals) · [Workflow guide](biner-cli/docs/workflow-integration.md)
+
+## License
+
+The Biner CLI and its documentation in `biner-cli/` are available under the [MIT License](LICENSE). That license does not cover studio templates in `templates/` or other material outside `biner-cli/`. Third-party dependencies retain their own licenses.
