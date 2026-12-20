@@ -89,7 +89,7 @@ impl Transport for Replay {
                 "--submission",
                 "draft",
                 "--include",
-                "appStoreVersion,inAppPurchaseVersion,appEvent",
+                "appStoreVersion,inAppPurchaseVersion,subscriptionVersion,appEvent",
                 "--paginate",
             ] => {
                 let mut items = vec![

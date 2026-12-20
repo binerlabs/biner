@@ -14,6 +14,9 @@ const IAP: &str = "iap-1";
 const IAP_VERSION: &str = "iap-version-1";
 const IAP_ITEM: &str = "iap-review-item-1";
 const RESERVED: &str = "reserved-1";
+const SUBSCRIPTION: &str = "subscription-1";
+const SUBSCRIPTION_VERSION: &str = "subscription-version-1";
+const SUBSCRIPTION_ITEM: &str = "subscription-review-item-1";
 
 fn identity() -> Identity {
     Identity {
@@ -70,6 +73,10 @@ struct Fake {
     iap_status_warning: bool,
     ready_iap_id: Option<&'static str>,
     staged_iap: Option<StagedIap>,
+    subscription_warning: bool,
+    subscription_state: Option<&'static str>,
+    staged_subscription: Option<(&'static str, &'static str)>,
+    promotional_image_severity: Option<&'static str>,
     malformed: bool,
     cancel_upload: bool,
     cancel_submit: bool,
@@ -98,6 +105,10 @@ impl Default for Fake {
             iap_status_warning: false,
             ready_iap_id: None,
             staged_iap: None,
+            subscription_warning: false,
+            subscription_state: None,
+            staged_subscription: None,
+            promotional_image_severity: None,
             malformed: false,
             cancel_upload: false,
             cancel_submit: false,
@@ -264,7 +275,20 @@ impl Transport for Fake {
                 if self.missing_metadata {
                     checks.push(json!({"id":"metadata.privacy_policy.missing","severity":"error"}));
                 }
-                let errors = checks.len();
+                if let Some(severity) = self.promotional_image_severity {
+                    checks.push(
+                        json!({"id":"subscriptions.images.recommended","severity":severity,
+                        "resourceType":"subscription","resourceId":SUBSCRIPTION,"field":"images"}),
+                    );
+                }
+                let errors = checks
+                    .iter()
+                    .filter(|check| check["severity"] == "error")
+                    .count();
+                if self.subscription_warning {
+                    checks.push(json!({"id":"subscriptions.review_readiness.needs_attention","severity":"warning",
+                        "resourceType":"subscription","resourceId":SUBSCRIPTION,"field":"state"}));
+                }
                 if self.iap_status_warning {
                     checks.push(json!({
                         "id":"iap.review_readiness.needs_attention",
@@ -292,6 +316,24 @@ impl Transport for Fake {
                 json!({"data":self.ready_iap_id.iter().map(|id| {
                     json!({"type":"inAppPurchases","id":id,"attributes":{"state":"READY_TO_SUBMIT"}})
                 }).collect::<Vec<_>>()})
+            }
+            ["subscriptions", "list", "--app", APP, "--paginate"] => {
+                json!({"data":self.subscription_state.iter().map(|state| {
+                    json!({"type":"subscriptions","id":SUBSCRIPTION,"attributes":{"state":state}})
+                }).collect::<Vec<_>>()})
+            }
+            [
+                "subscriptions",
+                "versions",
+                "view",
+                "--id",
+                SUBSCRIPTION_VERSION,
+                "--include",
+                "subscription",
+            ] => {
+                let (parent, state) = self.staged_subscription.expect("staged subscription");
+                json!({"data":{"type":"subscriptionVersions","id":SUBSCRIPTION_VERSION,
+                    "attributes":{"state":state},"relationships":{"subscription":{"data":linked("subscriptions",parent)}}}})
             }
             [
                 "iap",
@@ -382,7 +424,7 @@ impl Transport for Fake {
                 "--submission",
                 DRAFT,
                 "--include",
-                "appStoreVersion,inAppPurchaseVersion",
+                "appStoreVersion,inAppPurchaseVersion,subscriptionVersion",
                 "--paginate",
             ] => {
                 let mut data = Vec::new();
@@ -402,6 +444,11 @@ impl Transport for Fake {
                             "inAppPurchaseVersion":{"data":linked("inAppPurchaseVersions",IAP_VERSION)}
                         }
                     }));
+                }
+                if self.staged_subscription.is_some() {
+                    data.push(json!({"type":"reviewSubmissionItems","id":SUBSCRIPTION_ITEM,
+                        "attributes":{"state":"READY_FOR_REVIEW"},
+                        "relationships":{"subscriptionVersion":{"data":linked("subscriptionVersions",SUBSCRIPTION_VERSION)}}}));
                 }
                 if self.unrelated_review_item {
                     data.push(linked("reviewSubmissionItems", "foreign-item"));
@@ -654,6 +701,39 @@ fn delivery_resumes_without_replaying_upload_attach_submit_or_publish() {
             "publish"
         ]
     );
+}
+
+#[test]
+fn subscription_readiness_blocks_real_errors_and_requires_exact_staged_version() {
+    let mut f = Fixture::new();
+    f.asc.0.subscription_warning = true;
+    f.asc.0.promotional_image_severity = Some("warning");
+    f.asc.0.subscription_state = Some("MISSING_METADATA");
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
+
+    f.asc.0.subscription_state = Some("READY_TO_SUBMIT");
+    f.asc.0.promotional_image_severity = Some("error");
+    assert_eq!(code(f.drive(Mode::Attach).0), "asc_readiness_blocked");
+    assert!(f.asc.0.mutations.is_empty());
+
+    f.asc.0.promotional_image_severity = Some("warning");
+    f.drive(Mode::Attach).0.unwrap();
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+
+    f.asc.0.draft = true;
+    f.asc.0.item = true;
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    f.qa.approved_existing_review_item_ids
+        .insert(SUBSCRIPTION_ITEM.into());
+    f.asc.0.staged_subscription = Some(("other-subscription", "READY_FOR_REVIEW"));
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    f.asc.0.staged_subscription = Some((SUBSCRIPTION, "PREPARE_FOR_SUBMISSION"));
+    assert_eq!(code(f.drive(Mode::Submit).0), "asc_readiness_blocked");
+    assert_eq!(f.asc.0.mutations, ["upload", "attach"]);
+
+    f.asc.0.staged_subscription = Some((SUBSCRIPTION, "READY_FOR_REVIEW"));
+    f.drive(Mode::Submit).0.unwrap();
+    assert_eq!(f.asc.0.mutations, ["upload", "attach", "submit"]);
 }
 
 #[test]

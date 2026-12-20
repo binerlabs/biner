@@ -520,6 +520,7 @@ pub(crate) struct ReviewItem {
     pub id: String,
     pub version: Option<String>,
     ready_iap_version: Option<String>,
+    ready_subscription_version: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +620,18 @@ struct Check {
 }
 
 impl Check {
+    fn subscription_warning_id(&self, code: &str, field: &str) -> Option<&str> {
+        if self.id == code
+            && self.severity == "warning"
+            && self.resource_type.as_deref() == Some("subscription")
+            && self.field.as_deref() == Some(field)
+        {
+            self.resource_id.as_deref().filter(|id| identifier(id))
+        } else {
+            None
+        }
+    }
+
     fn iap_status_warning_id(&self) -> Option<&str> {
         if self.id == "iap.review_readiness.needs_attention"
             && self.severity == "warning"
@@ -1052,6 +1065,8 @@ impl<T: Transport> Asc<T> {
         let mut codes = Vec::new();
         let mut ready_iaps: Option<Vec<Resource>> = None;
         let mut staged_iaps = None;
+        let mut ready_subscriptions = None;
+        let mut staged_subscriptions = None;
         let mut errors = 0;
         let mut warnings = 0;
         for check in checks {
@@ -1097,6 +1112,41 @@ impl<T: Transport> Asc<T> {
                     if ready.iter().any(|item| {
                         item.id("inAppPurchases").ok() == Some(id)
                             && item.attributes["state"] == "READY_TO_SUBMIT"
+                    }) {
+                        continue;
+                    }
+                }
+            }
+            if check
+                .subscription_warning_id("subscriptions.images.recommended", "images")
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(id) = check
+                .subscription_warning_id("subscriptions.review_readiness.needs_attention", "state")
+            {
+                let staged = match scope {
+                    Readiness::AttachOnly => true,
+                    Readiness::Submit(items) => {
+                        let parents = match &staged_subscriptions {
+                            Some(parents) => parents,
+                            None => staged_subscriptions
+                                .insert(self.staged_ready_subscriptions(items, d)?),
+                        };
+                        parents.contains(id)
+                    }
+                };
+                if staged {
+                    let ready = match &ready_subscriptions {
+                        Some(ready) => ready,
+                        None => ready_subscriptions.insert(
+                            self.list(&["subscriptions", "list", "--app", app, "--paginate"], d)?,
+                        ),
+                    };
+                    if ready.iter().any(|row| {
+                        row.id("subscriptions").ok() == Some(id)
+                            && row.attributes["state"] == "READY_TO_SUBMIT"
                     }) {
                         continue;
                     }
@@ -1217,9 +1267,9 @@ impl<T: Transport> Asc<T> {
         d: Deadline,
     ) -> Outcome<Vec<Resource>> {
         let include = if include_event {
-            "appStoreVersion,inAppPurchaseVersion,appEvent"
+            "appStoreVersion,inAppPurchaseVersion,subscriptionVersion,appEvent"
         } else {
-            "appStoreVersion,inAppPurchaseVersion"
+            "appStoreVersion,inAppPurchaseVersion,subscriptionVersion"
         };
         self.list(
             &[
@@ -1269,6 +1319,9 @@ impl<T: Transport> Asc<T> {
                     || row
                         .review_relation("inAppPurchaseVersion", "inAppPurchaseVersions")?
                         .is_some()
+                    || row
+                        .review_relation("subscriptionVersion", "subscriptionVersions")?
+                        .is_some()
                 {
                     return Err(contract());
                 }
@@ -1289,15 +1342,17 @@ impl<T: Transport> Asc<T> {
             .map(|row| {
                 let version = row.review_relation("appStoreVersion", "appStoreVersions")?;
                 let iap = row.review_relation("inAppPurchaseVersion", "inAppPurchaseVersions")?;
-                if version.is_some() && iap.is_some() {
+                let subscription =
+                    row.review_relation("subscriptionVersion", "subscriptionVersions")?;
+                if [version, iap, subscription].into_iter().flatten().count() > 1 {
                     return Err(contract());
                 }
+                let ready = row.attributes["state"] == "READY_FOR_REVIEW";
                 Ok(ReviewItem {
                     id: row.id("reviewSubmissionItems")?.into(),
                     version: version.map(str::to_owned),
-                    ready_iap_version: iap
-                        .filter(|_| row.attributes["state"] == "READY_FOR_REVIEW")
-                        .map(str::to_owned),
+                    ready_iap_version: iap.filter(|_| ready).map(str::to_owned),
+                    ready_subscription_version: subscription.filter(|_| ready).map(str::to_owned),
                 })
             })
             .collect::<Outcome<Vec<_>>>()?;
@@ -1334,6 +1389,42 @@ impl<T: Transport> Asc<T> {
             }
             if row.attributes["state"] == "READY_FOR_REVIEW"
                 && let Some(parent) = row.relation("inAppPurchase", "inAppPurchases")?
+            {
+                parents.insert(parent.to_owned());
+            }
+        }
+        Ok(parents)
+    }
+
+    fn staged_ready_subscriptions(
+        &mut self,
+        items: &[ReviewItem],
+        d: Deadline,
+    ) -> Outcome<BTreeSet<String>> {
+        let mut parents = BTreeSet::new();
+        for id in items
+            .iter()
+            .filter_map(|item| item.ready_subscription_version.as_deref())
+        {
+            let version: Data<Resource> = self.parse(
+                false,
+                &[
+                    "subscriptions",
+                    "versions",
+                    "view",
+                    "--id",
+                    id,
+                    "--include",
+                    "subscription",
+                ],
+                d,
+            )?;
+            let row = version.data;
+            if !version.errors.is_null() || row.id("subscriptionVersions")? != id {
+                return Err(contract());
+            }
+            if row.attributes["state"] == "READY_FOR_REVIEW"
+                && let Some(parent) = row.relation("subscription", "subscriptions")?
             {
                 parents.insert(parent.to_owned());
             }
