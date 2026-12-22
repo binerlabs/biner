@@ -165,6 +165,7 @@ enum Route {
     Map,
     Files,
     Discovery,
+    Research,
     Prompts,
     Setup,
     Sprints,
@@ -288,6 +289,21 @@ impl Item {
     }
 }
 
+const TOPICS: [&str; 6] = [
+    "Kesehatan & kebugaran",
+    "Produktivitas",
+    "Keuangan",
+    "Pendidikan",
+    "Gaya hidup",
+    "Bisnis & pekerjaan",
+];
+
+#[derive(Clone, Default)]
+struct Topics {
+    cursor: usize,
+    checked: [bool; TOPICS.len()],
+}
+
 #[derive(Clone)]
 struct Field {
     label: String,
@@ -296,6 +312,7 @@ struct Field {
     input_key: Option<String>,
     required: bool,
     choices: &'static [&'static str],
+    topics: Option<Topics>,
 }
 
 impl Field {
@@ -307,6 +324,14 @@ impl Field {
             input_key: None,
             required: true,
             choices: &[],
+            topics: None,
+        }
+    }
+
+    fn topics() -> Self {
+        Self {
+            topics: Some(Topics::default()),
+            ..Self::text("Bidang apa yang menarik buat kamu?", "--idea", "").optional()
         }
     }
 
@@ -336,6 +361,7 @@ struct Form {
 #[derive(Clone)]
 enum FormTarget {
     Search,
+    Discovery(Invocation),
     Run(Invocation),
     Directory,
     RulesFilter,
@@ -370,6 +396,31 @@ impl Form {
         invocation: Invocation,
     ) -> Action {
         Action::Form(Self::new(title, help, fields, FormTarget::Run(invocation)))
+    }
+
+    fn discovery(&self) -> bool {
+        matches!(self.target, FormTarget::Discovery(_))
+    }
+
+    fn toggle_topic(&mut self, index: usize) {
+        let field = &mut self.fields[self.selected];
+        let Some(topics) = &mut field.topics else {
+            return;
+        };
+        topics.cursor = index;
+        topics.checked[index] = !topics.checked[index];
+        field.value.clear();
+        for (name, checked) in TOPICS.iter().zip(topics.checked) {
+            if checked {
+                if field.value.is_empty() {
+                    field.value.push_str("Bidang yang diminati: ");
+                } else {
+                    field.value.push_str(", ");
+                }
+                field.value.push_str(name);
+            }
+        }
+        self.edited = true;
     }
 
     fn select(&mut self, selected: usize) {
@@ -413,7 +464,7 @@ impl Form {
             }
         }
         match &self.target {
-            FormTarget::Run(invocation) => {
+            FormTarget::Run(invocation) | FormTarget::Discovery(invocation) => {
                 let mut invocation = invocation.clone();
                 invocation.args.extend(args);
                 invocation.expected.clone_from(&self.expected);
@@ -428,6 +479,30 @@ impl Form {
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(topics) = &mut self.fields[self.selected].topics {
+            let index = topics.cursor;
+            match key.code {
+                KeyCode::Up => topics.cursor = index.saturating_sub(1),
+                KeyCode::Down => topics.cursor = (index + 1).min(TOPICS.len() - 1),
+                KeyCode::Char(' ') => self.toggle_topic(index),
+                KeyCode::Tab => self.select(1),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.discovery() {
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.select(self.selected.saturating_sub(1));
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    self.select((self.selected + 1).min(self.fields.len() - 1));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Up | KeyCode::BackTab => {
                 self.select((self.selected + self.fields.len() - 1) % self.fields.len())
@@ -556,6 +631,18 @@ impl Page {
         }
     }
 
+    fn welcome(&self) -> bool {
+        self.route == Some(Route::Home)
+            && matches!(
+                self.items.first().and_then(|i| i.action.as_ref()),
+                Some(Action::Form(_))
+            )
+    }
+
+    fn research_prompt(&self) -> bool {
+        self.copy.is_some() && self.json.as_ref().is_some_and(|v| v["mode"].is_string())
+    }
+
     // A document is the destination itself, not a preview opened with Tab.
     fn reading_document(&self) -> bool {
         self.compact_details
@@ -680,7 +767,7 @@ impl App {
         self.root = root;
         self.branch = branch;
         let mut home = self.page(Route::Home);
-        if !changed {
+        if !changed && home.welcome() == self.pages[0].welcome() {
             home.restore(&self.pages[0]);
         }
         self.pages[0] = home;
@@ -727,6 +814,9 @@ impl App {
                 };
                 if let Some(Overlay::Palette(p)) = &mut self.overlay {
                     p.selected = index;
+                } else if let Some(form) = &mut self.current_mut().form {
+                    form.toggle_topic(index);
+                    return Input::Redraw;
                 } else {
                     let page = self.current_mut();
                     page.selected = index;
@@ -768,6 +858,14 @@ impl App {
             return self.overlay_key(key);
         }
         if key.code == KeyCode::Esc {
+            if let Some(form) = &mut self.current_mut().form
+                && form.discovery()
+                && form.selected > 0
+            {
+                form.select(if form.selected > 1 { 1 } else { 0 });
+                self.message.clear();
+                return Input::Redraw;
+            }
             if self.current().compact_details
                 && !self.current().reading_document()
                 && !self.current().items.is_empty()
@@ -779,7 +877,14 @@ impl App {
         }
         self.message.clear();
         if let Some(form) = self.current_mut().form.as_mut() {
-            return if key.code == KeyCode::Enter {
+            let discovery = form.discovery();
+            if discovery && key.code == KeyCode::Enter && form.selected == 0 {
+                form.select(1);
+                return Input::Redraw;
+            }
+            return if key.code == KeyCode::Enter
+                || (discovery && ctrl && key.code == KeyCode::Char('g'))
+            {
                 match form.enter() {
                     Ok(action) => self.invoke(action, self.current().title.clone()),
                     Err(error) => {
@@ -912,6 +1017,7 @@ impl App {
                         | Route::Learn
                         | Route::Map
                         | Route::Discovery
+                        | Route::Research
                         | Route::Setup
                         | Route::Files
                 ) {
@@ -1035,7 +1141,20 @@ impl App {
                     .ok_or("Tidak ada teks yang bisa disalin di halaman ini.")?;
                 match super::discovery::copy_to_clipboard(text) {
                     Ok(()) => {
-                        self.message = "Teks disalin ke papan klip. Proyek tidak berubah.".into()
+                        let page = self.current_mut();
+                        if page.research_prompt() {
+                            if let Some(index) = page.items.iter().position(|i| {
+                                matches!(i.action, Some(Action::Open(Route::Research)))
+                            }) {
+                                page.selected = index;
+                                page.compact_details = false;
+                                page.scroll = 0;
+                            }
+                            self.message = "Prompt disalin. Tempel di OMP, lalu kembali setelah riset selesai.".into();
+                        } else {
+                            self.message =
+                                "Teks disalin ke papan klip. Proyek tidak berubah.".into();
+                        }
                     }
                     Err(error) => {
                         self.message = format!(

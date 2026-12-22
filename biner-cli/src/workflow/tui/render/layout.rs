@@ -1,26 +1,9 @@
 use super::*;
-use crate::workflow::tui::journey::{GROUPS, Stage, group};
+use crate::workflow::tui::journey::group;
 use crate::workflow::tui::{
     Action, Form, FormTarget, Item, Overlay, Route, choice_label, display_label,
 };
 use std::path::Path;
-
-const MARK: [&str; 6] = [
-    "███████▄  ██████  ██▄   ██  ███████  ███████▄",
-    "██    ██    ██    ███▄  ██  ██       ██    ██",
-    "██████▀     ██    ██▀█▄ ██  ██████   ███████▀",
-    "██    ██    ██    ██ ▀█▄██  ██       ██  ▀█▄ ",
-    "███████▀  ██████  ██  ▀███  ███████  ██   ▀██",
-    " ▀▀▀▀▀▀    ▀▀▀▀▀▀  ▀▀   ▀▀▀  ▀▀▀▀▀▀▀  ▀▀    ▀▀",
-];
-
-const COMPACT_MARK: [&str; 5] = [
-    "███▄ ███ █▄  █ ████ ███▄",
-    "█▄▄█  █  █▀▄ █ █▄▄  █▄▄█",
-    "█  █  █  █ ▀▄█ █    █▀▄",
-    "███▀ ███ █  ▀█ ████ █ ▀█",
-    " ▀▀▀  ▀▀▀ ▀   ▀ ▀▀▀▀ ▀  ▀",
-];
 
 fn width(row: &Row) -> usize {
     row.iter().map(|s| display_width(&s.text)).sum()
@@ -173,7 +156,7 @@ fn outline(lines: &mut Vec<Row>, cells: usize) {
 
 fn center(mut lines: Vec<Row>, panel: usize, w: usize, h: usize) -> Vec<Row> {
     let x = (w - panel) / 2;
-    let y = (h.saturating_sub(lines.len()) / 2).saturating_sub(1);
+    let y = h.saturating_sub(lines.len()) / 3;
     for line in &mut lines {
         indent(line, x);
     }
@@ -183,244 +166,237 @@ fn center(mut lines: Vec<Row>, panel: usize, w: usize, h: usize) -> Vec<Row> {
     rows
 }
 
-fn home_stages(app: &App) -> impl Iterator<Item = (&'static str, bool)> {
-    let current = group(app.stage());
-    let skip_design = app.state["sprint_id"].is_string()
-        && app.state["surfaces"].as_array().is_some_and(Vec::is_empty);
-    GROUPS.iter().filter_map(move |&(name, end)| {
-        (end != Stage::Audit || !skip_design).then_some((name, name == current))
-    })
+fn content_width(size: (u16, u16)) -> usize {
+    usize::from(size.0).saturating_sub(4).min(108)
 }
 
-fn home(app: &App, w: usize, h: usize) -> Vec<Row> {
-    let cells = (w - 4).min(68);
-    center(home_panel(app, cells, h, true), cells, w, h)
+fn guided(page: &Page) -> bool {
+    matches!(
+        page.route,
+        Some(Route::Home | Route::Discovery | Route::Research | Route::Setup)
+    ) || page.research_prompt()
 }
 
-pub(super) fn home_geometry(size: (u16, u16)) -> Option<(usize, usize, usize)> {
-    let w = usize::from(size.0);
-    if w < 80 || size.1 < 24 {
-        return None;
-    }
-    let rail = (w * 3 / 10).clamp(if w >= 144 { 52 } else { 24 }, 64);
-    let right = w - rail - 1;
-    let cells = (right - 8).min(76);
-    Some((rail, rail + 1 + (right - cells) / 2, cells))
-}
-
-fn sprint_rows(app: &App, rail: usize) -> Vec<Row> {
-    let state = &app.state;
-    let id = state["sprint_id"].as_str();
-    let heading = id.map_or_else(|| "SPRINT".into(), |id| format!("SPRINT {id}"));
-    let title = match id {
-        Some(_) => app.sprint_title.as_deref(),
-        None if state["action"] == "select sprint" || state["project_state"] == "conflict" => {
-            Some("Pilih sprint")
-        }
-        None if state["project_state"] == "invalid" => Some("Periksa berkas proyek"),
-        None if state["project_state"] == "completed" => Some("Tidak ada sprint terbuka"),
-        None => Some("Belum ada sprint"),
-    };
-    let cells = rail - 7;
-    let mut rows = vec![row(
-        &format!("    {}", middle(&heading, cells)),
-        rail,
-        Tone::SidebarShadow,
-    )];
-    if let Some(title) = title {
-        let lines = wrap(title, cells);
-        for (i, line) in lines.iter().take(2).enumerate() {
-            let label = if i == 1 && lines.len() > 2 {
-                format!("{}…", clip(line, cells - 1).trim_end_matches('…'))
-            } else {
-                line.to_owned()
-            };
-            rows.push(row(&format!("    {label}"), rail, Tone::Sidebar));
-        }
-    }
-    rows
-}
-
-fn sidebar(app: &App, rail: usize, h: usize, ascii: bool) -> Vec<Row> {
-    let art: &[&str] = if !ascii && rail >= 52 {
-        &MARK
-    } else if !ascii && rail >= 30 && COMPACT_MARK.iter().all(|s| display_width(s) + 6 <= rail) {
-        &COMPACT_MARK
+// Descriptions share their row's hit target. When space is tight, keep the
+// selected explanation and scroll the list rather than hiding the selection.
+fn choices(page: &Page, cells: usize, room: usize) -> Vec<Row> {
+    let count = page.items.len();
+    let group_projects = page.welcome() && room >= count * 2 + 2;
+    let room = room - 2 * usize::from(group_projects);
+    let all = room >= count * 2;
+    let stride = if room + 1 >= count * 3 {
+        3
+    } else if all {
+        2
     } else {
-        &["BINER CLI"]
+        1
     };
-    let left = ((rail - art.iter().map(|s| display_width(s)).max().unwrap()) / 2).max(4);
+    let extra = if all {
+        0
+    } else {
+        room.saturating_sub(1).min(2)
+    };
+    let visible = (room - extra).div_ceil(stride);
+    let start = viewport(page.selected, count, visible);
     let mut lines = Vec::new();
-    for (i, text) in art.iter().enumerate() {
-        let tone = if i > 0 && i + 1 == art.len() {
-            Tone::SidebarShadow
+    for (i, item) in page.items.iter().enumerate().skip(start).take(visible) {
+        if group_projects && matches!(item.action, Some(Action::Open(Route::Setup))) {
+            lines.push(Vec::new());
+            lines.push(row("Sudah siap mengerjakan proyek?", cells, Tone::Accent));
+        }
+        lines.push(action_row(item, i, page.selected, cells, true));
+        let n = if all {
+            1
+        } else if i == page.selected {
+            extra
         } else {
-            Tone::SidebarLogo
+            0
         };
-        lines.push(vec![span(format!("{:left$}{text}", ""), tone)]);
-    }
-    lines.push(Vec::new());
-    lines.extend(sprint_rows(app, rail));
-    lines.push(Vec::new());
-    lines.push(row("    ALUR", rail, Tone::SidebarQuiet));
-    let stages: Vec<_> = home_stages(app).collect();
-    if lines.len() + stages.len() < h {
-        lines.push(Vec::new());
-    }
-    let spaced = lines.len() + stages.len() * 2 - 1 <= h;
-    for (i, (name, here)) in stages.into_iter().enumerate() {
-        if spaced && i > 0 {
+        if n > 0 {
+            let mut description = |text: &str| {
+                let mut line = row(
+                    &format!("  {text}"),
+                    cells,
+                    if i == page.selected {
+                        Tone::Title
+                    } else {
+                        Tone::Quiet
+                    },
+                );
+                line[0].action = Some((i, cells));
+                lines.push(line);
+            };
+            if n == 1 {
+                description(item.detail.lines().next().unwrap_or_default());
+            } else {
+                for text in wrap(&item.detail, cells - 2).iter().take(n) {
+                    description(text);
+                }
+            }
+        }
+        if stride == 3 && i + 1 < count {
             lines.push(Vec::new());
         }
-        let (marker, label) = if here {
-            (" ◆ ", Tone::Stage)
-        } else {
-            ("   ", Tone::SidebarQuiet)
-        };
-        let mut line = vec![
-            span("   ".into(), Tone::Sidebar),
-            span(marker.into(), label),
-            span(name.into(), label),
-        ];
-        pad(&mut line, rail - 3, label);
-        lines.push(line);
     }
     lines
 }
 
-fn workspace(app: &App, cells: usize, h: usize) -> Vec<Row> {
-    home_panel(app, cells, h, false)
+fn guide(app: &App, cells: usize, h: usize) -> Vec<Row> {
+    let page = app.current();
+    let mut lines = Vec::new();
+    if page.welcome() {
+        lines.push(row("Mau mulai dari mana?", cells, Tone::Title));
+        if h >= 10 {
+            lines.push(row(
+                "Klik pilihan atau gunakan ↑↓ lalu Enter.",
+                cells,
+                Tone::Quiet,
+            ));
+        }
+    } else if page.route == Some(Route::Home) {
+        let state = &app.state;
+        for (key, title) in [("blockers", "Hambatan"), ("evidence_gaps", "Bukti kurang")] {
+            if let Some(reason) = state[key]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+            {
+                lines.push(row(&format!("{title}: {reason}"), cells, Tone::Warning));
+            }
+        }
+        if let Some(decision) = state["decision"].as_str() {
+            lines.push(row(
+                &format!("Keputusan: {}", choice_label("--decision", decision)),
+                cells,
+                Tone::Accent,
+            ));
+        }
+        if let (Some(id), Some(title)) = (state["task_id"].as_str(), state["task_title"].as_str()) {
+            lines.push(row(&format!("Tugas {id} · {title}"), cells, Tone::Title));
+        }
+        lines.push(row("Langkah berikutnya", cells, Tone::Title));
+    } else if page.research_prompt() {
+        lines.push(row(
+            "1. Salin prompt, lalu tempel di OMP.",
+            cells,
+            Tone::Title,
+        ));
+        lines.push(row(
+            "2. Jalankan riset di OMP. Biner tidak menjalankannya.",
+            cells,
+            Tone::Normal,
+        ));
+        lines.push(row(
+            "3. Kembali ke sini dan pilih Tinjau hasil riset.",
+            cells,
+            Tone::Normal,
+        ));
+        if page
+            .json
+            .as_ref()
+            .is_some_and(|v| v["preferences_saved"] == true)
+        {
+            lines.push(row("Preferensi riset disimpan.", cells, Tone::Accent));
+        }
+    } else {
+        for line in wrap(&page.body, cells).iter().take(3) {
+            lines.push(row(line, cells, Tone::Title));
+        }
+    }
+    lines.truncate(h.saturating_sub(1));
+    if h > lines.len() + page.items.len() + 1 {
+        lines.push(Vec::new());
+    }
+    lines.extend(choices(page, cells, h - lines.len()));
+    lines
 }
 
-fn home_panel(app: &App, cells: usize, h: usize, compact: bool) -> Vec<Row> {
-    let page = app.current();
-    let state = &app.state;
-    let blocked = state["blocked"] == true
-        || state["project_state"] == "blocked"
-        || state["blockers"]
-            .as_array()
-            .is_some_and(|values| !values.is_empty());
-    let missing = state["evidence_gaps"]
-        .as_array()
-        .is_some_and(|values| !values.is_empty());
-    let warning = match (blocked, missing) {
-        (true, true) if cells >= 32 => "Hambatan dan bukti kurang · Tab",
-        (true, true) => "Hambatan/bukti · Tab",
-        (true, false) => "Hambatan: lihat Tab",
-        (false, true) => "Bukti kurang · Tab",
-        _ => "",
+fn discovery_fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
+    let field = &form.fields[form.selected];
+    let advanced = form.selected > 1;
+    let step = if advanced {
+        "Preferensi tambahan"
+    } else if form.selected == 0 {
+        "1/2  Titik awal"
+    } else {
+        "2/2  Calon pengguna"
     };
-    let mut lines = Vec::new();
-    let headings = h >= 12;
-    if headings {
-        lines.push(row("BERANDA", cells, Tone::Accent));
-    }
-    lines.push(row(&project(app, cells), cells, Tone::Title));
-    if !warning.is_empty() {
-        lines.push(row(warning, cells, Tone::Warning));
-        if !compact
-            && let Some(reason) = ["blockers", "evidence_gaps"]
-                .into_iter()
-                .filter_map(|key| state[key].as_array())
-                .flatten()
-                .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
-        {
-            lines.push(row(&format!("Detail teknis: {reason}"), cells, Tone::Quiet));
+    let mut lines = vec![row(step, cells, Tone::Accent)];
+    if advanced {
+        if h >= 6 {
+            lines.push(row(
+                "Kosongkan untuk memakai preferensi tersimpan atau bawaan.",
+                cells,
+                Tone::Quiet,
+            ));
         }
-    }
-    if compact {
-        let current = group(app.stage());
-        let mut stage = format!("Tahap: {current}");
-        if let Some(id) = state["sprint_id"].as_str() {
-            if display_width(&stage) + display_width(id) + 3 > cells {
-                stage = current.into();
-            }
-            let space = cells.saturating_sub(display_width(&stage) + 3);
-            stage.push_str(" · ");
-            stage.push_str(&middle(id, space));
-        }
-        lines.push(row(&stage, cells, Tone::Focus));
-    }
-    let status = sprint_status(app);
-    if let Some(accepted) = accepted(app) {
-        if status.is_empty() {
-            lines.push(row(&accepted, cells, Tone::Accent));
-        } else if display_width(&status) + display_width(&accepted) + 3 <= cells {
-            lines.push(row(&format!("{status} · {accepted}"), cells, Tone::Accent));
-        } else if h > lines.len() + 2 {
-            lines.push(row(&status, cells, Tone::Quiet));
-            lines.push(row(&accepted, cells, Tone::Accent));
-        } else {
-            lines.push(row(&accepted, cells, Tone::Accent));
-        }
-    } else if !status.is_empty() {
-        lines.push(row(&status, cells, Tone::Accent));
-    }
-    if h > lines.len() + 1
-        && state["phase"] == "development"
-        && let (Some(id), Some(title)) = (state["task_id"].as_str(), state["task_title"].as_str())
-    {
-        lines.push(row(&format!("Tugas {id} · {title}"), cells, Tone::Quiet));
-    }
-    if page.items.is_empty() {
-        lines.truncate(h);
+        lines.extend(fields(form, cells, h - lines.len()));
         return lines;
     }
-
-    lines.truncate(h.saturating_sub(1));
-    let room = h - lines.len();
-    let show_help = room >= page.items.len() + 3;
-    let show_headings = headings && room >= page.items.len() + 5;
-    let available = room - usize::from(show_headings) * 2 - usize::from(show_help) * 3;
-    let start = viewport(page.selected, page.items.len(), available);
-    for (i, item) in page.items.iter().enumerate().skip(start).take(available) {
-        if show_headings && i == 0 {
-            lines.push(row("LANGKAH BERIKUTNYA", cells, Tone::Accent));
-        } else if show_headings && i == 1 {
-            lines.push(row("Pilihan lain", cells, Tone::Quiet));
-        }
-        lines.push(action_row(item, i, page.selected, cells, true));
+    if h >= 7 {
+        lines.push(Vec::new());
     }
-    if show_help && let Some(selected) = page.items.get(page.selected) {
-        lines.push(vec![span("─".repeat(cells), Tone::Divider)]);
-        let help = wrap(&selected.detail, cells);
-        for i in 0..2 {
+    lines.push(row(&field.label, cells, Tone::Title));
+    let help = if form.selected == 1 {
+        "Contoh: lima pemilik toko yang bisa saya hubungi lewat WhatsApp. Boleh dikosongkan."
+    } else {
+        &form.help
+    };
+    for line in wrap(help, cells)
+        .iter()
+        .take(h.saturating_sub(lines.len() + 2).min(3))
+    {
+        lines.push(row(line, cells, Tone::Quiet));
+    }
+    if h >= lines.len() + 3 {
+        lines.push(Vec::new());
+    }
+    if let Some(topics) = &field.topics {
+        use crate::workflow::tui::TOPICS;
+        let room = h.saturating_sub(lines.len()).max(1);
+        let start = viewport(topics.cursor, TOPICS.len(), room);
+        for (index, name) in TOPICS.iter().enumerate().skip(start).take(room) {
+            let active = index == topics.cursor;
+            let mark = if topics.checked[index] { "[x]" } else { "[ ]" };
+            let prefix = if active { "›" } else { " " };
+            let tone = if active {
+                Tone::HomeSelected
+            } else if topics.checked[index] {
+                Tone::Accent
+            } else {
+                Tone::Normal
+            };
+            let mut line = row(&format!("{prefix} {mark} {name}"), cells, tone);
+            line[0].action = Some((index, cells));
+            pad(&mut line, cells, tone);
+            lines.push(line);
+        }
+    } else {
+        let mut input = row(
+            &format!("  {}", editor(&field.value, form.cursor, cells - 2)),
+            cells,
+            Tone::Selected,
+        );
+        pad(&mut input, cells, Tone::Selected);
+        lines.push(input);
+        if form.selected == 0 && h >= lines.len() + 2 {
+            lines.push(Vec::new());
             lines.push(row(
-                help.get(i).map_or("", String::as_str),
+                "Enter untuk lanjut. Kalau belum tahu, boleh dikosongkan.",
                 cells,
-                if selected.action.is_none() {
-                    Tone::Warning
-                } else {
-                    Tone::Quiet
-                },
+                Tone::Accent,
+            ));
+        }
+        if form.selected == 1 && h >= lines.len() + 3 {
+            lines.push(Vec::new());
+            lines.push(row(
+                "Enter buat prompt  ·  Tab atur pasar, anggaran, dan platform",
+                cells,
+                Tone::Accent,
             ));
         }
     }
     lines
-}
-
-fn rail_row(mut left: Row, right: Row, rail: usize, menu_left: usize) -> Row {
-    pad(&mut left, rail, Tone::Sidebar);
-    left.push(span("│".into(), Tone::Divider));
-    if !right.is_empty() {
-        pad(&mut left, menu_left, Tone::Normal);
-        left.extend(right);
-    }
-    left
-}
-
-fn panel_width(size: (u16, u16)) -> usize {
-    let w = usize::from(size.0);
-    home_geometry(size).map_or(w, |(rail, _, _)| w - rail - 1)
-}
-
-fn content_width(size: (u16, u16)) -> usize {
-    let panel = panel_width(size);
-    if panel < usize::from(size.0) {
-        (panel - 8).min(108)
-    } else {
-        panel.saturating_sub(4)
-    }
 }
 
 fn editor(value: &str, cursor: usize, cells: usize) -> String {
@@ -431,7 +407,7 @@ fn editor(value: &str, cursor: usize, cells: usize) -> String {
 
 fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
     let mut rows = Vec::new();
-    if !form.help.is_empty() {
+    if !form.discovery() && !form.help.is_empty() {
         let help = wrap(&form.help, cells);
         for line in help.iter().take(h.saturating_sub(2).min(3)) {
             rows.push(row(line, cells, Tone::Quiet));
@@ -441,21 +417,20 @@ fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
         rows.push(Vec::new());
     }
     let room = h.saturating_sub(rows.len());
+    let offset = if form.discovery() { 2 } else { 0 };
+    let fields = &form.fields[offset..];
     let stacked = room >= 2
-        && (cells < 64
-            || form.fields.len() * 3 <= room
-            || matches!(form.target, FormTarget::Directory));
+        && (cells < 64 || fields.len() * 3 <= room || matches!(form.target, FormTarget::Directory));
     let count = if stacked { (room + 1) / 3 } else { room };
-    let start = viewport(form.selected, form.fields.len(), count);
-    let label_width = form
-        .fields
+    let start = viewport(form.selected - offset, fields.len(), count);
+    let label_width = fields
         .iter()
         .map(|f| display_width(&f.label) + if f.required { 4 } else { 15 })
         .max()
         .unwrap_or(0)
         .min(cells * 3 / 5);
-    for (i, field) in form.fields.iter().enumerate().skip(start).take(count) {
-        let active = form.selected == i;
+    for (i, field) in fields.iter().enumerate().skip(start).take(count) {
+        let active = form.selected == i + offset;
         let label_cells = if stacked {
             cells
         } else {
@@ -513,7 +488,7 @@ pub(in crate::workflow::tui) fn split(page: &Page, size: (u16, u16)) -> bool {
     content_width(size) >= 84
         && !page.compact_details
         && !page.items.is_empty()
-        && page.route != Some(Route::Home)
+        && !guided(page)
         && (!page.body.is_empty() || page.items.iter().any(|i| !i.detail.is_empty()))
 }
 
@@ -585,7 +560,14 @@ fn workflow_context(app: &App, page: &Page, cells: usize) -> String {
             path_label(&app.root, cells / 3),
         );
     }
-    if app.state["project_name"].is_null() {
+    if app.state["project_name"].is_null() && app.state["sprint_id"].is_null() {
+        if page.route == Some(Route::Home) && !page.welcome() {
+            return format!(
+                "{}  ·  {}",
+                project(app, cells),
+                path_label(&app.cwd, cells.saturating_sub(24))
+            );
+        }
         return path_label(&app.cwd, cells);
     }
     let mut context = project(app, cells);
@@ -618,7 +600,11 @@ fn workflow_context(app: &App, page: &Page, cells: usize) -> String {
         }
         progress
     } else {
-        let mut status = sprint_status(app);
+        let mut status = if app.state["sprint_id"].is_string() {
+            display_label(app.state["project_state"].as_str().unwrap_or_default()).to_owned()
+        } else {
+            sprint_status(app)
+        };
         if let Some(count) = accepted(app) {
             if !status.is_empty() {
                 status.push_str(" · ");
@@ -651,19 +637,36 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
             Tone::Focus
         },
     )];
-    let compact_form = page.form.is_some() && app.size.1 <= 12;
-    if !compact_form {
+    let compact = app.size.1 <= 12;
+    if !compact {
         rows.push(row(&workflow_context(app, page, cells), cells, Tone::Quiet));
-        rows.push(vec![span("─".repeat(cells), Tone::Divider)]);
+        if let Some(id) = app.state["sprint_id"].as_str() {
+            let prefix = format!("◆ {}  ·  SPRINT {id}", group(app.stage()));
+            let label = if let Some(goal) = &app.sprint_title {
+                format!("{prefix}  ·  {goal}")
+            } else {
+                prefix
+            };
+            rows.push(row(&label, cells, Tone::Accent));
+        } else {
+            rows.push(vec![span("─".repeat(cells), Tone::Divider)]);
+        }
     }
+    let room = h + if compact { 2 } else { 0 };
     if let Some(form) = &page.form {
-        rows.extend(fields(form, cells, h + if compact_form { 2 } else { 0 }));
+        rows.extend(if form.discovery() {
+            discovery_fields(form, cells, room)
+        } else {
+            fields(form, cells, room)
+        });
     } else if page.items.is_empty() || page.compact_details {
         let lines = details(page, cells);
         let start = page.scroll.min(lines.len().saturating_sub(h));
         for line in lines.iter().skip(start).take(h) {
             rows.push(row(line, cells, line_tone(line)));
         }
+    } else if guided(page) {
+        rows.extend(guide(app, cells, room));
     } else {
         let wide = split(page, app.size);
         let left = if wide { pane_width(page, cells) } else { cells };
@@ -728,7 +731,7 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
 }
 
 fn dialog_size(size: (u16, u16)) -> (usize, usize, bool) {
-    let panel = panel_width(size);
+    let panel = usize::from(size.0);
     let border = panel >= 70 && size.1 >= 20;
     let cells = (panel.saturating_sub(if border { 10 } else { 4 })).min(70);
     let h = usize::from(size.1)
@@ -862,6 +865,32 @@ fn hints(app: &App) -> Vec<&'static str> {
         }
         None if page.form.is_some() => {
             let form = page.form.as_ref().unwrap();
+            if form.discovery() {
+                if form.fields[form.selected].topics.is_some() {
+                    return if app.size.0 < 40 {
+                        vec!["Spasi", "Enter", "Esc"]
+                    } else {
+                        vec![
+                            "Spasi Tandai",
+                            "Enter Lanjut",
+                            "↑↓ Pilih",
+                            "Esc Kembali",
+                            "Ctrl+G Buat prompt",
+                        ]
+                    };
+                }
+                return match form.selected {
+                    0 => vec!["Enter Lanjut", "Esc Kembali", "Ctrl+G Buat prompt"],
+                    1 => vec!["Enter Buat prompt", "Tab Preferensi", "Esc Kembali"],
+                    _ => vec![
+                        "Enter Buat prompt",
+                        "Tab Berikutnya",
+                        "Esc Kembali",
+                        "↑↓ Pilih",
+                        "Spasi Ubah platform",
+                    ],
+                };
+            }
             if app.size.0 < 32 {
                 let mut keys = vec!["Enter"];
                 if !form.fields[form.selected].choices.is_empty() {
@@ -878,7 +907,7 @@ fn hints(app: &App) -> Vec<&'static str> {
                 FormTarget::RulesFilter | FormTarget::ReferenceFilter => "Enter Saring",
                 FormTarget::Run(cmd) if cmd.mutation => "Enter Tinjau",
                 FormTarget::ConfirmExact { .. } => "Enter Tinjau",
-                _ => "Enter Kirim",
+                _ => "Enter Pratinjau",
             };
             let mut keys = vec![submit];
             if !form.fields[form.selected].choices.is_empty() {
@@ -893,9 +922,12 @@ fn hints(app: &App) -> Vec<&'static str> {
         None if page.compact_details || page.items.is_empty() => {
             let mut keys = Vec::new();
             if !page.items.is_empty() {
-                keys.push("Tab Tindakan");
+                keys.push("Enter Tindakan");
             }
             keys.extend(["Esc Kembali", "↑↓ Gulir"]);
+            if !page.items.is_empty() {
+                keys.push("Tab Daftar");
+            }
             if page.copy.is_some() {
                 keys.push("C Salin");
             }
@@ -910,24 +942,53 @@ fn hints(app: &App) -> Vec<&'static str> {
         None if page.route == Some(Route::Home) => vec![
             "Enter Buka",
             "↑↓ Pilih",
-            "Tab Detail",
-            "/ Cari",
-            "L Panduan",
-            "M Peta",
-            "? Bantuan",
             "Esc Keluar",
+            "/ Semua alat",
+            "L Panduan",
+            "Tab Detail",
+            "? Bantuan",
         ],
+        None if page.copy.is_some() => {
+            let mut keys = vec![
+                if matches!(page.items[page.selected].action, Some(Action::Copy)) {
+                    "Enter Salin"
+                } else {
+                    "Enter Buka"
+                },
+                "Tab Baca",
+                "↑↓ Pilih",
+                "Esc Kembali",
+                "C Salin",
+            ];
+            if page.items.iter().any(|i| i.key == Some('s')) {
+                keys.push("S Simpan");
+            }
+            keys
+        }
         None => {
             let mut keys = Vec::new();
             if let Some(item) = page.items.get(page.selected) {
                 match &item.action {
                     Some(Action::Run(c)) if c.mutation => keys.push("Enter Tinjau"),
+                    Some(Action::Run(c))
+                        if matches!(
+                            c.result,
+                            crate::workflow::tui::ResultView::Imported
+                                | crate::workflow::tui::ResultView::Confirm { .. }
+                        ) =>
+                    {
+                        keys.push("Enter Pratinjau")
+                    }
                     Some(Action::Run(_)) => keys.push("Enter Jalankan"),
                     Some(_) => keys.push("Enter Buka"),
                     None => (),
                 }
             }
-            keys.extend(["Tab Detail", "↑↓ Pilih", "Esc Kembali", "? Bantuan"]);
+            keys.extend(["↑↓ Pilih", "Esc Kembali", "Tab Detail"]);
+            if !page.more.is_empty() {
+                keys.push("/ Alat lain");
+            }
+            keys.extend(["H Beranda", "? Bantuan"]);
             keys
         }
     }
@@ -968,8 +1029,7 @@ fn add_hints(footer: &mut Row, keys: &[&str], gap: &str, w: usize) {
     }
 }
 
-fn home_dock(app: &App, w: usize, show_info: bool) -> Vec<Row> {
-    let mut dock = Vec::new();
+fn dock(app: &App, w: usize) -> Row {
     let mut footer = vec![span("  ".into(), Tone::Strip)];
     let keys = hints(app);
     let gap = if keys.iter().map(|key| display_width(key) + 2).sum::<usize>() + 2 > w {
@@ -978,100 +1038,17 @@ fn home_dock(app: &App, w: usize, show_info: bool) -> Vec<Row> {
         "  "
     };
     add_hints(&mut footer, &keys, gap, w);
-    if show_info {
-        let version = concat!("biner v", env!("CARGO_PKG_VERSION"), " · ");
-        let space = w.saturating_sub(width(&footer) + 4 + display_width(version));
-        let mut info = Vec::new();
-        let (line, budget) = if space >= 8 {
-            (&mut footer, space)
-        } else {
-            (&mut info, w - 4 - display_width(version))
-        };
-        let path = path_label(&app.cwd, budget);
-        pad(
-            line,
-            w - 2 - display_width(version) - display_width(&path),
-            Tone::Strip,
-        );
-        line.push(span(version.into(), Tone::Hint));
-        line.push(span(path, Tone::Rail));
-        if !info.is_empty() {
-            pad(&mut info, w, Tone::Strip);
-            dock.push(info);
-        }
+    let version = concat!("biner v", env!("CARGO_PKG_VERSION"));
+    if w >= width(&footer) + display_width(version) + 5 {
+        pad(&mut footer, w - display_width(version) - 2, Tone::Strip);
+        footer.push(span(version.into(), Tone::Hint));
     }
     pad(&mut footer, w, Tone::Strip);
-    dock.push(footer);
-    dock
+    footer
 }
 
 pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Vec<Row> {
-    let (w, h) = (usize::from(app.size.0), usize::from(app.size.1));
-    let page = app.current();
-    let mut rows = if let Some((rail, home_left, home_cells)) = home_geometry(app.size) {
-        let home =
-            app.overlay.is_none() && page.route == Some(Route::Home) && !page.compact_details;
-        let message = if app.overlay.is_some() {
-            ""
-        } else {
-            status.unwrap_or(&app.message)
-        };
-        let dock = home_dock(app, w, message.is_empty());
-        let body = h - dock.len();
-        let panel = w - rail - 1;
-        let cells = if home {
-            home_cells
-        } else {
-            content_width(app.size)
-        };
-        let left = if home {
-            home_left
-        } else {
-            rail + 1 + (panel - cells) / 2
-        };
-        let mut messages = Vec::new();
-        if !message.is_empty() {
-            let tone = if status.is_some() {
-                Tone::Focus
-            } else {
-                Tone::Warning
-            };
-            for line in wrap(message, cells).iter().take(2) {
-                messages.push(rail_row(Vec::new(), row(line, cells, tone), rail, left));
-            }
-        }
-        let available = body - messages.len();
-        let (right, x, top) = if let Some(overlay) = &app.overlay {
-            (dialog(app, overlay, panel, available), rail + 1, 0)
-        } else {
-            let lines = if home {
-                workspace(app, cells, available)
-            } else {
-                workflow(app, cells)
-            };
-            let top = available.saturating_sub(lines.len()) / 2;
-            (lines, left, top)
-        };
-        let mut right = right.into_iter();
-        let mut sidebar = sidebar(app, rail, available, ascii).into_iter();
-        let start = available.saturating_sub(sidebar.len()) / 2;
-        let mut rows = Vec::with_capacity(h);
-        for y in 0..available {
-            let side = if y >= start { sidebar.next() } else { None };
-            let content = if y >= top { right.next() } else { None };
-            rows.push(rail_row(
-                side.unwrap_or_default(),
-                content.unwrap_or_default(),
-                rail,
-                x,
-            ));
-        }
-        rows.extend(messages);
-        rows.extend(dock);
-        rows
-    } else {
-        standard_frame(app, status)
-    };
+    let mut rows = standard_frame(app, status);
     for s in rows.iter_mut().flatten() {
         if s.text
             .chars()
@@ -1106,7 +1083,7 @@ fn standard_frame(app: &App, status: Option<&str>) -> Vec<Row> {
     } else {
         status.unwrap_or(&app.message)
     };
-    let dock = home_dock(app, w, message.is_empty() && w >= 40 && h >= 12);
+    let footer = dock(app, w);
     let mut messages = Vec::new();
     if !message.is_empty() {
         let tone = if status.is_some() {
@@ -1120,17 +1097,18 @@ fn standard_frame(app: &App, status: Option<&str>) -> Vec<Row> {
             messages.push(r);
         }
     }
-    let available = h - dock.len() - messages.len();
+    let available = h - 1 - messages.len();
     let mut rows = if let Some(overlay) = &app.overlay {
         dialog(app, overlay, w, available)
-    } else if page.route == Some(Route::Home) && !page.compact_details {
-        home(app, w, available)
     } else {
-        let cells = content_width(app.size);
+        let mut cells = content_width(app.size);
+        if !page.compact_details && (guided(page) || page.form.is_some()) {
+            cells = cells.min(84);
+        }
         center(workflow(app, cells), cells, w, available)
     };
     rows.resize_with(available, Vec::new);
     rows.extend(messages);
-    rows.extend(dock);
+    rows.push(footer);
     rows
 }

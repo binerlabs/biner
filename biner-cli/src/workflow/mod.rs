@@ -53,7 +53,7 @@ impl Platform {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
-    /// Open the Indonesian terminal interface. Click a row or press Enter. On Beranda: L for Panduan, M for Peta alur, I for sprints, / to search.
+    /// Open the guided Indonesian terminal interface. Choose a starting point or resume from recorded progress. Click a choice or press Enter; / opens all tools.
     Tui {
         #[arg(long)]
         project: Option<PathBuf>,

@@ -133,8 +133,8 @@ impl Session {
         ]);
         cmd.current_dir(root)
             .env_remove("NO_COLOR")
-            .envs(env.iter().copied())
             .env("BINER_CLIPBOARD", "/usr/bin/false")
+            .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
@@ -326,25 +326,21 @@ fn color_home_paints_over_light_defaults_and_resumes_after_navigation() {
         ],
     );
     let action = "› Tinjau proyek yang ada";
-    let frame = tui.show(&["BERANDA", "ALUR", "LANGKAH BERIKUTNYA", action]);
+    let frame = tui.show(&["Beranda", "Langkah berikutnya", action]);
     assert!(frame.raw.contains("\x1b[48;2;24;28;37m"));
     assert!(frame.raw.contains("\x1b[48;2;213;249;106m› "));
     assert!(frame.raw.contains("\x1b[24;1H"));
     tui.click(&frame, action);
-    tui.show(&[
-        "BINER  /  Siapkan proyek",
-        "› Pratinjau adopsi dokumen",
-        "ALUR",
-    ]);
+    tui.page("Siapkan proyek", "› Tinjau kebutuhan proyek");
     tui.key(ESC);
     tui.show(&[action]);
     tui.key(b"/");
-    tui.show(&["Semua alat  /", "ALUR"]);
+    tui.show(&["Semua alat  /", "Beranda"]);
     tui.key(ESC);
     tui.show(&[action]);
     tui.resize(60, 18);
     let compact = tui.frame("compact Home", |frame| {
-        frame.raw.contains("\x1b[18;1H") && frame.contains("BERANDA") && frame.contains(action)
+        frame.raw.contains("\x1b[18;1H") && frame.contains("Beranda") && frame.contains(action)
     });
     assert!(!compact.contains("ALUR"));
     assert!(compact.contains("Enter Buka"));
@@ -358,12 +354,12 @@ fn color_home_paints_over_light_defaults_and_resumes_after_navigation() {
     tui.show(&["Perbesar terminal", "Minimal 24 x 8"]);
     tui.resize(120, 36);
     tui.frame("wide Home", |frame| {
-        frame.raw.contains("\x1b[36;1H") && frame.contains("ALUR") && frame.contains(action)
+        frame.raw.contains("\x1b[36;1H") && frame.contains("Beranda") && frame.contains(action)
     });
     tui.key(b"l");
     tui.page("Panduan", "Apa langkah saya sekarang?");
     tui.key(ESC);
-    let frame = tui.show(&[action, "ALUR"]);
+    let frame = tui.show(&[action, "Langkah berikutnya"]);
     assert!(frame.raw.contains("\x1b[48;2;213;249;106m› "));
     tui.restores_and_exits(CTRL_C);
     assert_eq!(fs::read_to_string(package).unwrap(), "{}");
@@ -374,7 +370,7 @@ fn color_home_paints_over_light_defaults_and_resumes_after_navigation() {
 fn bare_tui_keeps_resume_disabled_and_handles_resize_escape_and_ctrl_c() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Session::start(root.path(), false, None);
-    let discovery = "› Cari atau uji ide";
+    let discovery = "› Saya belum punya ide";
     tui.show(&[discovery]);
     tui.key(b"/resume");
     tui.show(&[
@@ -426,32 +422,36 @@ fn learn_opens_real_tools_and_returns_to_the_question_without_writing() {
     tui.show(&[
         "BINER  /  Panduan",
         "› Apa langkah saya sekarang?",
-        "Enter: Cari atau uji ide",
+        "Enter: Saya belum punya ide",
     ]);
     tui.key(ENTER);
-    tui.page("Cari atau uji ide", "› Belum punya ide");
+    tui.page("Saya belum punya ide", "Spasi Tandai");
     tui.key(ESC);
     tui.page("Panduan", "› Apa langkah saya sekarang?");
     tui.key(b"\x1b[B");
     tui.page("Panduan", "› Bagaimana cara menguji ide?");
     tui.key(ENTER);
-    tui.page("Cari atau uji ide", "› Belum punya ide");
+    tui.page("Cari atau uji ide", "› Saya belum punya ide");
     tui.key(b"\x1b[B\r");
-    tui.page("Sudah tahu masalahnya", "Enter");
-    tui.key(b"Local shops\tDuplicate orders\r");
-    tui.page("Instruksi siap", "Tab Tindakan");
+    tui.page("Saya sudah tahu masalahnya", "Enter Lanjut");
+    tui.key(b"Duplicate orders\rLocal shops\r");
+    tui.page("Instruksi siap", "› Salin prompt");
+    tui.key(TAB);
+    tui.show(&["Starting point: Duplicate orders", "Reach: Local shops"]);
     tui.key(ESC);
-    tui.page("Sudah tahu masalahnya", "Duplicate orders");
+    tui.page("Saya sudah tahu masalahnya", "Local shops");
     tui.key(ESC);
-    tui.page("Cari atau uji ide", "› Sudah tahu masalahnya");
+    tui.page("Saya sudah tahu masalahnya", "Duplicate orders");
+    tui.key(ESC);
+    tui.page("Cari atau uji ide", "› Saya sudah tahu masalahnya");
     tui.key(ESC);
     tui.page("Panduan", "› Bagaimana cara menguji ide?");
     tui.key(b"\x1b[B\r");
-    tui.page("Siapkan proyek", "› Pratinjau inisialisasi proyek");
+    tui.page("Siapkan proyek", "› Siapkan folder ini");
     tui.key(ESC);
     tui.page("Panduan", "› Bagaimana cara menyiapkan folder ini?");
     tui.key(ESC);
-    tui.show(&["› Cari atau uji ide"]);
+    tui.show(&["› Saya belum punya ide"]);
     tui.restores_and_exits(ESC);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
@@ -466,30 +466,33 @@ fn explicit_tui_recovers_from_clipboard_failure_and_preserves_editor_changes() {
     fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut tui = Session::start(&root, true, Some(&editor));
-    tui.show(&["› Cari atau uji ide"]);
-    tui.key(ENTER);
-    tui.page("Cari atau uji ide", "› Belum punya ide");
-    tui.key(ENTER);
-    tui.page("Belum punya ide", "Enter");
+    let home = tui.show(&["› Saya belum punya ide"]);
+    tui.click(&home, "Buat prompt untuk mencari masalah");
+    let topics = tui.page("Saya belum punya ide", "Spasi Tandai");
+    tui.click(&topics, "Produktivitas");
+    tui.show(&["[x] Produktivitas"]);
+    tui.key(b"\x1b[B \r");
+    tui.show(&["2/2", "Siapa yang bisa kamu hubungi"]);
     // Letters used as shortcuts outside a form must instead be typed as input.
     tui.key(b"Local indie makers\r");
-    tui.page("Instruksi siap", "Tab Tindakan");
+    tui.page("Instruksi siap", "› Salin prompt");
     tui.key(b"c");
     tui.show(&["Papan klip tidak tersedia"]);
     tui.key(b"s");
-    tui.page("Simpan instruksi ke berkas", "Enter");
+    tui.page("Simpan prompt", "Enter");
     tui.key(b"fallback.md\r");
-    tui.confirm("Simpan instruksi ke berkas");
+    tui.confirm("Simpan prompt");
     assert!(!root.join("fallback.md").exists());
     tui.key(CONFIRM);
     tui.page("Instruksi disimpan", "fallback.md");
     let fallback = fs::read_to_string(root.join("fallback.md")).unwrap();
     assert!(fallback.contains("Local indie makers"));
+    assert!(fallback.contains("Produktivitas, Keuangan"));
 
     tui.key(b"h");
-    tui.show(&["› Cari atau uji ide"]);
-    tui.key(ENTER);
-    tui.page("Cari atau uji ide", "› Belum punya ide");
+    tui.show(&["› Saya belum punya ide"]);
+    tui.key(b"/cari atau uji ide\r");
+    tui.page("Cari atau uji ide", "› Saya belum punya ide");
     tui.key(b"l");
     tui.page("Pustaka prompt", "Enter");
     tui.key(b"e");
@@ -503,8 +506,64 @@ fn explicit_tui_recovers_from_clipboard_failure_and_preserves_editor_changes() {
     assert!(library.ends_with("\n \n"));
     assert!(serde_json::from_str::<Value>(&library).is_ok());
     tui.key(b"h");
-    tui.show(&["› Cari atau uji ide"]);
+    tui.show(&["› Saya belum punya ide"]);
     tui.restores_and_exits(ESC);
+}
+
+#[test]
+fn guided_research_keeps_preferences_optional_and_copy_is_not_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Session::start_with_env(
+        root.path(),
+        true,
+        None,
+        &[
+            ("TERM", "xterm-256color"),
+            ("LC_ALL", "en_US.UTF-8"),
+            ("BINER_CLIPBOARD", "/bin/cat"),
+        ],
+    );
+    tui.show(&["Mau mulai dari mana?"]);
+    tui.key(ENTER);
+    tui.show(&["1/2", "riset bebas"]);
+    tui.key(ENTER);
+    tui.show(&["2/2", "Tab Preferensi"]);
+    tui.key(b"\tIndonesia\r");
+    tui.show(&["Salin prompt", "Tinjau hasil riset"]);
+    tui.key(TAB);
+    tui.show(&["Market: Indonesia", "Starting point: Not supplied"]);
+    tui.key(b"c");
+    tui.show(&["Prompt disalin", "› Tinjau hasil riset"]);
+    tui.key(ENTER);
+    tui.page("Tinjau hasil riset", "Tinjau keputusan pemilik");
+    tui.key(b"\x1b[B\r");
+    tui.page("Tinjau keputusan pemilik", "STOP");
+    tui.key(b" \r");
+    tui.show(&["Enter Tindakan", "STOP"]);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    tui.restores_and_exits(CTRL_C);
+}
+
+#[test]
+fn existing_files_change_the_suggestion_without_adopting_anything() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Session::start(root.path(), true, None);
+    tui.show(&["Mau mulai dari mana?"]);
+    fs::write(root.path().join("PRODUCT_BLUEPRINT.md"), "# Sample").unwrap();
+    tui.key(b"\x12");
+    tui.show(&["› Tinjau proyek yang ada"]);
+    tui.key(ENTER);
+    tui.page("Siapkan proyek", "› Tinjau dokumen yang ditemukan");
+    tui.key(ESC);
+    tui.show(&["› Tinjau proyek yang ada"]);
+    fs::write(root.path().join("SPEC.md"), "# Legacy scope").unwrap();
+    tui.key(b"\x12\r");
+    tui.page("Siapkan proyek", "› Tinjau migrasi proyek lama");
+    fs::write(root.path().join("HANDOFF.md"), "# Research").unwrap();
+    tui.key(ESC);
+    tui.show(&["› Tinjau hasil riset"]);
+    tui.restores_and_exits(CTRL_C);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
 }
 
 #[test]
@@ -581,7 +640,7 @@ fn iteration_from_history_is_reviewable_and_never_starts_itself() {
 }
 
 #[test]
-fn sidebar_reads_the_resolved_goal_not_a_task_or_another_plan() {
+fn header_reads_the_resolved_goal_not_a_task_or_another_plan() {
     let root = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let output = Command::new(BINER)
@@ -646,13 +705,13 @@ fn folder_preview_can_be_cancelled_and_a_switch_reloads_the_project() {
     fs::create_dir(&project).unwrap();
     fs::write(project.join("package.json"), "{}").unwrap();
     let mut tui = Session::start(root.path(), true, None);
-    tui.show(&["› Cari atau uji ide"]);
+    tui.show(&["› Saya belum punya ide"]);
     tui.key(b"w");
     tui.page("Ganti folder", "Enter Pratinjau");
     tui.key(b"/missing\r");
     tui.show(&["Periksa jalur dan izin folder."]);
     tui.key(ESC);
-    tui.show(&["› Cari atau uji ide"]);
+    tui.show(&["› Saya belum punya ide"]);
     tui.key(b"w");
     tui.page("Ganti folder", "Enter Pratinjau");
     tui.key("/東京\r".as_bytes());
@@ -663,7 +722,7 @@ fn folder_preview_can_be_cancelled_and_a_switch_reloads_the_project() {
     tui.key(ENTER);
     tui.show(&["Konfirmasi  /  Ganti folder", "Akar proyek:", "› Batal"]);
     tui.key(CONFIRM);
-    tui.show(&["BERANDA", "› Tinjau proyek yang ada"]);
+    tui.show(&["Beranda", "› Tinjau proyek yang ada"]);
     assert_eq!(fs::read_dir(project).unwrap().count(), 1);
     tui.restores_and_exits(ESC);
 }
@@ -675,13 +734,17 @@ fn new_project_requires_separate_setup_plan_start_acceptance_and_closure() {
     let next = || run_json(root, &["next"]);
     let sprint = || run_json(root, &["sprint", "show", "sprint-001"]);
     let mut tui = Session::start(root, true, None);
-    tui.show(&["BERANDA", "› Cari atau uji ide", "Siapkan proyek"]);
-    tui.key(b"\x1b[B\r");
-    tui.page("Siapkan proyek", "› Pratinjau inisialisasi proyek");
+    let home = tui.show(&[
+        "Mau mulai dari mana?",
+        "› Saya belum punya ide",
+        "Siapkan proyek",
+    ]);
+    tui.click(&home, "Siapkan proyek");
+    tui.page("Siapkan proyek", "› Siapkan folder ini");
     tui.key(ENTER);
     tui.page("Inisialisasi proyek", "Enter");
     tui.key(b"\tReading\r");
-    tui.page("Pratinjau · Persiapan proyek", "Tab Tindakan");
+    tui.page("Pratinjau · Persiapan proyek", "Enter Tindakan");
     assert!(!root.join("biner.toml").exists());
 
     tui.key(TAB);

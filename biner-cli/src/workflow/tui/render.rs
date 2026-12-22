@@ -71,7 +71,6 @@ impl Theme {
 
     fn colors(self, tone: Tone) -> (Color, Color) {
         let canvas = self.color(0x181c25, 234, Color::Black);
-        let sidebar = self.color(0x1d222d, 235, Color::Black);
         let dock = self.color(0x20252f, 236, Color::Black);
         let text = self.color(0xdae2ee, 253, Color::Grey);
         let quiet = self.color(0x9da9ba, 146, Color::Grey);
@@ -79,7 +78,6 @@ impl Theme {
         let mint = self.color(0x57dab1, 79, Color::Green);
         let cyan = self.color(0x81d9f6, 117, Color::Cyan);
         let highlight = self.color(0x30443f, 237, Color::Black);
-        let stage = self.color(0x263b35, 22, Color::DarkGreen);
         match tone {
             Tone::Normal => (text, canvas),
             Tone::Title => (self.color(0xf3f6fb, 255, Color::White), canvas),
@@ -91,12 +89,6 @@ impl Theme {
             Tone::Error => (self.color(0xff8f8f, 210, Color::Red), canvas),
             Tone::Selected => (text, highlight),
             Tone::Edge => (lime, highlight),
-            Tone::Sidebar => (text, sidebar),
-            Tone::SidebarQuiet => (quiet, sidebar),
-            Tone::SidebarLogo => (lime, sidebar),
-            Tone::SidebarShadow => (mint, sidebar),
-            Tone::Stage if matches!(self.depth, Depth::Ansi) => (Color::White, stage),
-            Tone::Stage => (lime, stage),
             Tone::HomeSelected => (self.color(0x192218, 232, Color::Black), lime),
             Tone::HomeShortcut => (cyan, canvas),
             Tone::Rail => (cyan, dock),
@@ -266,11 +258,6 @@ enum Tone {
     Normal,
     Title,
     Divider,
-    Sidebar,
-    SidebarQuiet,
-    SidebarLogo,
-    SidebarShadow,
-    Stage,
     HomeSelected,
     HomeShortcut,
     Focus,

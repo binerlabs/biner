@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub(super) use handoff::has_documents;
 pub(crate) use handoff::{ImportArgs, import, recommendation};
 pub(crate) use library::{PromptsArgs, prompts};
 pub(crate) use setup::requirements;

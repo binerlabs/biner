@@ -102,6 +102,7 @@ impl Item {
         let aliases = match &self.action {
             Some(Action::Open(route)) => match route {
                 Route::Discovery => "discover idea research ide masalah riset",
+                Route::Research => "research hasil riset handoff import decision keputusan",
                 Route::Prompts => "prompts pustaka instruksi",
                 Route::Files => "workspace inspect recover root files berkas proyek pemulihan",
                 Route::Setup => "init import adopt setup migrate proyek adopsi persiapan",
@@ -128,6 +129,7 @@ impl Item {
             Some(Action::Form(form)) => match &form.target {
                 FormTarget::Directory => "directory path project folder cd proyek ganti",
                 FormTarget::Run(cmd)
+                | FormTarget::Discovery(cmd)
                 | FormTarget::ConfirmExact {
                     invocation: cmd, ..
                 } => {
@@ -159,13 +161,19 @@ impl App {
         let home = &self.pages[0];
         page.items
             .iter()
+            .chain(&page.more)
             .chain(
                 (self.pages.len() > 1)
                     .then_some(&home.items)
                     .into_iter()
                     .flatten(),
             )
-            .chain(&home.more)
+            .chain(
+                (self.pages.len() > 1)
+                    .then_some(&home.more)
+                    .into_iter()
+                    .flatten(),
+            )
     }
 
     fn contextual(&self) -> impl Iterator<Item = Item> {

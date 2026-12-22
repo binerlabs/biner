@@ -140,7 +140,7 @@ pub(super) fn revision(root: &Path) -> Result<String, String> {
     }
     Ok(crate::archive_fs::hex(&digest.finalize()))
 }
-fn legacy(root: &Path) -> Result<Vec<String>, String> {
+pub(super) fn legacy(root: &Path) -> Result<Vec<String>, String> {
     let mut sources = vec![];
     for rel in [
         "docs/MVP_FLOW.md",

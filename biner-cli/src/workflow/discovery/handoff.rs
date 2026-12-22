@@ -1,6 +1,6 @@
 use super::{Common, json_bytes, optional, validate_text};
 use crate::plan::hash;
-use crate::workflow::{read, transaction};
+use crate::workflow::{read, safe, transaction};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -297,6 +297,15 @@ fn split_frontmatter(content: &str) -> Result<(Frontmatter, &str), String> {
         offset += line.len();
     }
     Err("Handoff frontmatter is missing its closing ---".into())
+}
+
+// Navigation only needs to know whether to offer a preview. Parsing and
+// conflict checks still belong to the import command.
+pub(in crate::workflow) fn has_documents(root: &Path) -> bool {
+    DOCUMENTS
+        .into_iter()
+        .flat_map(Document::candidates)
+        .any(|path| safe(root, &path).is_ok_and(|file| file.is_file()))
 }
 
 fn existing(root: &Path) -> Result<Vec<Candidate>, String> {

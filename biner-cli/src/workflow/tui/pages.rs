@@ -61,6 +61,7 @@ impl App {
             Route::Map => Ok(self.map()),
             Route::Files => Ok(self.files()),
             Route::Discovery => Ok(self.discovery()),
+            Route::Research => Ok(self.research()),
             Route::Prompts => self.prompts(),
             Route::Setup => Ok(self.setup()),
             Route::Sprints => self.sprints(),
@@ -106,14 +107,14 @@ impl App {
         let files = || {
             item(
                 "Periksa berkas proyek",
-                "Periksa folder, akar proyek, dan berkas yang diperlukan. Tab untuk detail.",
+                "Lihat folder, file yang dibutuhkan, dan cara memulihkan proyek.",
                 go(Route::Files),
             )
         };
         let discovery = || {
             item(
                 "Cari atau uji ide",
-                "Pilih masalah atau ide untuk diteliti. Buat prompt riset untuk OMP.",
+                "Buat prompt untuk mencari masalah atau menguji ide bersama OMP.",
                 go(Route::Discovery),
             )
         };
@@ -124,7 +125,11 @@ impl App {
                 } else {
                     "Siapkan proyek"
                 },
-                "Tinjau berkas sebelum membuat proyek atau mengadopsi dokumen.",
+                if existing {
+                    "Lihat cara menyiapkan folder ini tanpa menimpa file yang ada."
+                } else {
+                    "Pilih platform dan lihat file yang akan dibuat di folder ini."
+                },
                 go(Route::Setup),
             )
         };
@@ -136,8 +141,23 @@ impl App {
             )
             .key('i')
         };
-        let mut items = Vec::with_capacity(4);
+        let mut items = Vec::new();
         let mut more = Vec::new();
+        let research = || {
+            item(
+                "Saya sudah punya hasil riset",
+                "Tinjau HANDOFF.md atau catat keputusan setelah membaca hasilnya.",
+                go(Route::Research),
+            )
+        };
+        let directory = || {
+            item(
+                "Ganti folder",
+                "Pilih folder proyek lain. Biner akan membaca progresnya.",
+                self.directory_form(),
+            )
+            .key('w')
+        };
         let lead = match (state, id) {
             ("invalid", _) => files(),
             ("conflict", _) | ("planned", None) => item(
@@ -152,12 +172,12 @@ impl App {
             ),
             (_, Some(id)) if blocked => item(
                 "Periksa hambatan",
-                "Tekan Tab untuk membaca penyebabnya. Buka sprint untuk meninjau cara mengatasinya.",
+                "Buka sprint untuk melihat cara mengatasi hambatan.",
                 go(Route::Sprint(id.into())),
             ),
             (_, Some(id)) if gap.is_some() => item(
                 "Periksa bukti yang kurang",
-                "Tekan Tab untuk melihat bukti yang perlu dilengkapi sebelum melanjutkan.",
+                "Cek bukti yang perlu dilengkapi sebelum melanjutkan.",
                 go(Route::Sprint(id.into())),
             ),
             ("paused", Some(id)) if eligible => item(
@@ -182,47 +202,89 @@ impl App {
                     go(Route::Prompts),
                 ),
                 Some("BUILD") => setup(),
+                _ if super::super::safe(&self.root, "HANDOFF.md").is_ok_and(|p| p.is_file()) => {
+                    item(
+                        "Tinjau hasil riset",
+                        "Ada HANDOFF.md di folder ini. Periksa isinya sebelum mengambil keputusan.",
+                        go(Route::Research),
+                    )
+                }
                 _ if existing || self.state["task_kind"] == "setup" => setup(),
                 _ => discovery(),
             },
             ("configured", _) => item(
                 "Rencanakan sprint pertama",
-                "Satu sprint berisi beberapa tugas untuk satu tujuan. Mulai dari satu tugas kecil.",
+                "Tentukan satu tujuan dan tugas pertama. Sprint belum akan dimulai.",
                 go(Route::Sprints),
             ),
             ("completed", _) => item(
                 "Rencanakan sprint lanjutan",
-                "Buka sprint selesai lalu tekan N untuk melanjutkan. Tekan A untuk rencana terpisah.",
+                "Baca hasil sprint sebelumnya, lalu tekan N untuk membuat rencana baru.",
                 go(Route::Sprints),
             ),
             (_, Some(id)) => {
                 let label = (state == "active" && eligible)
                     .then(|| next_label(action))
                     .flatten();
+                let task = label.is_some()
+                    && self.state["phase"] == "development"
+                    && self.state["task_id"].is_string()
+                    && matches!(
+                        action,
+                        "begin brief" | "implement current brief" | "accept evidence"
+                    );
+                let hint = match (task, action) {
+                    (true, "begin brief") => {
+                        "Baca brief dan cek tugas sebelum mengonfirmasi mulai."
+                    }
+                    (true, "accept evidence") => {
+                        "Cek hasil pengujian. Menerima tugas perlu konfirmasi."
+                    }
+                    (true, _) => {
+                        "Buka brief untuk melanjutkan pekerjaan atau mencatat hasil pengujian."
+                    }
+                    _ => "Buka sprint untuk melihat tahap dan tindakan yang tersedia.",
+                };
                 item(
                     label.unwrap_or("Periksa sprint"),
-                    if label.is_some() {
-                        "Buka sprint untuk meninjau tindakan berikutnya. Belum ada perubahan."
+                    hint,
+                    go(if task {
+                        Route::Task
                     } else {
-                        "Periksa status dan rincian sprint sebelum memilih tindakan."
-                    },
-                    go(Route::Sprint(id.into())),
+                        Route::Sprint(id.into())
+                    }),
                 )
             }
             _ => files(),
         };
-        items.push(lead);
-        let unconfigured = matches!(state, "empty" | "legacy");
-        if unconfigured {
-            if matches!(items[0].action, Some(Action::Open(Route::Discovery))) {
-                items.push(setup());
-            } else {
-                items.push(discovery());
+        let welcome = matches!(lead.action, Some(Action::Open(Route::Discovery)));
+        if welcome {
+            items.extend([
+                Self::discovery_mode("no-idea"),
+                Self::discovery_mode("known-problem"),
+                Self::discovery_mode("existing-idea"),
+                research(),
+                setup(),
+                Item::new(
+                    "Buka proyek di folder lain",
+                    "Pilih folder untuk melanjutkan pekerjaan yang sudah ada.",
+                    self.directory_form(),
+                )
+                .key('w'),
+            ]);
+            more.push(lead);
+        } else {
+            items.push(lead);
+            if matches!(state, "empty" | "legacy") {
+                if !matches!(items[0].action, Some(Action::Open(Route::Research))) {
+                    items.push(research());
+                }
                 if !matches!(items[0].action, Some(Action::Open(Route::Setup))) {
                     more.push(setup());
                 }
+            } else {
+                more.push(research());
             }
-        } else {
             more.push(discovery());
         }
         if matches!(items[0].action, Some(Action::Open(Route::Sprints))) {
@@ -240,7 +302,10 @@ impl App {
         }
         if eligible
             && matches!(state, "active" | "paused")
-            && matches!(items[0].action, Some(Action::Open(Route::Sprint(_))))
+            && matches!(
+                items[0].action,
+                Some(Action::Open(Route::Sprint(_) | Route::Task))
+            )
         {
             items[0].aliases = "resume continue lanjut";
         } else {
@@ -257,20 +322,17 @@ impl App {
             resume.aliases = "resume continue lanjut";
             more.push(resume);
         }
-        items.extend([
-            item(
-                "Ganti folder",
-                "Tinjau folder lain dan akar proyek sebelum berpindah.",
-                self.directory_form(),
-            )
-            .key('w'),
+        if !welcome {
+            items.push(directory());
+        }
+        more.push(
             item(
                 "Semua alat",
                 "Cari tindakan, pustaka, atau panduan dengan mengetik namanya.",
                 Action::Palette,
             )
             .key('/'),
-        ]);
+        );
         more.extend([
             item(
                 "Panduan",
@@ -328,6 +390,9 @@ impl App {
     pub(super) fn existing_documents(&self) -> bool {
         self.state["project_state"] == "legacy"
             || self.state["invocation"] == "biner import --existing"
+            || (self.state["project_state"] == "empty"
+                && self.state["decision"].is_null()
+                && super::super::discovery::has_documents(&self.root))
     }
 
     fn summary(&self) -> String {
@@ -406,91 +471,147 @@ impl App {
     }
 
     fn discovery(&self) -> Page {
-        let mut items = Vec::new();
-        for (mode, title, description) in [
-            (
-                "no-idea",
-                "Belum punya ide",
-                "Mulai dari orang yang bisa Anda hubungi dan masalah yang sering mereka hadapi.",
-            ),
-            (
-                "known-problem",
-                "Sudah tahu masalahnya",
-                "Cari contoh masalah berulang, siapa yang mau membayar, dan solusi yang dipakai sekarang.",
-            ),
-            (
-                "existing-idea",
-                "Sudah punya ide",
-                "Uji ide dengan bukti bertanggal dan percobaan murah.",
-            ),
-            (
-                "validated-opportunity",
-                "Peluang sudah teruji",
-                "Catat apa yang sudah terbukti dan cari pengujian lanjutan termurah.",
-            ),
-        ] {
-            items.push(item(
-                title,
-                description,
+        let mut page = Page::new(
+            "Cari atau uji ide",
+            "Pilih sesuai yang sudah kamu ketahui. E Preferensi riset · L Pustaka prompt.",
+            vec![
+                Self::discovery_mode("no-idea"),
+                Self::discovery_mode("known-problem"),
+                Self::discovery_mode("existing-idea"),
+                Self::discovery_mode("validated-opportunity"),
+                item(
+                    "Riset saya sudah selesai",
+                    "Tinjau HANDOFF.md atau keputusan yang mau kamu catat.",
+                    go(Route::Research),
+                ),
+            ],
+        );
+        page.more = vec![
+            item(
+                "Ubah preferensi riset",
+                "Atur nilai bawaan untuk prompt berikutnya.",
                 Form::command(
-                    title,
-                    "Contoh: lima pemilik toko yang saya kenal. Enter menampilkan prompt riset. Kosongkan bidang untuk memakai preferensi tersimpan atau nilai bawaan.",
+                    "Preferensi riset",
+                    "Biarkan isian kosong untuk mempertahankan nilai sebelumnya. Tinjau sebelum menyimpan.",
                     vec![
-                        field("Siapa yang bisa dihubungi dan caranya", "--reach", "").optional(),
-                        field("Masalah, ide, atau bukti yang diamati", "--idea", "").optional(),
-                        field("Pasar", "--market", "").optional(),
-                        field("Pendiri", "--founder", "").optional(),
+                        field("Orang yang bisa kamu hubungi", "--reach", "").optional(),
+                        field("Wilayah pasar", "--market", "").optional(),
+                        field("Kondisi kamu sebagai pendiri", "--founder", "").optional(),
                         field("Anggaran akuisisi", "--budget", "").optional(),
                         field("Tujuan", "--goal", "").optional(),
-                        choice(
-                            "Pilihan platform",
-                            "--platform",
-                            "",
-                            &["", "open", "web", "ios", "mixed"],
-                        )
-                        .optional(),
+                        choice("Platform", "--platform", "", &["", "open", "web", "ios", "mixed"])
+                            .optional(),
                     ],
+                    Invocation::write(&["discover", "--save-preferences"])
+                        .result(ResultView::Prompt),
+                ),
+            )
+            .key('e'),
+            item(
+                "Pustaka prompt",
+                "Pilih prompt untuk riset, desain, atau pengembangan.",
+                go(Route::Prompts),
+            )
+            .key('l'),
+        ];
+        page
+    }
+
+    fn discovery_mode(mode: &'static str) -> Item {
+        let (title, detail, help, first) = match mode {
+            "no-idea" => (
+                "Saya belum punya ide",
+                "Buat prompt untuk mencari masalah yang layak diteliti.",
+                "Pilih satu atau beberapa bidang. Kosongkan untuk riset bebas.",
+                Field::topics(),
+            ),
+            "known-problem" => (
+                "Saya sudah tahu masalahnya",
+                "Cari tahu siapa yang mengalaminya dan seberapa sering.",
+                "Ceritakan apa yang terjadi, siapa yang mengalaminya, dan apa yang mereka lakukan sekarang.",
+                field("Masalah yang kamu lihat", "--idea", "").optional(),
+            ),
+            "existing-idea" => (
+                "Saya sudah punya ide",
+                "Cari cara sederhana untuk menguji ide sebelum membuat produk.",
+                "Jelaskan idemu dalam satu kalimat: untuk siapa dan masalah apa yang ingin kamu pecahkan?",
+                field("Ide yang mau kamu uji", "--idea", "").optional(),
+            ),
+            "validated-opportunity" => (
+                "Saya punya bukti dari pengujian",
+                "Buat prompt uji lanjutan dari hasil yang sudah kamu amati.",
+                "Sebutkan peluangnya, hasil yang kamu amati, serta tanggal dan sumbernya. Biarkan yang belum diketahui tetap terbuka.",
+                field("Peluang dan bukti yang kamu punya", "--idea", "").optional(),
+            ),
+            _ => unreachable!("unknown discovery mode: {mode}"),
+        };
+        item(
+            title,
+            detail,
+            Action::Form(Form::new(
+                title,
+                help,
+                vec![
+                    first,
+                    field("Siapa yang bisa kamu hubungi dan lewat apa?", "--reach", "").optional(),
+                    field("Wilayah pasar", "--market", "").optional(),
+                    field("Kondisi kamu sebagai pendiri", "--founder", "").optional(),
+                    field("Anggaran akuisisi", "--budget", "").optional(),
+                    field("Tujuan", "--goal", "").optional(),
+                    choice(
+                        "Platform",
+                        "--platform",
+                        "",
+                        &["", "open", "web", "ios", "mixed"],
+                    )
+                    .optional(),
+                ],
+                FormTarget::Discovery(
                     Invocation::read(&["discover", "--mode", mode]).result(ResultView::Prompt),
                 ),
-            ));
-        }
-        items.extend([
-            item("Ubah preferensi riset", "Atur nilai bawaan prompt riset di docs/discovery/PREFERENCES.json tanpa mengubah keputusan produk.", Form::command("Preferensi riset", "Kosongkan bidang untuk mempertahankan nilai sebelumnya. Tinjau perubahan sebelum mengonfirmasi.", vec![
-                field("Orang yang bisa dihubungi", "--reach", "").optional(), field("Pasar", "--market", "").optional(),
-                field("Pendiri", "--founder", "").optional(), field("Anggaran akuisisi", "--budget", "").optional(),
-                field("Tujuan", "--goal", "").optional(), choice("Platform", "--platform", "", &["", "open", "web", "ios", "mixed"]).optional(),
-            ], Invocation::write(&["discover", "--save-preferences"]).result(ResultView::Prompt))).key('e'),
-            item("Pustaka prompt", "Tinjau, salin, atau simpan prompt sesuai tugas.", go(Route::Prompts)).key('l'),
-            import_item(),
-            item("Tinjau keputusan pemilik", "Tinjau STOP, TEST, atau BUILD sebelum mencatatnya. Rekomendasi bukan persetujuan.", Form::command("Tinjau keputusan pemilik", "Pilih keputusan yang diambil pemilik. Enter membuka pratinjau tanpa menyimpan.", vec![choice("Keputusan pemilik", "--decision", "", &["", "stop", "test", "build"])], Invocation::read(&["import"]).result(ResultView::Imported))),
-            item("Siapkan proyek", "Buka panduan persiapan atau adopsi dokumen proyek yang dikenali.", go(Route::Setup)),
-        ]);
+            )),
+        )
+    }
+
+    fn research(&self) -> Page {
         Page::new(
-            "Cari atau uji ide",
-            "Pilih sesuai informasi yang Anda miliki. Prompt riset tidak memberi izin kerja atau memajukan sprint.",
-            items,
+            "Tinjau hasil riset",
+            "Punya HANDOFF.md? Tinjau file itu dulu. Kalau tidak, pilih keputusanmu sendiri.",
+            vec![
+                import_item(),
+                item(
+                    "Tinjau keputusan pemilik",
+                    "Pilih berhenti, uji lagi, atau lanjut. Belum ada keputusan yang disimpan.",
+                    Form::command(
+                        "Tinjau keputusan pemilik",
+                        "Pilih STOP untuk berhenti, TEST untuk uji lagi, atau BUILD untuk lanjut ke persiapan produk. Enter menampilkan pratinjau tanpa menulis.",
+                        vec![choice(
+                            "Keputusanmu",
+                            "--decision",
+                            "",
+                            &["", "stop", "test", "build"],
+                        )],
+                        Invocation::read(&["import"]).result(ResultView::Imported),
+                    ),
+                ),
+                Self::discovery_mode("validated-opportunity"),
+                item(
+                    "Buka persiapan proyek",
+                    "Cek file dan platform sebelum menyiapkan proyek.",
+                    go(Route::Setup),
+                ),
+            ],
         )
     }
 
     fn prompts(&self) -> Result<Page> {
         let value = self.query(&["prompts"])?;
-        let mut items = entries(&value, "prompts")
+        let items = entries(&value, "prompts")
             .filter_map(|entry| {
                 let id = entry["id"].as_str()?;
                 let title = entry["title"].as_str().unwrap_or(id);
-                let target = entry["target"].as_str().unwrap_or("agent");
-                let mut detail = format!(
-                    "Sasaran: {target}\nHasil yang diharapkan: {}\nBerikutnya: {}",
-                    str_at(entry, "expected_output"),
-                    str_at(entry, "next_step")
-                );
-                let required = entries(entry, "inputs")
-                    .filter(|input| input["required"] == true)
-                    .filter_map(|input| input["key"].as_str())
-                    .collect::<Vec<_>>();
-                if !required.is_empty() {
-                    detail.push_str(&format!("\nKonteks wajib: {}", required.join(", ")));
-                }
+                let target = entry["target"].as_str().unwrap_or("agen");
+                let detail = format!("Untuk {target}. {}", str_at(entry, "expected_output"));
                 let fields = entries(entry, "inputs")
                     .filter_map(|input| {
                         let key = input["key"].as_str()?;
@@ -510,7 +631,7 @@ impl App {
                 } else {
                     Form::command(
                         title,
-                        "Bidang kosong memakai konteks tersimpan jika ada. Enter menampilkan prompt atau daftar masukan yang masih diperlukan.",
+                        "Isi konteks yang ingin kamu tambahkan. Biner memakai konteks yang sudah ada dan memberi tahu jika masih ada isian wajib.",
                         fields,
                         Invocation::read(&["prompts", id]).result(ResultView::Prompt),
                     )
@@ -535,15 +656,18 @@ impl App {
                 ),
             )
         };
-        items.push(editor.key('e'));
+        let source = str_at(&value, "source");
+        let source = if source == "built-in" {
+            "bawaan Biner"
+        } else {
+            source
+        };
         let mut page = Page::new(
             "Pustaka prompt",
-            format!(
-                "Sumber: {}\nTinjau prompt sebelum menyalin atau menyimpannya.",
-                str_at(&value, "source"),
-            ),
+            format!("Pilih prompt sesuai tugasmu. Sumber: {source}. E Kelola pustaka."),
             items,
         );
+        page.more.push(editor.key('e'));
         page.json = Some(value);
         Ok(page)
     }
@@ -554,102 +678,159 @@ impl App {
             "Mixed" => "mixed",
             _ => "web",
         };
+        let status = str_at(&self.state, "project_state");
+        let decision = str_at(&self.state, "decision");
+        let hold = matches!(decision, "STOP" | "TEST");
+        let has_spec = status == "legacy"
+            && !hold
+            && super::super::workspace::legacy(&self.root).is_ok_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| path.ends_with("SPEC.md") || path == "docs/MVP_FLOW.md")
+            });
+        let recognized = matches!(status, "empty" | "legacy")
+            && !hold
+            && !has_spec
+            && (self.state["invocation"] == "biner import --existing"
+                || super::super::discovery::has_documents(&self.root));
+
+        let requirements = item(
+            "Tinjau kebutuhan proyek",
+            "Lihat alat yang dibutuhkan tanpa memasang apa pun.",
+            Form::command(
+                "Panduan persiapan",
+                "Pilih templat existing untuk kode yang sudah ada. Templat manual perlu minimal satu penggantian. Biner tidak memeriksa akses penyedia.",
+                vec![
+                    choice("Platform", "--platform", platform, PLATFORMS),
+                    choice(
+                        "Templat",
+                        "--preset",
+                        if status == "legacy" {
+                            "existing"
+                        } else {
+                            "starter"
+                        },
+                        &["starter", "existing", "manual"],
+                    ),
+                    field("Penggantian (TABLE:NAME=DETAIL)", "--select", "").optional(),
+                    field("Penggantian lain", "--select", "").optional(),
+                ],
+                Invocation::read(&["discover", "--setup"]).result(confirm("--execute")),
+            ),
+        );
+        let initialize = item(
+            "Siapkan folder ini",
+            "Pilih platform dan lihat file yang akan dibuat. File lama tetap utuh.",
+            Form::command(
+                "Inisialisasi proyek",
+                "Kosongkan nama untuk memakai nama proyek atau folder. Enter menampilkan rencana tanpa menulis berkas.",
+                vec![
+                    choice("Platform", "--platform", platform, PLATFORMS),
+                    field("Nama proyek", "--name", str_at(&self.state, "project_name")).optional(),
+                ],
+                Invocation::read(&["init", "--plan"]).result(confirm("--execute")),
+            ),
+        );
+        let adopt = item(
+            "Tinjau dokumen yang ditemukan",
+            "Periksa file yang akan dipakai. Keputusan produk tetap terpisah.",
+            Action::Run(Invocation::read(&["import", "--existing"]).result(ResultView::Imported)),
+        );
+        let migrate = item(
+            "Tinjau migrasi proyek lama",
+            "Lihat bagaimana spesifikasi lama disalin menjadi rencana sprint. Pratinjau tidak menulis berkas.",
+            Form::command(
+                "Pratinjau migrasi",
+                "Pilih Web atau iOS jika proyek belum punya platform. Jika ada beberapa spesifikasi, isi jalur sumbernya. Enter menampilkan rencana.",
+                vec![
+                    field("Sumber Markdown", "--source", "").optional(),
+                    field("ID sprint", "--id", "").optional(),
+                    choice("Platform", "--platform", "", TARGETS).optional(),
+                ],
+                Invocation::read(&["workspace", "migrate", "--plan"]).result(ResultView::Confirm {
+                    flag: "--execute",
+                    digest: Some(("approval_digest", "--approve")),
+                }),
+            ),
+        );
+        let files = || {
+            item(
+                "Periksa berkas proyek",
+                "Lihat berkas, sumber lama, dan opsi pemulihan tanpa membuat perubahan.",
+                go(Route::Files),
+            )
+        };
+        let research = || {
+            item(
+                "Tinjau hasil riset",
+                "Lihat hasil riset, serah terima, dan keputusan pemilik proyek.",
+                go(Route::Research),
+            )
+        };
+
+        let (intro, items, mut more) = match status {
+            "invalid" => (
+                "Ada masalah pada berkas proyek. Periksa rinciannya sebelum menyiapkan proyek.",
+                vec![files()],
+                vec![requirements, initialize, adopt, migrate],
+            ),
+            "empty" | "legacy" if hold => (
+                if decision == "STOP" {
+                    "Keputusan saat ini STOP. Tinjau hasil riset sebelum menyiapkan proyek."
+                } else {
+                    "Keputusan saat ini TEST. Tinjau hasil riset sebelum menyiapkan proyek."
+                },
+                vec![research()],
+                vec![requirements, initialize, adopt, migrate],
+            ),
+            _ if has_spec => (
+                "Biner menemukan spesifikasi lama. Tinjau rencana migrasi sebelum menerapkannya.",
+                vec![migrate, files()],
+                vec![adopt, requirements, initialize],
+            ),
+            _ if recognized => (
+                "Tinjau dokumen yang ada atau langsung siapkan folder.",
+                vec![adopt, initialize],
+                vec![requirements, migrate],
+            ),
+            "legacy" => (
+                "Folder ini sudah berisi berkas proyek. Periksa kebutuhan sebelum menyiapkan alur kerja.",
+                vec![requirements, initialize],
+                vec![files(), adopt, migrate],
+            ),
+            "empty" => (
+                if decision == "BUILD" {
+                    "Keputusan BUILD sudah tercatat. Pilih platform dan tinjau berkas yang akan dibuat."
+                } else {
+                    "Mulai dari platform dan nama proyek. Kamu bisa cek file sebelum menyimpan."
+                },
+                vec![initialize, requirements],
+                vec![adopt, migrate],
+            ),
+            _ => (
+                "Proyek sudah disiapkan. Buka sprint untuk melihat langkah berikutnya.",
+                vec![item(
+                    "Buka daftar sprint",
+                    "Lanjutkan sprint yang ada atau susun rencana baru.",
+                    go(Route::Sprints),
+                )],
+                vec![files(), requirements, initialize, adopt, migrate],
+            ),
+        };
+        if matches!(status, "empty" | "legacy") && !hold {
+            more.push(research());
+        }
+        more.push(import_item());
         let mut page = Page::new(
             "Siapkan proyek",
-            format!(
-                "Folder: {}\nTinjau kebutuhan, siapkan berkas alur kerja, atau periksa dokumen yang sudah ada.",
-                self.root.display()
-            ),
-            vec![
-                item(
-                    "Tinjau kebutuhan proyek",
-                    "Pilih Web, iOS, atau Campuran lalu periksa teknologi dan alat yang diperlukan.",
-                    Form::command(
-                        "Panduan persiapan",
-                        "Periksa kebutuhan sebelum menulis berkas. Mode manual memerlukan setidaknya satu penggantian. Alat tidak dipasang dan akses penyedia tidak diperiksa.",
-                        vec![
-                            choice("Platform", "--platform", platform, PLATFORMS),
-                            choice(
-                                "Templat",
-                                "--preset",
-                                "starter",
-                                &["starter", "existing", "manual"],
-                            ),
-                            field("Penggantian (TABLE:NAME=DETAIL)", "--select", "").optional(),
-                            field("Penggantian lain", "--select", "").optional(),
-                        ],
-                        Invocation::read(&["discover", "--setup"]).result(confirm("--execute")),
-                    ),
-                ),
-                item(
-                    "Pratinjau inisialisasi proyek",
-                    format!(
-                        "Periksa berkas yang perlu dibuat di {}. Dokumen yang ada tetap disimpan.",
-                        self.root.display()
-                    ),
-                    Form::command(
-                        "Inisialisasi proyek",
-                        format!(
-                            "Folder: {}. Kosongkan nama untuk memakai nama proyek atau folder. Enter menampilkan rencana berkas.",
-                            self.root.display()
-                        ),
-                        vec![
-                            choice("Platform", "--platform", platform, PLATFORMS),
-                            field("Nama proyek", "--name", str_at(&self.state, "project_name"))
-                                .optional(),
-                        ],
-                        Invocation::read(&["init", "--plan"]).result(confirm("--execute")),
-                    ),
-                ),
-                item(
-                    "Pratinjau adopsi dokumen",
-                    "Periksa dokumen yang dikenali dan tujuannya. Adopsi tidak menetapkan STOP, TEST, atau BUILD.",
-                    Action::Run(
-                        Invocation::read(&["import", "--existing"]).result(ResultView::Imported),
-                    ),
-                ),
-                import_item(),
-                item(
-                    "Tinjau migrasi proyek lama",
-                    "Periksa rencana berkas dan digest persetujuan sebelum migrasi.",
-                    Form::command(
-                        "Pratinjau migrasi",
-                        "Kosongkan sumber hanya jika bisa dideteksi. Biner mencari ID dan sasaran jika memungkinkan. Tinjau semua berkas sebelum menerapkan.",
-                        vec![
-                            field("Sumber lama", "--source", "").optional(),
-                            field("ID sprint", "--id", "").optional(),
-                            choice("Platform", "--platform", "", TARGETS).optional(),
-                        ],
-                        Invocation::read(&["workspace", "migrate", "--plan"]).result(
-                            ResultView::Confirm {
-                                flag: "--execute",
-                                digest: Some(("approval_digest", "--approve")),
-                            },
-                        ),
-                    ),
-                ),
-            ],
+            if self.root == self.cwd {
+                intro.to_owned()
+            } else {
+                format!("{intro}\nFolder: {}", self.root.display())
+            },
+            items,
         );
-        let preferred = if self.existing_documents() {
-            ["import", "--existing"]
-        } else {
-            ["init", "--plan"]
-        };
-        page.selected = page
-            .items
-            .iter()
-            .position(|item| {
-                let invocation = match &item.action {
-                    Some(Action::Run(cmd)) => cmd,
-                    Some(Action::Form(form)) => match &form.target {
-                        FormTarget::Run(cmd) => cmd,
-                        _ => return false,
-                    },
-                    _ => return false,
-                };
-                invocation.args == preferred
-            })
-            .unwrap_or_default();
+        page.more = more;
         page
     }
 
@@ -662,7 +843,7 @@ impl App {
                 "Rencanakan sprint lanjutan",
                 "improvement",
                 format!(
-                    "Setelah {id}: {}. Buat tujuan dan tugas baru, misalnya impor pesanan dan baca daftar. Pengujian lama tidak ikut disalin.",
+                    "Setelah {id}: {}. Isi tujuan dan tugas baru. Enter membuka tinjauan; menyimpan rencana tidak memulai sprint.",
                     str_at(sprint, "outcome")
                 ),
                 'n',
@@ -671,7 +852,7 @@ impl App {
             (
                 "Rencanakan sprint baru",
                 "feature",
-                "Contoh tujuan: Impor pesanan. Tugas pertama: Baca daftar pesanan. Pilih bagian visual untuk pekerjaan desain.".into(),
+                "Contoh tujuan: Cegah pesanan ganda. Tugas pertama: Tolak ID pesanan yang sudah ada. Pilih bagian visual hanya untuk pekerjaan desain. Enter membuka tinjauan.".into(),
                 'a',
             )
         };
@@ -683,7 +864,7 @@ impl App {
         if super::super::project(&self.root)?
             .is_some_and(|p| p.platform == super::super::Platform::Mixed)
         {
-            fields.push(choice("Sasaran", "--platform", "", TARGETS));
+            fields.push(choice("Platform sprint", "--platform", "", TARGETS));
         }
         fields.extend([
             choice(
@@ -709,38 +890,60 @@ impl App {
         Ok(item(
             title,
             if let Some(sprint) = previous {
-                format!("Hasil: {}\n\nBuat rencana terpisah yang terhubung ke sprint ini. Tugas dan bukti lama tetap utuh.", str_at(sprint, "outcome"))
+                format!(
+                    "Hasil sebelumnya: {}. Susun tujuan dan tugas baru tanpa mengubah sprint ini.",
+                    str_at(sprint, "outcome")
+                )
             } else {
-                "Satu sprint berisi beberapa tugas untuk satu tujuan. Simpan rencana, lalu mulai sprint secara terpisah.".into()
+                "Isi tujuan dan tugas pertama. Menyimpan rencana tidak memulai sprint.".into()
             },
             Form::command(title, help, fields, cmd),
-        ).key(key))
+        )
+        .key(key))
     }
 
     fn sprints(&self) -> Result<Page> {
         match str_at(&self.state, "project_state") {
             "empty" | "legacy" => {
-                return Ok(Page::new(
+                let hold = matches!(str_at(&self.state, "decision"), "STOP" | "TEST");
+                let setup = item(
+                    "Siapkan proyek",
+                    "Lihat langkah yang sesuai untuk folder ini sebelum membuat sprint.",
+                    go(Route::Setup),
+                );
+                let (lead, alternatives) = if hold {
+                    (
+                        item(
+                            "Tinjau hasil riset",
+                            "Baca hasil dan keputusan pemilik proyek sebelum merencanakan sprint.",
+                            go(Route::Research),
+                        ),
+                        vec![setup],
+                    )
+                } else {
+                    (setup, Vec::new())
+                };
+                let mut page = Page::new(
                     "Semua sprint",
-                    "Satu sprint berisi beberapa tugas untuk satu tujuan. Setelah proyek siap, tekan I untuk kembali. Menyimpan rencana tidak memulai pekerjaan.",
-                    vec![
-                        item(
-                            "Siapkan proyek",
-                            "Tinjau inisialisasi proyek atau adopsi dokumen di folder ini terlebih dahulu.",
-                            go(Route::Setup),
-                        ),
-                        item(
-                            "Cari atau uji ide",
-                            "Teliti masalahnya sebelum memilih proyek.",
-                            go(Route::Discovery),
-                        ),
-                        item(
-                            "Lihat peta alur",
-                            "Jelajahi tahapan tanpa memulai pekerjaan.",
-                            go(Route::Map),
-                        ),
-                    ],
+                    if hold {
+                        "Keputusan riset belum mengarah ke BUILD."
+                    } else {
+                        "Siapkan proyek dulu. Setelah itu kamu bisa merencanakan sprint."
+                    },
+                    vec![lead],
+                );
+                page.more = alternatives;
+                page.more.push(item(
+                    "Cari atau uji ide",
+                    "Teliti masalahnya sebelum memilih proyek.",
+                    go(Route::Discovery),
                 ));
+                page.more.push(item(
+                    "Lihat peta alur",
+                    "Jelajahi tahapan tanpa memulai pekerjaan.",
+                    go(Route::Map),
+                ));
+                return Ok(page);
             }
             "invalid" => {
                 return Ok(Page::new(
@@ -760,29 +963,34 @@ impl App {
         let mut items = entries(&value, "sprints")
             .filter_map(|sprint| {
                 let id = sprint["id"].as_str()?;
-                let (mut detail, done, total) = sprint_summary(sprint);
+                let (summary, done, total) = sprint_summary(sprint);
                 let status = str_at(sprint, "status");
-                if status == "completed" {
-                    detail.insert_str(
-                        0,
-                        "Buka lalu tekan N untuk merencanakan sprint lanjutan.\n\n",
-                    );
-                }
+                let next = match status {
+                    "completed" => "Baca hasil akhir atau rencanakan sprint lanjutan.",
+                    "planned" => "Tinjau rencana sebelum memulai sprint.",
+                    "paused" => "Periksa kondisi sprint sebelum melanjutkan.",
+                    "blocked" => "Periksa hambatan sebelum melanjutkan.",
+                    "active" if picking => "Periksa sprint ini sebelum memilih sprint aktif.",
+                    _ => "Lihat tahap dan langkah berikutnya tanpa mengubah status.",
+                };
                 Some(item(
                     format!("{done}/{total}  {} · {id}", display_label(status)),
-                    detail,
+                    format!("{next}\n\n{summary}"),
                     go(Route::Sprint(id.into())),
                 ))
             })
             .collect::<Vec<_>>();
-        let body = if items.is_empty() {
-            "Belum ada sprint. Satu sprint berisi beberapa tugas untuk satu tujuan.".into()
+        let empty = items.is_empty();
+        let body = if empty {
+            "Belum ada sprint. Mulai dengan satu tujuan dan tugas pertama.".into()
         } else if picking {
-            let mut body = "Pilih sprint untuk ditinjau. Membukanya tidak mengubah status atau menetapkan pilihan.".to_owned();
-            append_values(&mut body, &self.state, "blockers", "Konflik");
+            let mut body = "Bandingkan ID dan statusnya. Membuka sprint tidak menetapkan pilihan atau mengubah status.".to_owned();
+            append_values(&mut body, &self.state, "blockers", "Detail teknis");
             body
+        } else if self.state["project_state"] == "completed" {
+            "Semua sprint sudah selesai. Buka salah satunya untuk membaca hasil atau merencanakan lanjutan.".into()
         } else {
-            "Pilih sprint untuk meninjau tahap, bukti pengujian, dan tugasnya.".into()
+            "Buka sprint untuk melihat status dan langkah berikutnya.".into()
         };
         let mut number = items.len() + 1;
         let mut id = format!("sprint-{number:03}");
@@ -795,21 +1003,7 @@ impl App {
             id = format!("sprint-{number:03}");
         }
         let plan = self.plan_sprint(None, &id)?;
-        if picking || self.state["project_state"] == "completed" {
-            items.push(plan);
-        } else {
-            items.insert(0, plan);
-        }
-        let mut page = Page::new(
-            if picking {
-                "Pilih sprint"
-            } else {
-                "Semua sprint"
-            },
-            body,
-            items,
-        );
-        let selected = if picking {
+        let suggested = if picking {
             ["active", "paused", "blocked", "planned"]
                 .into_iter()
                 .find_map(|status| {
@@ -820,13 +1014,29 @@ impl App {
         } else {
             self.state["sprint_id"].as_str()
         };
-        if let Some(id) = selected
-            && let Some(index) = page.items.iter().position(|item| {
+        if let Some(id) = suggested
+            && let Some(index) = items.iter().position(|item| {
                 matches!(&item.action, Some(Action::Open(Route::Sprint(candidate))) if candidate == id)
             })
         {
-            page.selected = index;
+            items[..=index].rotate_right(1);
         }
+        let mut more = Vec::new();
+        if picking && !empty {
+            more.push(plan);
+        } else {
+            items.push(plan);
+        }
+        let mut page = Page::new(
+            if picking {
+                "Pilih sprint"
+            } else {
+                "Semua sprint"
+            },
+            body,
+            items,
+        );
+        page.more = more;
         page.json = Some(value);
         Ok(page)
     }
@@ -844,16 +1054,18 @@ impl App {
         let record = || {
             item(
                 "Periksa catatan sprint",
-                "Enter membuka rekaman sprint dan riwayat tugas dalam JSON.",
+                "Baca status, riwayat tugas, dan metadata bukti dalam JSON.",
                 Action::Json,
             )
         };
         let review = || {
-            qa_evidence.map(|path| item(
-                "Tinjau bukti pengujian sprint",
-                format!("Enter membuka {path}. Membaca bukti tidak mengulang pengujian atau menerbitkan hasil."),
-                Action::File(path.into()),
-            ))
+            qa_evidence.map(|path| {
+                item(
+                    "Tinjau bukti pengujian sprint",
+                    format!("Baca {path} sebelum mencatat tinjauan atau menutup sprint."),
+                    Action::File(path.into()),
+                )
+            })
         };
         let leading_record = (needs_inspection && status != "blocked")
             || (current
@@ -861,13 +1073,14 @@ impl App {
                 && matches!(phase, "review" | "release")
                 && qa_evidence.is_none());
         let mut items = Vec::new();
+        let mut more = Vec::new();
         if status == "completed" {
             let suggested = format!("{}-next", &id[..id.len().min(75)]);
             items.push(self.plan_sprint(Some(sprint), &suggested)?);
         } else if status == "blocked" {
             items.push(item(
                 "Catat penyelesaian hambatan",
-                "Selesaikan hambatan di luar Biner. Enter membuka formulir; konfirmasi mencoba melanjutkan sprint ini.",
+                "Setelah hambatan beres, catat cara kamu menyelesaikannya. Sprint dilanjutkan jika syaratnya terpenuhi.",
                 Form::command(
                     "Catat penyelesaian hambatan",
                     "Catat cara hambatan diselesaikan. Biner tetap memeriksa syarat untuk melanjutkan.",
@@ -878,10 +1091,12 @@ impl App {
         } else if active_conflict {
             items.push(item(
                 "Pertahankan sprint ini sebagai sprint aktif",
-                "Enter meminta ID yang sama persis. Konfirmasi menjeda sprint aktif lain tanpa menghapusnya.",
+                "Ketik ID sprint ini persis. Setelah kamu konfirmasi, sprint aktif lain dijeda.",
                 Action::Form(Form::new(
                     "Selesaikan konflik sprint aktif",
-                    format!("Ketik {id} untuk mempertahankan sprint ini dan menjeda sprint aktif lain."),
+                    format!(
+                        "Ketik {id} untuk mempertahankan sprint ini dan menjeda sprint aktif lain."
+                    ),
                     vec![field("ID sprint", "", "")],
                     FormTarget::ConfirmExact {
                         id: id.into(),
@@ -893,20 +1108,60 @@ impl App {
         if leading_record {
             items.push(record());
         }
-        if status == "planned" {
-            items.push(item("Mulai sprint ini", "Enter membuka konfirmasi untuk memulai sprint ini. Biner memeriksa konflik dan syaratnya sebelum memulai.", write(&["sprint", "start", id])));
-        } else if status == "paused" {
-            items.push(item("Lanjutkan sprint ini", "Enter membuka konfirmasi untuk sprint ini. Biner memeriksa sprint aktif lain dan bukti yang diperlukan.", write(&["sprint", "resume", id])));
+        if matches!(status, "planned" | "paused") {
+            let step = if status == "planned" {
+                item(
+                    "Mulai sprint ini",
+                    "Tinjau dan konfirmasi untuk memulai. Biner akan memeriksa konflik dan prasyarat.",
+                    write(&["sprint", "start", id]),
+                )
+            } else {
+                item(
+                    "Lanjutkan sprint ini",
+                    "Tinjau dan konfirmasi untuk melanjutkan. Biner akan memeriksa konflik dan bukti.",
+                    write(&["sprint", "resume", id]),
+                )
+            };
+            if needs_inspection {
+                more.push(step);
+            } else {
+                items.push(step);
+            }
         } else if status == "active" && current {
             match phase {
-                "references" => items.push(item("Pilih referensi", "Enter membuka pustaka referensi. Pilih dan sematkan gambar untuk permukaan visual yang dikerjakan.", go(Route::References(Vec::new())))),
-                "design" | "prototype" | "audit" => items.push(item("Tinjau desain", "Enter membuka catatan desain. Persetujuan desain tetap keputusan terpisah dari pemilik proyek.", go(Route::Design))),
-                "development" => items.push(item("Buka tugas", "Enter membuka rincian tugas dan bukti yang sudah dicatat. Membuka rincian tidak memulai pekerjaan.", go(Route::Task))),
+                "references" => items.push(item(
+                    "Pilih referensi",
+                    "Buka pustaka dan sematkan gambar untuk bagian visual sprint ini.",
+                    go(Route::References(Vec::new())),
+                )),
+                "design" | "prototype" | "audit" => items.push(item(
+                    "Tinjau desain",
+                    "Baca hasil desain dan lihat keputusan pemilik proyek yang masih diperlukan.",
+                    go(Route::Design),
+                )),
+                "development" => items.push(item(
+                    "Buka tugas",
+                    match str_at(&self.state, "action") {
+                        "begin brief" => "Baca rincian sebelum memulai tugas berikutnya.",
+                        "accept evidence" => "Tinjau bukti lulus sebelum menerima tugas.",
+                        _ => "Baca status tugas dan lihat langkah yang bisa kamu ambil.",
+                    },
+                    go(Route::Task),
+                )),
                 "review" | "release" => {
                     if let Some(proof) = review() {
                         items.push(proof);
                     }
-                    items.push(item("Tinjau penilaian kualitas", "Enter membuka pemeriksaan kesiapan, penilaian pemilik proyek, dan riwayatnya. Tidak ada rilis yang dijalankan.", go(Route::Standards)));
+                    let standards = item(
+                        "Tinjau penilaian kualitas",
+                        "Baca pemeriksaan kesiapan dan penilaian pemilik proyek. Biner tidak menjalankan rilis.",
+                        go(Route::Standards),
+                    );
+                    if phase == "release" || entries(sprint, "surfaces").next().is_some() {
+                        items.push(standards);
+                    } else {
+                        more.push(standards);
+                    }
                 }
                 _ => {}
             }
@@ -929,11 +1184,11 @@ impl App {
             let invocation = Invocation::write(&["sprint", "advance", id]);
             let (detail, action) = match phase {
                 "references" => (
-                    "Sematkan referensi yang dipilih sebelum mengonfirmasi perpindahan ke desain.",
+                    "Setelah referensi disematkan, konfirmasi untuk pindah ke tahap desain.",
                     Action::Run(invocation),
                 ),
                 "qa" => (
-                    "Jalankan pengujian sprint di luar Biner. Enter membuka formulir; hanya hasil lulus yang membawa sprint ke peninjauan.",
+                    "Uji seluruh sprint di luar Biner, lalu catat hasilnya. Hasil lulus membawa sprint ke tahap tinjauan.",
                     Form::command(
                         label,
                         "Catat perintah yang sudah dijalankan dan kode keluarnya, termasuk jika gagal. Contoh berkas bukti: check.log.",
@@ -942,7 +1197,7 @@ impl App {
                     ),
                 ),
                 _ => (
-                    "Enter membuka formulir. Konfirmasi memeriksa syarat sebelum pindah tahap; tidak ada rilis yang dijalankan.",
+                    "Catat hasil tahap ini. Biner memeriksa prasyarat sebelum lanjut dan tidak menjalankan rilis.",
                     Form::command(
                         label,
                         "Catat hasil yang diamati atau keputusan pemilik proyek.",
@@ -951,12 +1206,22 @@ impl App {
                     ),
                 ),
             };
-            items.push(item(label, detail, action));
+            let steps = if needs_inspection {
+                &mut more
+            } else {
+                &mut items
+            };
+            steps.push(item(label, detail, action));
         }
         if !active_conflict && status == "active" && matches!(phase, "review" | "release") {
-            items.push(item(
+            let steps = if leading_record {
+                &mut more
+            } else {
+                &mut items
+            };
+            steps.push(item(
                 "Tutup sprint secara lokal",
-                "Enter membuka formulir untuk mencatat hasil akhir. Sprint ditutup hanya dengan bukti pengujian yang masih berlaku; tidak ada unggah, deploy, atau pengajuan.",
+                "Catat hasil akhir dengan bukti yang masih berlaku. Biner tidak mengunggah, deploy, atau mengajukan rilis.",
                 Form::command(
                     "Tutup sprint secara lokal",
                     "Catat hasil akhir, termasuk jika tidak diterbitkan. Periksa hasil sebelum mengonfirmasi.",
@@ -966,9 +1231,14 @@ impl App {
             ));
         }
         if current && status == "active" && matches!(phase, "review" | "release") {
-            items.push(item(
+            let steps = if leading_record {
+                &mut items
+            } else {
+                &mut more
+            };
+            steps.push(item(
                 "Kembali ke pengujian sprint",
-                "Catat alasan pengujian perlu diulang. Tugas yang sudah diterima tetap diterima.",
+                "Catat alasan pengujian perlu diulang. Biner tidak membatalkan penerimaan tugas.",
                 Form::command(
                     "Buka kembali pengujian sprint",
                     "Jelaskan mengapa pengujian perlu diulang sebelum mengonfirmasi.",
@@ -978,14 +1248,14 @@ impl App {
             ));
         }
         if status == "active" && !active_conflict {
-            items.push(item(
+            more.push(item(
                 "Jeda sprint ini",
-                "Konfirmasi menjeda sprint tanpa mengubah tahap, rincian tugas, atau buktinya.",
+                "Konfirmasi untuk menjeda tanpa mengubah tahap, tugas, atau bukti.",
                 write(&["sprint", "pause", id]),
             ));
-            items.push(item(
+            more.push(item(
                 "Catat hambatan",
-                "Enter membuka formulir. Konfirmasi menandai sprint terhambat tanpa menghapus pekerjaan.",
+                "Jelaskan hambatannya, lalu konfirmasi untuk menandai sprint terhambat.",
                 Form::command(
                     "Catat hambatan sprint",
                     "Jelaskan apa yang menghalangi pekerjaan sebelum mengonfirmasi.",
@@ -1001,9 +1271,9 @@ impl App {
                 .find(|(_, task)| task["status"] != "verified")
         {
             let number = format!("{:02}", index + 1);
-            items.push(item(
+            more.push(item(
                 format!("Revisi tugas {number}"),
-                format!("Ganti rincian tugas “{}” yang belum selesai. Catatan pengujian tugas ini akan dihapus; tugas yang sudah diterima tetap utuh.", str_at(task, "title")),
+                format!("Ganti rincian “{}”. Bukti tugas ini akan dihapus, tetapi tugas yang sudah diterima tetap utuh.", str_at(task, "title")),
                 Form::command("Revisi tugas yang belum selesai", "Tulis rincian pengganti secara lengkap.", vec![
                     field("Judul tugas", "--title", str_at(task, "title")),
                     field("Rincian tugas baru", "--brief", ""),
@@ -1012,7 +1282,7 @@ impl App {
         }
         items.push(item(
             "Baca rencana sprint",
-            "Enter membuka tujuan, cakupan, urutan pengerjaan, dan syarat penerimaan.",
+            "Baca tujuan, cakupan, urutan tugas, dan syarat penerimaan di SPEC.md.",
             Action::File(PathBuf::from("docs/sprints").join(id).join("SPEC.md")),
         ));
         for (index, task) in entries(sprint, "tasks").enumerate() {
@@ -1024,7 +1294,7 @@ impl App {
                 };
                 let mut detail = task_details(task);
                 detail.push_str(&format!("\nRincian tugas: {}", path.display()));
-                items.push(item(
+                more.push(item(
                     format!(
                         "Tugas {:02} · {} · {}",
                         index + 1,
@@ -1042,19 +1312,21 @@ impl App {
             items.push(proof);
         }
         if !leading_record {
-            items.push(record());
+            more.push(record());
         }
         let mut body = String::new();
         if active_conflict {
-            body.push_str("Konflik: Pilih sprint aktif sebelum melanjutkan. Tab membuka detail.");
+            body.push_str(
+                "Ada lebih dari satu sprint aktif. Pilih sprint yang ingin kamu teruskan.",
+            );
             append_state_details(&mut body, &self.state, false);
         } else if status == "blocked" {
-            body.push_str("Selesaikan hambatan sebelum melanjutkan. Tab membuka detail.");
+            body.push_str("Selesaikan hambatan sebelum mencoba melanjutkan sprint.");
             if current || needs_inspection {
                 append_state_details(&mut body, &self.state, false);
             }
         } else if needs_inspection {
-            body.push_str("Periksa catatan sprint sebelum melanjutkan. Tab membuka detail hambatan dan bukti.");
+            body.push_str("Periksa hambatan dan bukti sebelum melanjutkan sprint.");
             append_state_details(&mut body, &self.state, false);
         }
         if !body.is_empty() {
@@ -1066,6 +1338,7 @@ impl App {
         }
         append_proof(&mut body, &sprint["qa"], "Bukti pengujian sprint");
         let mut page = Page::new(format!("Sprint {id}"), body, items);
+        page.more = more;
         page.json = Some(value);
         Ok(page)
     }
@@ -1084,32 +1357,32 @@ impl App {
             && self.state["implementation_authorized"] == true
             && !warnings;
         let start_first = development && task["status"] == "todo" && !warnings;
-        let verify_first = doing && proof.is_some() && !accept_ready;
+        let verify_first = doing && proof.is_some() && !accept_ready && !warnings;
         let brief = value["file"].as_str().map(|path| {
             item(
                 "Baca rincian tugas",
-                format!("Enter membuka rincian Markdown lengkap: {path}"),
+                format!("Baca cakupan dan syarat penerimaan di {path}."),
                 Action::File(path.into()),
             )
         });
         let start = || {
             item(
                 "Mulai tugas",
-                "Baca rincian tugas sebelum bekerja. Enter membuka konfirmasi untuk memulai tugas ini saja.",
+                "Baca rincian dulu, lalu konfirmasi untuk memulai tugas ini saja.",
                 write(&["task", "start"]),
             )
         };
         let omp = || {
             item(
                 "Siapkan instruksi untuk OMP",
-                "Enter membuka konteks dan daftar bacaan. Biner tidak menjalankan OMP.",
+                "Siapkan konteks dan urutan baca untuk OMP. Biner tidak menjalankan OMP.",
                 go(Route::Omp),
             )
         };
         let accept = || {
             item(
                 "Tinjau dan terima tugas",
-                "Pengujian lulus saat dicatat. Enter membuka konfirmasi; bukti dan prasyarat diperiksa kembali sebelum tugas diterima.",
+                "Baca bukti lulus sebelum konfirmasi. Biner akan memeriksa ulang bukti dan prasyarat.",
                 write(&["task", "accept"]),
             )
         };
@@ -1118,13 +1391,13 @@ impl App {
                 "Catat hasil pengujian",
                 match proof {
                     Some(0) if !accept_ready => {
-                        "Bukti belum dapat diterima. Periksa detail, ulangi pengujian di luar Biner, lalu catat hasil terbaru."
+                        "Bukti lama belum bisa diterima. Periksa rinciannya, lalu uji ulang di luar Biner."
                     }
                     Some(code) if code != 0 => {
-                        "Perbaiki masalah dan jalankan ulang pengujian di luar Biner. Enter membuka formulir untuk mencatat hasil terbaru."
+                        "Perbaiki masalah, uji ulang di luar Biner, lalu catat hasil terbaru."
                     }
                     _ => {
-                        "Jalankan pengujian di luar Biner. Enter membuka formulir untuk mencatat perintah, bukti, hasil, dan kode keluar."
+                        "Setelah menguji di luar Biner, catat perintah, bukti, hasil, dan kode keluar."
                     }
                 },
                 Form::command(
@@ -1138,13 +1411,15 @@ impl App {
         let json = || {
             item(
                 "Periksa catatan tugas",
-                "Enter membuka rekaman tugas dan metadata bukti dalam JSON.",
+                "Baca status tugas dan metadata bukti dalam JSON.",
                 Action::Json,
             )
         };
         let mut items = Vec::new();
-        let brief_first = !(start_first || accept_ready || verify_first || omp_first);
-        if start_first {
+        let mut more = Vec::new();
+        if warnings {
+            items.push(json());
+        } else if start_first {
             items.push(start());
         } else if accept_ready {
             items.push(accept());
@@ -1153,51 +1428,46 @@ impl App {
         } else if omp_first {
             items.push(omp());
         }
-        let has_brief = brief.is_some();
-        if let Some(brief) = brief {
-            items.push(brief);
-        } else if brief_first {
-            items.push(json());
-        }
-        if development && task["status"] == "todo" && !start_first {
-            items.push(start());
-        }
-        if doing {
-            if !verify_first {
-                items.push(verify());
-            }
-            if !accept_ready {
-                items.push(Item::disabled("Tinjau dan terima tugas", match proof {
-                    Some(0) => "Bukti belum dapat diterima. Periksa detail, selesaikan hambatan, lalu ulangi pengujian jika buktinya tidak lagi berlaku.",
-                    Some(_) => "Pengujian terakhir gagal. Perbaiki masalah, ulangi pengujian, lalu catat hasilnya.",
-                    None => "Catat hasil pengujian yang lulus dan lampirkan buktinya terlebih dahulu.",
-                }));
-            }
+        if doing && !verify_first {
+            let actions = if warnings || accept_ready {
+                &mut more
+            } else {
+                &mut items
+            };
+            actions.push(verify());
         }
         if let Some(path) = task["result"]["evidence"].as_str() {
             items.push(item(
                 "Baca bukti pengujian",
-                format!("Enter membuka {path}. Membaca bukti tidak menerima tugas."),
+                format!("Lihat hasil di {path} tanpa menerima tugas."),
                 Action::File(path.into()),
             ));
         }
+        items.extend(brief);
+        if development && task["status"] == "todo" && !start_first {
+            more.push(start());
+        }
         if !omp_first {
-            items.push(item(
+            more.push(item(
                 "Konteks OMP",
-                "Enter membuka daftar bacaan dan konteks tugas untuk OMP.",
+                "Baca daftar berkas dan konteks tugas untuk OMP.",
                 go(Route::Omp),
             ));
         }
-        if has_brief || !brief_first {
-            items.push(json());
+        if !warnings {
+            if items.is_empty() {
+                items.push(json());
+            } else {
+                more.push(json());
+            }
         }
         let mut body = if warnings || verify_first {
             let mut text = if warnings {
-                "Periksa hambatan sebelum melanjutkan. Tab membuka detail.".to_owned()
+                "Periksa hambatan dan bukti sebelum melanjutkan.".to_owned()
             } else if proof == Some(0) {
-                "Bukti kurang: Hasil lama belum dapat diterima. Ulangi pengujian dan catat hasil terbaru.".to_owned()
+                "Bukti lama belum bisa diterima. Uji ulang, lalu catat hasil terbaru.".to_owned()
             } else {
-                "Gagal: Perbaiki masalah, ulangi pengujian, lalu catat hasil terbaru.".to_owned()
+                "Pengujian terakhir gagal. Perbaiki masalah sebelum menguji ulang.".to_owned()
             };
             append_state_details(&mut text, &self.state, false);
             text.push_str("\n\n");
@@ -1220,6 +1490,7 @@ impl App {
             .unwrap_or_else(|| str_at(&self.state, "task_id"));
         let title = format!("Tugas {task_id} · {}", str_at(task, "title"));
         let mut page = Page::new(title, body, items);
+        page.more = more;
         page.json = Some(value);
         Ok(page)
     }
@@ -1233,6 +1504,7 @@ impl App {
         let command = invocation.args.first().map_or("", String::as_str);
         let subcommand = invocation.args.get(1).map_or("", String::as_str);
         let is_init = command == "init";
+        let applied_import = command == "import" && invocation.mutation;
         let is_sprint = command == "sprint";
         let is_task = command == "task";
         let can_save_prompt = matches!(command, "discover" | "prompts");
@@ -1250,25 +1522,64 @@ impl App {
             match invocation.result {
                 ResultView::Plain => {}
                 ResultView::Prompt => {
-                    copy = response.value["prompt"]
+                    if let Some(rendered) = response.value["prompt"]
                         .as_str()
                         .or_else(|| response.value["text"].as_str())
-                        .map(str::to_owned);
-                    if copy.is_some() && can_save_prompt {
-                        invocation.mutation = true;
-                        invocation.revision = true;
-                        invocation.result = ResultView::Plain;
-                        invocation.args.retain(|arg| arg != "--save-preferences");
-                        items.push(item(
-                            "Simpan instruksi ke berkas",
-                            "Enter membuka formulir untuk menyimpan ke berkas baru di folder proyek tanpa menimpa berkas lama.",
-                            Form::command(
-                                "Simpan instruksi ke berkas",
-                                "Gunakan jalur relatif terhadap folder proyek. Biner memeriksa jalur dan tidak menimpa berkas.",
-                                vec![field("Jalur berkas", "--output", "")],
-                                invocation,
-                            ),
-                        ).key('s'));
+                    {
+                        let is_discovery = command == "discover";
+                        let target = if is_discovery {
+                            Some("OMP")
+                        } else {
+                            response.value["target"].as_str()
+                        };
+                        let mut detail = match target {
+                            Some(target) => format!("Tempel di {target}. Tab untuk baca prompt."),
+                            None => "Tab untuk baca teks lengkap.".into(),
+                        };
+                        if response.value["preferences_saved"] == true {
+                            detail.push_str(" Preferensi riset sudah disimpan.");
+                        }
+                        text.clear();
+                        text.push_str(rendered);
+                        copy = Some(rendered.to_owned());
+                        items.push(
+                            item(
+                                if can_save_prompt {
+                                    "Salin prompt"
+                                } else {
+                                    "Salin teks"
+                                },
+                                detail,
+                                Action::Copy,
+                            )
+                            .key('c'),
+                        );
+                        if can_save_prompt {
+                            invocation.mutation = true;
+                            invocation.revision = true;
+                            invocation.result = ResultView::Plain;
+                            invocation.args.retain(|arg| arg != "--save-preferences");
+                            items.push(
+                                item(
+                                    "Simpan prompt",
+                                    "Pilih jalur berkas baru tanpa menimpa berkas yang sudah ada.",
+                                    Form::command(
+                                        "Simpan prompt",
+                                        "Gunakan jalur .md atau .txt relatif terhadap folder proyek.",
+                                        vec![field("Jalur berkas", "--output", "")],
+                                        invocation,
+                                    ),
+                                )
+                                .key('s'),
+                            );
+                        }
+                        if is_discovery {
+                            items.push(item(
+                                "Tinjau hasil riset",
+                                "Periksa HANDOFF.md atau catat keputusanmu setelah riset.",
+                                go(Route::Research),
+                            ));
+                        }
                     }
                 }
                 ResultView::Confirm { flag, digest } => {
@@ -1442,10 +1753,17 @@ impl App {
                 ));
             }
         }
+        if applied_import && !failed {
+            items.push(item(
+                "Lihat langkah berikutnya",
+                "Kembali ke Beranda untuk melihat rekomendasi dari hasil terbaru.",
+                go(Route::Home),
+            ));
+        }
         if preview && !items.is_empty() {
             text.insert_str(
                 0,
-                "Periksa perubahan di bawah ini. Tekan Tab untuk membuka tindakan.\n\n",
+                "Periksa perubahan di bawah ini. Tekan Enter untuk melihat pilihan.\n\n",
             );
         }
         let mut page = Page::new(title, text, items);
@@ -1453,19 +1771,20 @@ impl App {
         page.json = Some(response.value);
         page.copy = copy;
         page.guard = Some(self.guard());
-        page.compact_details = page.items.is_empty() || !(initialized || is_sprint || is_task);
+        page.compact_details = page.items.is_empty()
+            || !(page.copy.is_some() || initialized || applied_import || is_sprint || is_task);
         page
     }
 }
 
 fn import_item() -> Item {
     item(
-        "Tinjau impor HANDOFF.md",
-        "Periksa berkas tujuan, isian, dan konflik sebelum mencatat keputusan STOP, TEST, atau BUILD.",
+        "Tinjau HANDOFF.md",
+        "Lihat isi yang akan diimpor dan konflik berkas sebelum memilih keputusanmu.",
         Form::command(
-            "Tinjau impor HANDOFF.md",
-            "Masukkan jalur Markdown relatif terhadap folder proyek. Enter membuka pratinjau tanpa menjalankan perintah di dalam dokumen.",
-            vec![field("Jalur berkas Markdown", "", "HANDOFF.md")],
+            "Tinjau HANDOFF.md",
+            "Simpan HANDOFF.md di folder proyek atau masukkan jalur relatifnya. Enter membuka pratinjau tanpa mengubah berkas.",
+            vec![field("Jalur HANDOFF.md", "", "HANDOFF.md")],
             Invocation::read(&["import"]).result(ResultView::Imported),
         ),
     )
