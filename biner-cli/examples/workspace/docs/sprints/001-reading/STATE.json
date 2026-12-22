@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "001-reading",
+  "platform": "Web",
+  "status": "active",
+  "phase": "development",
+  "tasks": [{"file":"tasks/01-check-input.md","title":"Check title handling","status":"doing","kind":"logic"}]
+}

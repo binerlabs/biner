@@ -339,7 +339,7 @@ impl Intent {
             && now.message_sha256.as_deref() == Some(plan::hash(self.message().as_bytes()).as_str())
     }
 }
-fn returned_id(bytes: &[u8]) -> Option<&str> {
+pub(crate) fn returned_id(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()?.lines().find_map(|line| {
         line.split_once("Current Version ID:")
             .map(|(_, v)| v.trim())
@@ -930,6 +930,20 @@ fn tree(root: &Path, destination: Option<&Path>, kind: Tree, d: Deadline) -> Out
             {
                 return Err(unsafe_site());
             }
+            if let Some(to) = destination {
+                let out = to.join(relative);
+                fs::create_dir_all(out.parent().unwrap())?;
+                let mut dest = fs::File::create_new(out)?;
+                dest.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777))?;
+                dest.write_all(&bytes)?;
+            }
+        } else if kind == Tree::Dist {
+            let out = destination.map(|to| to.join(relative));
+            sha.update(if out.is_some() {
+                copy_input(&file, &meta, out.as_deref(), &mut buffer, d)?
+            } else {
+                archive_fs::digest_file(&file, d)?
+            });
         } else if destination.is_some() || meta.nlink() != 1 {
             if meta.nlink() != 1 && links.get(&(meta.dev(), meta.ino())) != Some(&meta.nlink()) {
                 return Err(unsafe_site());
@@ -994,10 +1008,85 @@ fn copy_input(
     Ok(archive_fs::hex(&sha.finalize()))
 }
 
+/// Validate static output, optionally staging the exact checked bytes for delivery.
+pub(crate) fn static_dist(
+    path: &Path,
+    destination: Option<&Path>,
+    deadline: Deadline,
+) -> Outcome<String> {
+    if let Some(to) = destination {
+        fs::create_dir(to)?;
+    }
+    tree(path, destination, Tree::Dist, deadline)
+}
+
+pub(crate) struct StaticWorker {
+    node: Node,
+    cli: PathBuf,
+}
+
+impl StaticWorker {
+    pub(crate) fn stage(
+        root: &Path,
+        runtime: &Path,
+        work: &Path,
+        target: &Target,
+        deadline: Deadline,
+    ) -> Outcome<Self> {
+        Ok(Self {
+            node: Node::resolve(root, deadline)?,
+            cli: stage_cli_from(runtime, work, target, deadline, true)?,
+        })
+    }
+
+    pub(crate) fn version(&self) -> &str {
+        &self.node.version
+    }
+
+    pub(crate) fn command(
+        &self,
+        work: &Path,
+        account: &str,
+        message: &str,
+        token: Option<&str>,
+    ) -> Outcome<Command> {
+        self.node.deploy(work, &self.cli, account, message, token)
+    }
+}
+
 fn stage_cli(site: &Path, stage: &Path, target: &Target, d: Deadline) -> Outcome<PathBuf> {
+    stage_cli_from(site, stage, target, d, false)
+}
+
+fn stage_cli_from(
+    site: &Path,
+    stage: &Path,
+    target: &Target,
+    d: Deadline,
+    standalone: bool,
+) -> Outcome<PathBuf> {
+    let installed = site.join("node_modules");
     let modules = stage.join("node_modules");
     for (name, _, pin) in RUNTIME {
-        let package = site.join("node_modules").join(name);
+        let mut package = installed.join(name);
+        if standalone {
+            // pnpm uses local links into .pnpm; npm can hoist Zod. Either
+            // layout still has to resolve inside this runtime directory and
+            // match the same exact package bytes before staging.
+            let resolved = package.canonicalize().or_else(|e| {
+                if e.kind() == io::ErrorKind::NotFound
+                    && name == "@cloudflare/config/node_modules/zod"
+                {
+                    installed.join("zod").canonicalize()
+                } else {
+                    Err(e)
+                }
+            })?;
+            if !resolved.starts_with(&installed) {
+                return Err(unsafe_site());
+            }
+            package = resolved;
+        }
         operation::owned_path(site, &package, true)?;
         if tree(&package, Some(&modules.join(name)), Tree::Runtime, d)? != pin {
             return Err(Failed::blocked(
@@ -1534,6 +1623,17 @@ fn public_get(domain: &str, path: &str, d: Deadline) -> Outcome<(String, Vec<u8>
     out.stdout.truncate(index);
     Ok((status, out.stdout))
 }
+pub(crate) fn static_route(
+    domain: &str,
+    path: &str,
+    status: u16,
+    expected: &str,
+    deadline: Deadline,
+) -> Outcome<bool> {
+    let (response, bytes) = public_get(domain, path, deadline)?;
+    Ok(html_status(&response, status) && plan::hash(&bytes) == expected)
+}
+
 fn html_status(response: &str, status: u16) -> bool {
     response.split(';').next() == Some(format!("{status} text/html").as_str())
 }

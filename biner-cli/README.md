@@ -1,4 +1,6 @@
-# Biner Labs CLI 0.22.1
+# Biner Labs CLI 0.23.0
+
+Start with the [workspace quickstart](docs/workspace.md) for Web, iOS and mixed sprint projects. Bare `biner` opens the terminal workflow only with terminal input and output. Non-interactive bare calls still print help and exit 2. `biner next --json` is read-only. The [acceptance matrix](docs/acceptance.md) distinguishes fixture evidence from live checks.
 
 Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
 
@@ -6,9 +8,9 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Capability revision 8
+## Capability revision 9
 
-`--version` identifies the package, not a published release. This checkout targets 0.22.1. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.23.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build

@@ -1,4 +1,4 @@
-# Checklist pemilik · iOS Vibing v2.0.2
+# Checklist pemilik · iOS Vibing v2.0.3
 
 Step yang tidak tercantum: tidak ada tugas manual. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 
@@ -36,6 +36,8 @@ Siapkan sesuai step, bukan semuanya di awal.
 <a id="account-access"></a>
 
 ## Step 07
+
+- **Opsional, Step 07–11:** Jika proyek sudah memakai sprint dan Biner 0.23.0+ mendukungnya, minta OMP melanjutkan satu tugas dengan `biner next --json`. Pilih ID bila ada beberapa sprint yang bisa dilanjutkan. Tinjau konflik sebelum adopsi atau migrasi. Persetujuan produk dan desain di Figma, QA dan izin rilis tetap terpisah. Versi lama tetap mengikuti step biasa tanpa migrasi otomatis.
 
 Setup dan pengembangan berjalan dalam satu step. Jika ada akses yang belum tersedia, lanjutkan pekerjaan yang tidak bergantung padanya.
 

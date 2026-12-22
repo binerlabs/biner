@@ -12,7 +12,7 @@ pub(crate) fn value() -> Value {
     };
     json!({"version": env!("CARGO_PKG_VERSION"), "revision":revision, "dirty":dirty,
         "build_type":build_type,"verified_release":false,"target":env!("BINER_TARGET"),
-        "schema_version":1,"capability_revision":8})
+        "schema_version":1,"capability_revision":9})
 }
 
 #[derive(clap::Args)]
@@ -77,8 +77,10 @@ pub(crate) fn run(args: Args) -> u8 {
         return 2;
     }
     let manifest = json!({"identity":value(), "commands":commands,
-        "schemas":{"operation":1,"doctor":1,"build":1,"compact":1,"profile":1,"guide":1,"research":1,"brief":1},
+        "schemas":{"operation":1,"doctor":1,"build":1,"compact":1,"profile":1,"guide":1,"research":1,"brief":1,
+            "workspace":1,"next":1,"sprint":1,"rules":1,"references":1,"quality":1,"web":1},
         "compact_commands":crate::compact::COMMANDS,
+        "target_routing":{"flag":"--target","choices":["web","ios"],"commands":["doctor","build","run","test","qa","screenshot","logs","deploy"],"web_parser":"web"},
         "adapters":{"asc":"scoped resources and gated delivery", "cloudkit":"capability and container checks are separate from runtime sync", "posthog":"pinned project read; no implicit project switch", "revenuecat":"catalog is not runtime purchase proof", "sentry":"project and binding are not event evidence", "cloudflare":"static Worker; local build is not deployment", "openaso":"research and separately approved tracking"},
         "runtime_prerequisites":"not_checked", "provider_access":"not_checked", "scope":"compiled only; parser and command help govern flag combinations"});
     emit(&manifest, args.json)

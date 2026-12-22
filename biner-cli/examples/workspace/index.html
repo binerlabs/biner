@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reading list</title>
+<main>
+  <h1>Reading list</h1>
+  <form><label>Book title <input required maxlength="100"></label> <button>Add</button></form>
+  <ol aria-live="polite"></ol>
+</main>
+<script type="module">
+const form = document.querySelector('form');
+const title = form.querySelector('input');
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  if (!title.value.trim()) return;
+  const item = document.createElement('li');
+  item.textContent = title.value.trim();
+  document.querySelector('ol').append(item);
+  form.reset();
+  title.focus();
+});
+</script>
+</html>

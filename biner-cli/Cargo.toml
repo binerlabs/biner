@@ -1,13 +1,15 @@
 [package]
 name = "biner"
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 license-file = "../LICENSE"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+crossterm = "0.29"
+unicode-width = "0.2"
 md-5 = "0.11"
 quick-xml = { version = "0.39", features = ["serialize"] }
 serde = { version = "1", features = ["derive"] }

@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.61
+
+- Allow explicitly selected single-brief sessions from Step 07 on compatible sprint workspaces. Preserve discovery, approved design, QA and delivery checkpoints and ordinary step execution.
+
 ## v23.60
 
 - Develop and ship the complete S23 onboarding review carousel with fictional cards where genuine reviews are unavailable. Remove the internal-only variant and card-label requirement. Keep genuine-review permissions and unrelated storefront and marketing rules.

@@ -1,0 +1,1114 @@
+//! Terminal workflow navigator. Project changes go through the same CLI as scripts.
+
+mod pages;
+mod render;
+
+use std::{
+    fs,
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use serde_json::Value;
+
+use render::Terminal;
+
+type Result<T, E = String> = std::result::Result<T, E>;
+
+pub(crate) fn run(project: Option<PathBuf>) -> u8 {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!(
+            "biner tui requires a terminal on stdin and stdout. Use biner next --json for automation."
+        );
+        return 2;
+    }
+    match session(project.as_deref()) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("biner tui: {error}");
+            3
+        }
+    }
+}
+
+fn session(project: Option<&Path>) -> Result<()> {
+    let physical = std::env::current_dir()
+        .and_then(fs::canonicalize)
+        .map_err(|error| format!("Cannot read the working directory: {error}"))?;
+    let root = super::resolve(project)?;
+    let cwd = if project.is_some() {
+        root.clone()
+    } else {
+        physical
+    };
+    let mut app = App::new(cwd, root, project.is_some())?;
+    let mut terminal = Terminal::new();
+    terminal.enter().map_err(|error| error.to_string())?;
+    let mut last_branch_check = Instant::now();
+    loop {
+        terminal
+            .draw(&app, None)
+            .map_err(|error| error.to_string())?;
+        loop {
+            if event::poll(Duration::from_millis(250)).map_err(|error| error.to_string())? {
+                let input = event::read().map_err(|error| error.to_string())?;
+                match app.input(input) {
+                    Input::Stay => continue,
+                    Input::Redraw => break,
+                    Input::Quit => return Ok(()),
+                    Input::Act(action) => {
+                        app.perform(action, &mut terminal);
+                        if app.cancelled {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                }
+            }
+            if last_branch_check.elapsed() >= Duration::from_millis(750) {
+                last_branch_check = Instant::now();
+                let marker = branch_head(&app.cwd);
+                if marker != app.branch {
+                    // Keep a form's typed values; its original revision is checked on submit.
+                    app.message.clear();
+                    app.refresh();
+                    if app.message.is_empty() {
+                        app.message = "Git HEAD changed. Workspace state reloaded.".into();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn branch_head(cwd: &Path) -> Option<(PathBuf, String)> {
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            let pointer = fs::read_to_string(dot_git).ok()?;
+            dir.join(pointer.trim().strip_prefix("gitdir:")?.trim())
+        } else {
+            continue;
+        };
+        let head = git_dir.join("HEAD");
+        return fs::read_to_string(&head).ok().map(|value| (head, value));
+    }
+    None
+}
+
+#[derive(Clone)]
+enum Action {
+    Open(Route),
+    Form(Box<Form>),
+    Run(Invocation),
+    ChangeDirectory(String),
+    File(PathBuf),
+    Edit(PathBuf),
+    Viewer(Vec<PathBuf>),
+    Copy,
+    Json,
+    Refresh,
+}
+
+#[derive(Clone)]
+enum Route {
+    Home,
+    Map,
+    Files,
+    Discovery,
+    Prompts,
+    Setup,
+    Sprints,
+    Sprint(String),
+    Task,
+    Rules(Vec<String>),
+    Rule(String, bool),
+    Presets,
+    Omp,
+    References(Vec<String>),
+    Reference(Value),
+    Standards,
+    Standard(String),
+    Design,
+}
+
+#[derive(Clone)]
+struct Invocation {
+    args: Vec<String>,
+    mutation: bool,
+    revision: bool,
+    external: External,
+    result: ResultView,
+    expected: Option<Guard>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum External {
+    None,
+    Viewer,
+    Editor,
+}
+
+#[derive(Clone)]
+enum ResultView {
+    Plain,
+    Prompt,
+    Confirm {
+        flag: &'static str,
+        digest: Option<(&'static str, &'static str)>,
+    },
+    Imported,
+    Study,
+    PromptLibrary,
+}
+
+impl Invocation {
+    fn read(args: &[&str]) -> Self {
+        Self {
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            mutation: false,
+            revision: false,
+            external: External::None,
+            result: ResultView::Plain,
+            expected: None,
+        }
+    }
+
+    fn write(args: &[&str]) -> Self {
+        Self {
+            mutation: true,
+            revision: true,
+            ..Self::read(args)
+        }
+    }
+
+    fn result(mut self, result: ResultView) -> Self {
+        self.result = result;
+        self
+    }
+
+    fn external(mut self, external: External) -> Self {
+        self.external = external;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Guard {
+    root: PathBuf,
+    revision: Option<String>,
+    branch: Option<(PathBuf, String)>,
+}
+
+#[derive(Clone)]
+struct Item {
+    label: String,
+    detail: String,
+    key: Option<char>,
+    action: Option<Action>,
+}
+
+impl Item {
+    fn new(label: impl Into<String>, detail: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            key: None,
+            action: Some(action),
+        }
+    }
+
+    fn disabled(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            detail: detail.into(),
+            key: None,
+            action: None,
+        }
+    }
+
+    fn key(mut self, key: char) -> Self {
+        self.key = Some(key);
+        self
+    }
+}
+
+#[derive(Clone)]
+struct Field {
+    label: String,
+    flag: &'static str,
+    value: String,
+    input_key: Option<String>,
+    required: bool,
+    choices: &'static [&'static str],
+}
+
+impl Field {
+    fn text(label: impl Into<String>, flag: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            flag,
+            value: value.into(),
+            input_key: None,
+            required: true,
+            choices: &[],
+        }
+    }
+
+    fn optional(mut self) -> Self {
+        self.required = false;
+        self
+    }
+
+    fn choice(mut self, choices: &'static [&'static str]) -> Self {
+        self.choices = choices;
+        self
+    }
+}
+
+#[derive(Clone)]
+struct Form {
+    title: String,
+    help: String,
+    fields: Vec<Field>,
+    selected: usize,
+    cursor: usize,
+    target: FormTarget,
+    expected: Option<Guard>,
+}
+
+#[derive(Clone)]
+enum FormTarget {
+    Run(Invocation),
+    Directory,
+    RulesFilter,
+    ReferenceFilter,
+    ConfirmExact { id: String, invocation: Invocation },
+}
+
+impl Form {
+    fn new(
+        title: impl Into<String>,
+        help: impl Into<String>,
+        fields: Vec<Field>,
+        target: FormTarget,
+    ) -> Box<Self> {
+        let cursor = fields.first().map_or(0, |field| field.value.len());
+        Box::new(Self {
+            title: title.into(),
+            help: help.into(),
+            fields,
+            selected: 0,
+            cursor,
+            target,
+            expected: None,
+        })
+    }
+
+    fn command(
+        title: impl Into<String>,
+        help: impl Into<String>,
+        fields: Vec<Field>,
+        invocation: Invocation,
+    ) -> Action {
+        Action::Form(Self::new(title, help, fields, FormTarget::Run(invocation)))
+    }
+
+    fn select(&mut self, selected: usize) {
+        self.selected = selected;
+        self.cursor = self.fields[selected].value.len();
+    }
+
+    fn enter(&self) -> Result<Action> {
+        if let FormTarget::ConfirmExact { id, invocation } = &self.target {
+            if self.fields[0].value != *id {
+                return Err("Confirmation did not match. No change was made.".into());
+            }
+            let mut invocation = invocation.clone();
+            invocation.expected.clone_from(&self.expected);
+            return Ok(Action::Run(invocation));
+        }
+        let mut args = Vec::new();
+        for field in &self.fields {
+            let value = field.value.trim();
+            if value.is_empty() {
+                if field.required {
+                    return Err(format!("{} is required.", field.label));
+                }
+                continue;
+            }
+            if !field.flag.is_empty() {
+                // Use '=' so a literal leading hyphen is not parsed as another flag.
+                args.push(if let Some(key) = &field.input_key {
+                    format!("{}={key}={value}", field.flag)
+                } else {
+                    format!("{}={value}", field.flag)
+                });
+            } else {
+                if value.starts_with('-') && !matches!(self.target, FormTarget::Directory) {
+                    return Err(format!(
+                        "{} cannot start with a hyphen. For paths, try ./ before the filename.",
+                        field.label
+                    ));
+                }
+                args.push(value.into());
+            }
+        }
+        match &self.target {
+            FormTarget::Run(invocation) => {
+                let mut invocation = invocation.clone();
+                invocation.args.extend(args);
+                invocation.expected.clone_from(&self.expected);
+                Ok(Action::Run(invocation))
+            }
+            FormTarget::Directory => Ok(Action::ChangeDirectory(args.remove(0))),
+            FormTarget::RulesFilter => Ok(Action::Open(Route::Rules(args))),
+            FormTarget::ReferenceFilter => Ok(Action::Open(Route::References(args))),
+            FormTarget::ConfirmExact { .. } => unreachable!("handled before parsing fields"),
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                self.select((self.selected + self.fields.len() - 1) % self.fields.len())
+            }
+            KeyCode::Down | KeyCode::Tab => self.select((self.selected + 1) % self.fields.len()),
+            _ => {
+                let field = &mut self.fields[self.selected];
+                if !field.choices.is_empty() {
+                    let index = field
+                        .choices
+                        .iter()
+                        .position(|value| *value == field.value)
+                        .unwrap_or(0);
+                    let next = match key.code {
+                        KeyCode::Left => (index + field.choices.len() - 1) % field.choices.len(),
+                        KeyCode::Right | KeyCode::Char(' ') => (index + 1) % field.choices.len(),
+                        _ => return false,
+                    };
+                    field.value = field.choices[next].into();
+                    self.cursor = field.value.len();
+                    return true;
+                }
+                let value = &mut field.value;
+                let before = || {
+                    value[..self.cursor]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(offset, _)| offset)
+                };
+                let after = || {
+                    self.cursor
+                        + value[self.cursor..]
+                            .chars()
+                            .next()
+                            .map_or(0, char::len_utf8)
+                };
+                match key.code {
+                    KeyCode::Left => self.cursor = before(),
+                    KeyCode::Right => self.cursor = after(),
+                    KeyCode::Home => self.cursor = 0,
+                    KeyCode::End => self.cursor = value.len(),
+                    KeyCode::Backspace => {
+                        let prev = before();
+                        value.drain(prev..self.cursor);
+                        self.cursor = prev;
+                    }
+                    KeyCode::Delete => {
+                        let next = after();
+                        value.drain(self.cursor..next);
+                    }
+                    KeyCode::Char(ch)
+                        if !ch.is_control()
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        value.insert(self.cursor, ch);
+                        self.cursor += ch.len_utf8();
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Page {
+    title: String,
+    body: String,
+    items: Vec<Item>,
+    selected: usize,
+    scroll: usize,
+    compact_details: bool,
+    route: Option<Route>,
+    copy: Option<String>,
+    json: Option<Value>,
+    form: Option<Box<Form>>,
+    guard: Option<Guard>,
+}
+
+impl Page {
+    fn new(title: impl Into<String>, body: impl Into<String>, items: Vec<Item>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            items,
+            selected: 0,
+            scroll: 0,
+            compact_details: false,
+            route: None,
+            copy: None,
+            json: None,
+            form: None,
+            guard: None,
+        }
+    }
+
+    fn details(&self) -> String {
+        if let Some(item) = self.items.get(self.selected) {
+            if self.body.is_empty() {
+                item.detail.clone()
+            } else if item.detail.is_empty() {
+                self.body.clone()
+            } else {
+                format!("{}\n\n{}", item.detail, self.body)
+            }
+        } else {
+            self.body.clone()
+        }
+    }
+}
+
+struct App {
+    cwd: PathBuf,
+    root: PathBuf,
+    explicit: bool,
+    binary: PathBuf,
+    state: Value,
+    branch: Option<(PathBuf, String)>,
+    pages: Vec<Page>,
+    message: String,
+    size: (u16, u16),
+    cancelled: bool,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Direction {
+    Back,
+    Home,
+}
+
+enum Input {
+    Stay,
+    Redraw,
+    Quit,
+    Act(Action),
+}
+
+impl App {
+    fn new(cwd: PathBuf, root: PathBuf, explicit: bool) -> Result<Self> {
+        let binary = std::env::current_exe()
+            .map_err(|error| format!("Cannot locate the running Biner executable: {error}"))?;
+        let state = super::next(&root);
+        let branch = branch_head(&cwd);
+        let mut app = Self {
+            cwd,
+            root,
+            explicit,
+            binary,
+            state,
+            branch,
+            pages: Vec::new(),
+            message: String::new(),
+            size: terminal::size().unwrap_or((80, 24)),
+            cancelled: false,
+        };
+        app.pages.push(app.page(Route::Home));
+        Ok(app)
+    }
+
+    fn current(&self) -> &Page {
+        self.pages
+            .last()
+            .expect("Home is always on the navigation stack")
+    }
+    fn current_mut(&mut self) -> &mut Page {
+        self.pages
+            .last_mut()
+            .expect("Home is always on the navigation stack")
+    }
+
+    fn guard(&self) -> Guard {
+        Guard {
+            root: self.root.clone(),
+            revision: self.state["revision"].as_str().map(str::to_owned),
+            branch: self.branch.clone(),
+        }
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        let root = if self.explicit {
+            super::resolve(Some(&self.cwd))?
+        } else {
+            super::locate(&self.cwd)?
+        };
+        self.state = super::next(&root);
+        self.root = root;
+        self.branch = branch_head(&self.cwd);
+        self.pages[0] = self.page(Route::Home);
+        Ok(())
+    }
+
+    fn navigate(&mut self, direction: Direction) -> Input {
+        if self.pages.len() == 1 && direction == Direction::Back {
+            return Input::Quit;
+        }
+        self.message.clear();
+        match direction {
+            Direction::Back => {
+                self.pages.pop();
+            }
+            Direction::Home => self.pages.truncate(1),
+        }
+        self.refresh();
+        Input::Redraw
+    }
+
+    fn refresh(&mut self) {
+        if let Err(error) = self.reload() {
+            self.message = error;
+            return;
+        }
+        if self.pages.len() > 1
+            && let Some(route) = self.current().route.clone()
+        {
+            let index = self.current().selected;
+            let mut page = self.page(route);
+            page.selected = index.min(page.items.len().saturating_sub(1));
+            *self.current_mut() = page;
+        }
+    }
+
+    fn input(&mut self, event: Event) -> Input {
+        match event {
+            Event::Resize(width, height) => {
+                self.size = (width, height);
+                Input::Redraw
+            }
+            Event::FocusGained => {
+                self.refresh();
+                Input::Redraw
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            _ => Input::Stay,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Input {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Input::Quit;
+        }
+        if key.code == KeyCode::Esc {
+            return self.navigate(Direction::Back);
+        }
+        self.message.clear();
+        if let Some(form) = self.current_mut().form.as_mut() {
+            return if key.code == KeyCode::Enter {
+                match form.enter() {
+                    Ok(action) => Input::Act(action),
+                    Err(error) => {
+                        self.message = error;
+                        Input::Redraw
+                    }
+                }
+            } else if form.key(key) {
+                Input::Redraw
+            } else {
+                Input::Stay
+            };
+        }
+        if ctrl && key.code == KeyCode::Char('r') {
+            return Input::Act(Action::Refresh);
+        }
+        let size = self.size;
+        let scroll_by = usize::from(size.1.saturating_sub(8)).max(1);
+        let page = self.current_mut();
+        let is_detail = page.items.is_empty() || page.compact_details;
+        match key.code {
+            KeyCode::Up | KeyCode::Down if !is_detail => {
+                page.selected = if key.code == KeyCode::Up {
+                    page.selected.saturating_sub(1)
+                } else {
+                    (page.selected + 1).min(page.items.len() - 1)
+                };
+                page.scroll = 0;
+            }
+            KeyCode::Up if is_detail => page.scroll = page.scroll.saturating_sub(1),
+            KeyCode::Down if is_detail => {
+                page.scroll = (page.scroll + 1).min(render::detail_limit(page, size))
+            }
+            KeyCode::PageUp | KeyCode::PageDown if !is_detail && size.0 < render::SPLIT_WIDTH => {
+                page.selected = if key.code == KeyCode::PageUp {
+                    page.selected.saturating_sub(scroll_by)
+                } else {
+                    (page.selected + scroll_by).min(page.items.len() - 1)
+                };
+            }
+            KeyCode::PageUp => page.scroll = page.scroll.saturating_sub(scroll_by),
+            KeyCode::PageDown => {
+                page.scroll = (page.scroll + scroll_by).min(render::detail_limit(page, size))
+            }
+            KeyCode::Home => {
+                page.selected = 0;
+                page.scroll = 0;
+            }
+            KeyCode::End => {
+                if is_detail {
+                    page.scroll = render::detail_limit(page, size);
+                } else {
+                    page.selected = page.items.len() - 1;
+                    page.scroll = 0;
+                }
+            }
+            KeyCode::Tab if !page.items.is_empty() => {
+                page.compact_details = !page.compact_details;
+                page.scroll = 0;
+            }
+            KeyCode::Enter if page.compact_details && !page.items.is_empty() => {
+                page.compact_details = false;
+                page.scroll = 0;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if !page.compact_details => {
+                if let Some(item) = page.items.get(page.selected) {
+                    if key.code == KeyCode::Char(' ') && item.key != Some(' ') {
+                        return Input::Stay;
+                    }
+                    if let Some(action) = &item.action {
+                        return Input::Act(action.clone());
+                    }
+                    self.message = item.detail.clone();
+                }
+            }
+            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                let ch = ch.to_ascii_lowercase();
+                if let Some(action) = page
+                    .items
+                    .iter()
+                    .find(|item| item.key == Some(ch))
+                    .and_then(|item| item.action.clone())
+                {
+                    return Input::Act(action);
+                }
+                return match ch {
+                    'h' => self.navigate(Direction::Home),
+                    'm' => Input::Act(Action::Open(Route::Map)),
+                    'r' => Input::Act(Action::Open(Route::Rules(Vec::new()))),
+                    'o' => Input::Act(Action::Open(Route::Omp)),
+                    'q' => Input::Act(Action::Open(Route::Standards)),
+                    'w' => Input::Act(self.directory_form()),
+                    'c' if self.current().copy.is_some() => Input::Act(Action::Copy),
+                    'j' if self.current().json.is_some() => Input::Act(Action::Json),
+                    _ => Input::Stay,
+                };
+            }
+            _ => return Input::Stay,
+        }
+        Input::Redraw
+    }
+
+    fn directory_form(&self) -> Action {
+        Action::Form(Form::new(
+            "Switch working directory",
+            "Relative paths are resolved from this session's working directory. Only this Biner process switches.",
+            vec![Field::text("Directory", "", self.cwd.to_string_lossy())],
+            FormTarget::Directory,
+        ))
+    }
+
+    fn perform(&mut self, action: Action, terminal: &mut Terminal) {
+        if let Err(error) = self.apply(action, terminal) {
+            self.message = error;
+        }
+    }
+
+    fn apply(&mut self, action: Action, terminal: &mut Terminal) -> Result<()> {
+        match action {
+            Action::Refresh => {
+                self.refresh();
+                if self.message.is_empty() {
+                    self.message = "Reloaded workspace state.".into();
+                }
+            }
+            Action::Open(route) => {
+                if !matches!(
+                    &route,
+                    Route::Home | Route::Map | Route::Discovery | Route::Setup | Route::Files
+                ) {
+                    self.reload()?;
+                    terminal
+                        .draw(self, Some("Loading…"))
+                        .map_err(|error| error.to_string())?;
+                }
+                self.pages.push(self.page(route));
+            }
+            Action::Form(mut form) => {
+                let guard = self.current().guard.clone().unwrap_or_else(|| self.guard());
+                form.expected = Some(guard);
+                let mut page = Page::new(&form.title, &form.help, Vec::new());
+                page.form = Some(form);
+                self.pages.push(page);
+            }
+            Action::ChangeDirectory(path) => {
+                let cwd = self
+                    .cwd
+                    .join(path)
+                    .canonicalize()
+                    .map_err(|error| format!("Cannot switch directory: {error}"))?;
+                if !cwd.is_dir() {
+                    return Err(format!("Not a directory: {}", cwd.display()));
+                }
+                let root = super::locate(&cwd)?;
+                self.cwd = cwd;
+                self.root = root;
+                self.explicit = false;
+                self.pages.truncate(1);
+                self.reload()?;
+            }
+            Action::File(relative) => {
+                let file = relative.to_str().ok_or("The file path is not UTF-8.")?;
+                let text = super::read(&self.root, file)?;
+                self.pages.push(Page::new(file, text, Vec::new()));
+            }
+            Action::Edit(relative) => {
+                let expected = self.current().guard.clone().unwrap_or_else(|| self.guard());
+                self.check_current(&expected)?;
+                let file = relative.to_str().ok_or("The file path is not UTF-8.")?;
+                super::read(&self.root, file)?;
+                let path = super::safe(&self.root, file)?;
+                let editor = std::env::var_os("VISUAL")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| std::env::var_os("EDITOR").filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| "vi".into());
+                let result = terminal.suspend(|| {
+                    Command::new(editor)
+                        .arg(path)
+                        .current_dir(&self.cwd)
+                        .status()
+                });
+                self.refresh();
+                if !result
+                    .map_err(|error| format!("Cannot start editor: {error}"))?
+                    .success()
+                {
+                    return Err(
+                        "Editor did not finish successfully; inspect the file before retrying."
+                            .into(),
+                    );
+                }
+                self.message = "Returned from editor; workspace reloaded.".into();
+            }
+            Action::Viewer(paths) => {
+                let paths = paths
+                    .iter()
+                    .map(|path| {
+                        let file = path.to_str().ok_or("The preview path is not UTF-8.")?;
+                        let path = super::safe(&self.root, file)?;
+                        if !path.is_file() {
+                            return Err(format!("Preview is unavailable: {file}"));
+                        }
+                        Ok(path)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let viewer = if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                let result = terminal.suspend(|| {
+                    paths.iter().try_for_each(|path| {
+                        let output = Command::new(viewer).arg(path).output()?;
+                        if !output.status.success() {
+                            return Err(io::Error::other(
+                                String::from_utf8_lossy(&output.stderr).into_owned(),
+                            ));
+                        }
+                        Ok(())
+                    })
+                });
+                self.refresh();
+                result.map_err(|error| {
+                    format!("Cannot open the preview: {error}. Use the displayed local paths.")
+                })?;
+                self.message = "Opened the local preview files.".into();
+            }
+            Action::Copy => {
+                let text = self
+                    .current()
+                    .copy
+                    .as_deref()
+                    .ok_or("There is no text to copy on this page.")?;
+                match super::discovery::copy_to_clipboard(text) {
+                    Ok(()) => {
+                        self.message =
+                            "Copied to the clipboard. Workspace state was not changed.".into()
+                    }
+                    Err(error) => {
+                        self.message = format!(
+                            "Clipboard unavailable: {error}. Text is still visible; use the CLI for plain output."
+                        )
+                    }
+                }
+            }
+            Action::Json => {
+                if let Some(value) = &self.current().json {
+                    let text =
+                        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+                    self.pages.push(Page::new("JSON", text, Vec::new()));
+                }
+            }
+            Action::Run(mut invocation) => {
+                let expected = invocation
+                    .expected
+                    .take()
+                    .or_else(|| self.current().guard.clone())
+                    .unwrap_or_else(|| self.guard());
+                if invocation.mutation {
+                    self.check_current(&expected)?;
+                }
+                terminal
+                    .draw(self, Some("Working…"))
+                    .map_err(|error| error.to_string())?;
+                let mut command =
+                    self.command(&invocation.args, invocation.external != External::Editor);
+                if invocation.revision
+                    && let Some(revision) = expected.revision.as_deref()
+                {
+                    command.args(["--revision", revision]);
+                }
+                let result = match invocation.external {
+                    External::None => {
+                        let Some(response) = capture_interactive(&mut command, &mut self.size)?
+                        else {
+                            self.cancelled = true;
+                            return Ok(());
+                        };
+                        Ok(response)
+                    }
+                    External::Viewer => terminal
+                        .suspend(|| Ok(capture(&mut command)))
+                        .map_err(|error| error.to_string())?,
+                    External::Editor => {
+                        let output = terminal.suspend(|| command.status());
+                        self.refresh();
+                        let status =
+                            output.map_err(|error| format!("Cannot run editor: {error}"))?;
+                        if !status.success() {
+                            return Err(format!(
+                                "Editor action did not complete ({status}); review its terminal output and try again."
+                            ));
+                        }
+                        self.message = "Returned from editor; workspace reloaded.".into();
+                        return Ok(());
+                    }
+                };
+                if invocation.mutation || invocation.external != External::None {
+                    self.reload()?;
+                }
+                let response = result?;
+                let dismiss_form =
+                    response.success && invocation.mutation && self.current().form.is_some();
+                let page = self.result_page(invocation, response);
+                if dismiss_form {
+                    self.pages.pop();
+                }
+                self.pages.push(page);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_current(&mut self, expected: &Guard) -> Result<()> {
+        self.reload()?;
+        if &self.guard() != expected {
+            if self.current().route.is_some() {
+                self.refresh();
+            }
+            return Err("Workspace changed before this operation. Review the latest state and reopen the action before retrying.".into());
+        }
+        Ok(())
+    }
+
+    fn command(&self, args: &[String], json: bool) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .args(args)
+            .arg("--project")
+            .arg(&self.root)
+            .current_dir(&self.cwd);
+        if json {
+            command.arg("--json");
+        }
+        command
+    }
+
+    fn query(&self, args: &[&str]) -> Result<Value> {
+        let invocation = Invocation::read(args);
+        let response = capture(&mut self.command(&invocation.args, true))?;
+        if response.success {
+            Ok(response.value)
+        } else {
+            Err(response.message())
+        }
+    }
+}
+
+struct Response {
+    success: bool,
+    status: String,
+    value: Value,
+    diagnostic: String,
+}
+
+impl Response {
+    fn message(&self) -> String {
+        if let Some(text) = self.value["text"].as_str().filter(|text| !text.is_empty()) {
+            text.into()
+        } else if let Some(text) = self.value["error"]
+            .as_str()
+            .or_else(|| self.value["failure"]["message"].as_str())
+        {
+            text.into()
+        } else if !self.diagnostic.is_empty() {
+            self.diagnostic.clone()
+        } else {
+            serde_json::to_string_pretty(&self.value).unwrap_or_else(|_| self.status.clone())
+        }
+    }
+}
+
+fn capture(command: &mut Command) -> Result<Response> {
+    decode(
+        command
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("Cannot run Biner: {error}"))?,
+    )
+}
+
+fn capture_interactive(command: &mut Command, size: &mut (u16, u16)) -> Result<Option<Response>> {
+    use std::io::{Read, Seek};
+    use std::process::Output;
+
+    fn redirected() -> io::Result<(fs::File, fs::File)> {
+        let file = tempfile::tempfile()?;
+        let writer = file.try_clone()?;
+        Ok((file, writer))
+    }
+
+    fn stop(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        // The child owns a new process group, including its helper commands.
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let (mut stdout, output) =
+        redirected().map_err(|error| format!("Cannot capture Biner output: {error}"))?;
+    let (mut stderr, diagnostic) =
+        redirected().map_err(|error| format!("Cannot capture Biner diagnostics: {error}"))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(diagnostic));
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Cannot run Biner: {error}"))?;
+    let waiting = (|| -> io::Result<_> {
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if event::poll(Duration::from_millis(35))? {
+                match event::read()? {
+                    Event::Key(key)
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        return Ok(None);
+                    }
+                    Event::Resize(width, height) => *size = (width, height),
+                    _ => {}
+                }
+            }
+        }
+    })();
+    let status = match waiting {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            stop(&mut child);
+            return Ok(None);
+        }
+        Err(error) => {
+            stop(&mut child);
+            return Err(format!("Cannot wait for Biner: {error}"));
+        }
+    };
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    stdout
+        .rewind()
+        .and_then(|()| stdout.read_to_end(&mut output.stdout))
+        .and_then(|_| stderr.rewind())
+        .and_then(|()| stderr.read_to_end(&mut output.stderr))
+        .map_err(|error| format!("Cannot read Biner output: {error}"))?;
+    decode(output).map(Some)
+}
+
+fn decode(output: std::process::Output) -> Result<Response> {
+    let diagnostic = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let value = match serde_json::from_slice(&output.stdout) {
+        Ok(value) => value,
+        Err(_) if !output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let status = output.status;
+            return Err(if !diagnostic.is_empty() {
+                diagnostic
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().into()
+            } else {
+                format!("Biner did not complete ({status}).")
+            });
+        }
+        Err(error) => return Err(format!("Biner returned invalid JSON: {error}")),
+    };
+    Ok(Response {
+        success: output.status.success(),
+        status: output.status.to_string(),
+        value,
+        diagnostic,
+    })
+}

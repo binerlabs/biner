@@ -283,6 +283,49 @@ fn belongs(host: &str, zone: &str) -> bool {
 }
 
 impl Target {
+    pub(crate) fn standalone(
+        account: &str,
+        zone_id: &str,
+        zone: &str,
+        name: &str,
+        domain: &str,
+        compatibility_date: &str,
+    ) -> Outcome<Self> {
+        let date = compatibility_date.as_bytes();
+        if !id(account)
+            || !id(zone_id)
+            || !hostname(zone)
+            || !hostname(domain)
+            || !belongs(domain, zone)
+            || !label(name)
+            || date.len() != 10
+            || !date.iter().enumerate().all(|(i, b)| match i {
+                4 | 7 => *b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+        {
+            return Err(Failed::blocked(
+                "cloudflare_binding",
+                "Check the explicit Cloudflare account/zone IDs, Worker, custom domain and compatibility date.",
+            ));
+        }
+        Ok(Self {
+            account: account.into(),
+            zone_id: zone_id.into(),
+            zone: zone.into(),
+            worker: Worker {
+                name: name.into(),
+                compatibility_date: compatibility_date.into(),
+                domains: [domain.into()],
+                workers_dev: false,
+                assets: Assets {
+                    html_handling: "force-trailing-slash".into(),
+                    not_found_handling: "404-page".into(),
+                },
+            },
+        })
+    }
+
     pub fn domain(&self) -> &str {
         &self.worker.domains[0]
     }

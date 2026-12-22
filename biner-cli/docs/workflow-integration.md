@@ -1,5 +1,9 @@
 # Using Biner from the iOS workflow
 
+## Optional single-brief mode (0.23.0+, revision 9)
+
+Only in an explicitly adopted workspace from Step 07, use the [sprint contract](workspace.md) for a requested single brief. `next` and `rules resolve` describe context, not proof. Keep the local workflow, required checks, approved product/design versions, account-free simulator QA, and all delivery gates. Do not infer a completed step from one accepted brief. Earlier installations use the existing step contracts below; no automatic migration or upgrade. Mixed projects select `--target ios` for native commands, including an existing attached-site deployment, or `--target web` for the separately configured Web adapter.
+
 ## Consolidated workflows (Biner 0.22.0+)
 
 Use `biner guide --project "$APP" --command release --compact --json` to locate the release gates, or `biner guide --project "$APP" --step 10 --text --with-contracts` for the complete local prompt and its cited rules. On earlier binaries read the matching local files directly. Do not change headers to fit the CLI.
