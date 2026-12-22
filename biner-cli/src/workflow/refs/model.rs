@@ -131,7 +131,7 @@ pub(super) enum Format {
 }
 
 impl Format {
-    fn ext(self) -> &'static str {
+    pub(super) fn ext(self) -> &'static str {
         match self {
             Self::Png => "png",
             Self::Jpeg => "jpg",
@@ -518,20 +518,27 @@ pub(super) fn json_bytes(value: &impl Serialize) -> Result<Vec<u8>, String> {
 }
 
 pub(super) fn protect(root: &Path) -> Result<(), String> {
+    if let Some((path, rules, overwrite)) = protection_change(root)? {
+        save(root, &path, &rules, overwrite)?;
+    }
+    Ok(())
+}
+
+pub(super) fn protection_change(root: &Path) -> Result<Option<(String, Vec<u8>, bool)>, String> {
     let old = exists(root, IGNORE)?;
     let mut rules = if old {
         read(root, IGNORE)?
     } else {
         String::new()
     };
-    if !rules.ends_with(IGNORE_RULE) {
-        if !rules.is_empty() && !rules.ends_with('\n') {
-            rules.push('\n');
-        }
-        rules.push_str(IGNORE_RULE);
-        save(root, IGNORE, rules.as_bytes(), old)?;
+    if rules.ends_with(IGNORE_RULE) {
+        return Ok(None);
     }
-    Ok(())
+    if !rules.is_empty() && !rules.ends_with('\n') {
+        rules.push('\n');
+    }
+    rules.push_str(IGNORE_RULE);
+    Ok(Some((IGNORE.into(), rules.into_bytes(), old)))
 }
 
 pub(super) fn save_json(root: &Path, relative: &str, value: &impl Serialize) -> Result<(), String> {
@@ -599,15 +606,27 @@ pub(super) fn save_thumbnail(
     image: &DynamicImage,
 ) -> Result<(), String> {
     let path = entry.thumbnail();
-    let mut thumbnail = Cursor::new(Vec::new());
-    image
-        .thumbnail(image.width().min(320), image.height().min(320))
-        .write_to(&mut thumbnail, ImageFormat::Png)
-        .map_err(|e| format!("Cannot encode thumbnail: {e}"))?;
-    save(root, &path, &thumbnail.into_inner(), exists(root, &path)?)
+    save(root, &path, &thumbnail_png(image)?, exists(root, &path)?)
 }
 
-fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
+pub(super) const THUMBNAIL_SIDE: u32 = 320;
+
+pub(super) fn thumbnail_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
+    let (width, height) = (image.width(), image.height());
+    let resized = (width > THUMBNAIL_SIDE || height > THUMBNAIL_SIDE)
+        .then(|| image.thumbnail(width.min(THUMBNAIL_SIDE), height.min(THUMBNAIL_SIDE)));
+    let image = resized.as_ref().unwrap_or(image);
+    let mut thumbnail = Cursor::new(Vec::new());
+    if image.color().bytes_per_pixel() > 4 {
+        image.to_rgba8().write_to(&mut thumbnail, ImageFormat::Png)
+    } else {
+        image.write_to(&mut thumbnail, ImageFormat::Png)
+    }
+    .map_err(|e| format!("Cannot encode thumbnail: {e}"))?;
+    Ok(thumbnail.into_inner())
+}
+
+pub(super) fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
     if width == 0
         || height == 0
         || width > MAX_SIDE
@@ -665,7 +684,7 @@ pub(super) fn valid_prefix(prefix: &str) -> bool {
     prefix.len() <= 128 && prefix.split('/').all(valid_id)
 }
 
-fn check_fingerprint(value: &str) -> Result<(), String> {
+pub(super) fn check_fingerprint(value: &str) -> Result<(), String> {
     if value.len() != 64
         || !value
             .bytes()

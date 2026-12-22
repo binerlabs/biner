@@ -1,6 +1,6 @@
 # AGENTS.md
 
-_Studio policy v23.61 — Optional sprint sessions. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
+_Studio policy v23.62 — Sprint tasks and design direction. Revision history: templates/ios/CHANGELOG.md in the Biner repository, not copied into apps._
 
 Shared, reusable project guidelines for Biner Labs native iOS apps and their Astro websites. This is the canonical project instruction file for **OMP (engineering and Figma design work) and any other agent working on the project**. Do not maintain a separate competing copy of these rules. The approved component-fidelity and automation-first owner-handoff contracts apply throughout; no third reusable component policy file is required.
 
@@ -36,6 +36,8 @@ The product brief and approved design are per-app artifacts; this file is a reus
 ## Pinned Environment & Target Discovery
 
 ### Biner-first operational execution (v23.5)
+
+In an adopted sprint on Biner 0.31.0+ with the matching commands, use the stable task ID, current order and acceptance criteria from `sprint show`. After a plan change, resolve `next` again before acting. Edit only authorized unfinished scope. At `references`, use the owner's choice of verified pins, a direction from the brief or an existing Figma file. Gallery images are inspiration, not design approval or production assets. Never publish project references without separate authorization. A sprint choice cannot replace an approved design.
 
 **Optional sprint sessions from Step 07.** Only when the owner selects an adopted sprint workspace and the binary advertises Biner 0.23.0+, revision 9 and the required commands, run `biner next --project "$APP" --json` first. Verify the root, target and local step. Load the exact spec, brief, `biner rules resolve --project "$APP" --json` matches and relevant pins. Optional switches never override this file. Stop at one verified brief or the next separate authorization, not an inferred step completion. Preserve the approved Figma version, simulator and purchase constraints, evidence, delivery plans and approvals. With older tools use the local step and existing supported commands; do not rewrite state, install or migrate automatically. Ordinary step sessions keep their existing completion contract.
 

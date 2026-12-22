@@ -72,6 +72,7 @@ pub(super) fn choice_label<'a>(flag: &str, value: &'a str) -> &'a str {
         ("--decision", "build" | "BUILD") => "Lanjut ke persiapan (BUILD)",
         (_, "keep") => "Pertahankan",
         (_, "replace") => "Ganti",
+        ("--reset-brief", "reset") => "Gunakan rincian bawaan",
         ("--preset", "starter") => "Awal",
         ("--preset", "existing") => "Yang sudah ada",
         ("--preset", "manual") => "Manual",
@@ -81,7 +82,7 @@ pub(super) fn choice_label<'a>(flag: &str, value: &'a str) -> &'a str {
 
 pub(super) fn next_label(action: &str) -> Option<&'static str> {
     Some(match action {
-        "select references" => "Pilih referensi",
+        "choose design direction" => "Pilih arah desain",
         "review design handoff" => "Tinjau desain",
         "begin brief" => "Tinjau tugas berikutnya",
         "implement current brief" => "Lanjutkan tugas",

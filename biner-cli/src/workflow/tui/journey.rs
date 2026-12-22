@@ -63,8 +63,8 @@ const STEPS: &[(Stage, &str, &str)] = &[
     ),
     (
         References,
-        "Pilih referensi",
-        "Cari contoh nyata untuk setiap bagian visual. Tetapkan versi yang akan dipakai sebelum mendesain.",
+        "Pilih arah desain",
+        "Gunakan gambar dari galeri, mulai dari nol berdasarkan brief, atau lanjutkan desain Figma yang sudah ada.",
     ),
     (
         Design,
@@ -252,7 +252,10 @@ impl App {
                 Setup if state["project_state"] == "invalid" => (Route::Files, "Berkas proyek"),
                 Setup => (Route::Setup, "Siapkan proyek"),
                 Plan | Iterate => (Route::Sprints, "Semua sprint"),
-                References => (Route::References(Vec::new()), "Pustaka referensi"),
+                References if visual && id.is_some() => {
+                    (Route::Sprint(id.unwrap().into()), "Pilihan desain sprint")
+                }
+                References => (Route::Gallery(Vec::new()), "Galeri referensi"),
                 Design | Prototype | Audit if visual => (Route::Design, "Serah terima desain"),
                 Design | Prototype | Audit => (Route::Standards, "Standar visual"),
                 _ => match id {

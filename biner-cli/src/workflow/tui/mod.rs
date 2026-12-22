@@ -68,9 +68,11 @@ fn session(project: Option<&Path>) -> Result<()> {
         signal_hook::flag::register(signal, app.cancelled.clone()).map_err(|e| e.to_string())?;
     }
     let mut terminal = Terminal::new();
+    app.gallery.native = terminal.supports_graphics();
     terminal.enter().map_err(|error| error.to_string())?;
     let mut last_branch_check = Instant::now();
     loop {
+        app.poll_gallery();
         terminal
             .draw(&app, None)
             .map_err(|error| error.to_string())?;
@@ -99,6 +101,9 @@ fn session(project: Option<&Path>) -> Result<()> {
             }
             if app.cancelled.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if app.poll_gallery() {
+                break;
             }
             // Some PTY controllers update TIOCGWINSZ without delivering SIGWINCH
             // to the foreground process. Reconcile on idle, never rebuild the page.
@@ -150,6 +155,8 @@ enum Action {
     Form(Box<Form>),
     Run(Invocation),
     ChangeDirectory(String),
+    Pick((String, String)),
+    ToggleSurface(&'static str),
     File(PathBuf),
     Edit(PathBuf),
     Viewer(Vec<PathBuf>),
@@ -170,11 +177,17 @@ enum Route {
     Setup,
     Sprints,
     Sprint(String),
+    SprintTasks(String),
+    SprintTask(String, String),
     Task,
     Rules(Vec<String>),
     Rule(String, bool),
     Presets,
     Omp,
+    Gallery(Vec<String>),
+    GalleryUse(String),
+    GalleryReview,
+    Scope(String, Vec<String>),
     References(Vec<String>),
     Reference(Value),
     Standards,
@@ -310,9 +323,18 @@ struct Field {
     flag: &'static str,
     value: String,
     input_key: Option<String>,
+    emit_empty: bool,
     required: bool,
     choices: &'static [&'static str],
     topics: Option<Topics>,
+    task_control: Option<TaskControl>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskControl {
+    AddTask,
+    RemoveTask,
+    AddCriterion,
 }
 
 impl Field {
@@ -322,9 +344,11 @@ impl Field {
             flag,
             value: value.into(),
             input_key: None,
+            emit_empty: false,
             required: true,
             choices: &[],
             topics: None,
+            task_control: None,
         }
     }
 
@@ -366,6 +390,7 @@ enum FormTarget {
     Directory,
     RulesFilter,
     ReferenceFilter,
+    GalleryFilter,
     ConfirmExact { id: String, invocation: Invocation },
 }
 
@@ -439,12 +464,17 @@ impl Form {
         }
         let mut args = Vec::new();
         for field in &self.fields {
+            if field.task_control.is_some() || field.flag == "--reset-brief" {
+                continue;
+            }
             let value = field.value.trim();
             if value.is_empty() {
                 if field.required {
                     return Err(format!("{} wajib diisi.", field.label));
                 }
-                continue;
+                if !field.emit_empty {
+                    continue;
+                }
             }
             if !field.flag.is_empty() {
                 // Use '=' so a literal leading hyphen is not parsed as another flag.
@@ -465,6 +495,7 @@ impl Form {
         }
         match &self.target {
             FormTarget::Run(invocation) | FormTarget::Discovery(invocation) => {
+                self.complete_task_args(invocation, &mut args)?;
                 let mut invocation = invocation.clone();
                 invocation.args.extend(args);
                 invocation.expected.clone_from(&self.expected);
@@ -473,6 +504,7 @@ impl Form {
             FormTarget::Directory => Ok(Action::ChangeDirectory(args.remove(0))),
             FormTarget::RulesFilter => Ok(Action::Open(Route::Rules(args))),
             FormTarget::ReferenceFilter => Ok(Action::Open(Route::References(args))),
+            FormTarget::GalleryFilter => Ok(Action::Open(Route::Gallery(args))),
             FormTarget::ConfirmExact { .. } => unreachable!("handled before parsing fields"),
             FormTarget::Search => unreachable!("palette handles search selection"),
         }
@@ -510,6 +542,9 @@ impl Form {
             KeyCode::Down | KeyCode::Tab => self.select((self.selected + 1) % self.fields.len()),
             _ => {
                 let field = &mut self.fields[self.selected];
+                if field.task_control.is_some() {
+                    return false;
+                }
                 if !field.choices.is_empty() {
                     let index = field
                         .choices
@@ -685,6 +720,7 @@ struct App {
     binary: PathBuf,
     state: Value,
     sprint_title: Option<String>,
+    gallery: pages::Gallery,
     branch: Option<(PathBuf, String)>,
     pages: Vec<Page>,
     overlay: Option<Overlay>,
@@ -720,6 +756,7 @@ impl App {
             binary,
             state,
             sprint_title,
+            gallery: Default::default(),
             branch,
             pages: Vec::new(),
             overlay: None,
@@ -761,6 +798,14 @@ impl App {
         let changed = self.root != root || self.branch != branch || self.state != state;
         if changed {
             self.overlay = None;
+            if self.root != root
+                || self.branch != branch
+                || self.state["sprint_id"] != state["sprint_id"]
+                || self.state["surfaces"] != state["surfaces"]
+                || self.state["phase"] != state["phase"]
+            {
+                self.gallery.picks.clear();
+            }
             self.sprint_title = sprint_title(&root, &state);
         }
         self.state = state;
@@ -857,6 +902,38 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(key);
         }
+        if self.gallery.fullscreen {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('p' | 'P') => self.gallery.fullscreen = false,
+                KeyCode::Up | KeyCode::Down => {
+                    let page = self.current_mut();
+                    let next = if key.code == KeyCode::Up {
+                        page.selected.saturating_sub(1)
+                    } else {
+                        page.selected + 1
+                    };
+                    if matches!(
+                        page.items.get(next).and_then(|item| item.action.as_ref()),
+                        Some(Action::Open(Route::GalleryUse(_)))
+                    ) {
+                        page.selected = next;
+                    }
+                }
+                KeyCode::Char('r') if ctrl => self.gallery.refresh(),
+                _ => return Input::Stay,
+            }
+            return Input::Redraw;
+        }
+        if matches!(key.code, KeyCode::Char('p' | 'P'))
+            && !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && !self.current().compact_details
+            && self.current().preview_id().is_some()
+        {
+            self.gallery.fullscreen = true;
+            self.message.clear();
+            return Input::Redraw;
+        }
         if key.code == KeyCode::Esc {
             if let Some(form) = &mut self.current_mut().form
                 && form.discovery()
@@ -877,6 +954,14 @@ impl App {
         }
         self.message.clear();
         if let Some(form) = self.current_mut().form.as_mut() {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                && let Some(result) = form.activate_task_control()
+            {
+                if let Err(error) = result {
+                    self.message = error;
+                }
+                return Input::Redraw;
+            }
             let discovery = form.discovery();
             if discovery && key.code == KeyCode::Enter && form.selected == 0 {
                 form.select(1);
@@ -888,11 +973,9 @@ impl App {
                 match form.enter() {
                     Ok(action) => self.invoke(action, self.current().title.clone()),
                     Err(error) => {
-                        if let Some(index) = form
-                            .fields
-                            .iter()
-                            .position(|f| f.required && f.value.trim().is_empty())
-                        {
+                        if let Some(index) = form.fields.iter().position(|f| {
+                            f.task_control.is_none() && f.required && f.value.trim().is_empty()
+                        }) {
                             form.select(index);
                         }
                         self.message = error;
@@ -1004,7 +1087,34 @@ impl App {
             {
                 self.navigate(Direction::Back);
             }
+            Action::ToggleSurface(surface) => {
+                let Some(Route::Scope(id, mut choices)) = self.current().route.clone() else {
+                    return Err("Buka pilihan bagian visual terlebih dahulu.".into());
+                };
+                if let Some(index) = choices.iter().position(|s| s == surface) {
+                    choices.remove(index);
+                } else {
+                    choices.push(surface.into());
+                }
+                let mut page = self.page(Route::Scope(id, choices));
+                page.selected = self.current().selected;
+                page.guard.clone_from(&self.current().guard);
+                *self.current_mut() = page;
+            }
+            Action::Pick(pair) => {
+                let guard = self.current().guard.clone().ok_or("Buka ulang galeri.")?;
+                self.check_current(&guard)?;
+                if let Some(index) = self.gallery.picks.iter().position(|p| p == &pair) {
+                    self.gallery.picks.remove(index);
+                } else {
+                    self.gallery.picks.push(pair);
+                }
+                self.navigate(Direction::Back);
+            }
             Action::Refresh => {
+                if matches!(self.current().route, Some(Route::Gallery(_))) {
+                    self.gallery.refresh();
+                }
                 self.refresh();
                 if self.message.is_empty() {
                     self.message = "Proyek dimuat ulang.".into();
@@ -1025,6 +1135,19 @@ impl App {
                     terminal
                         .draw(self, Some("Memuat…"))
                         .map_err(|error| error.to_string())?;
+                }
+                if matches!(route, Route::Gallery(_))
+                    && matches!(
+                        self.current().form.as_deref().map(|f| &f.target),
+                        Some(FormTarget::GalleryFilter)
+                    )
+                {
+                    self.pages.pop();
+                }
+                if matches!(route, Route::Gallery(_))
+                    && matches!(self.current().route, Some(Route::Gallery(_)))
+                {
+                    self.pages.pop();
                 }
                 self.pages.push(self.page(route));
             }
@@ -1228,10 +1351,29 @@ impl App {
                     self.reload()?;
                 }
                 let response = result?;
+                if response.success
+                    && matches!(invocation.args.as_slice(), [command, sub, ..] if command == "refs" && sub == "collect")
+                {
+                    self.gallery.picks.clear();
+                    while matches!(
+                        self.current().route,
+                        Some(Route::GalleryReview | Route::Gallery(_))
+                    ) {
+                        self.pages.pop();
+                    }
+                }
                 let dismiss_form =
                     response.success && invocation.mutation && self.current().form.is_some();
+                let deleted_task = response.success
+                    && matches!(invocation.args.as_slice(), [command, action, id, flag, task]
+                        if command == "sprint" && action == "delete-task" && flag == "--task"
+                            && matches!(self.pages.iter().rev().nth(1).and_then(|page| page.route.as_ref()),
+                                Some(Route::SprintTask(sprint, number)) if sprint == id && number == task));
                 let page = self.result_page(invocation, response, task_context);
                 if dismiss_form {
+                    self.pages.pop();
+                }
+                if deleted_task {
                     self.pages.pop();
                 }
                 self.pages.push(page);

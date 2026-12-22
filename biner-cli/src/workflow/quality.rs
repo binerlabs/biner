@@ -3,7 +3,7 @@ mod standards;
 use super::design::{
     Evidence, evidence, evidence_current, json_bytes, open_evidence, parse, surfaces, timestamp,
 };
-use super::{Common, Value, json, next, read, refs, safe, save, transaction, valid_id};
+use super::{Common, Value, json, next, read, safe, save, transaction, valid_id};
 use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use standards::Surface;
@@ -606,7 +606,7 @@ impl<'a> Assessment<'a> {
             }]);
         };
         let custom = custom_standard(self.root, surface)?;
-        let pins = refs::pinned(self.root, &[surface.id().into()])?;
+        let pins = super::design::scoped_pins(self.root, self.context, &[surface.id().into()])?;
         let previous = |variant: Option<&str>| {
             self.reviews.iter().rev().find(|r| {
                 !r.practice
@@ -731,7 +731,7 @@ fn review(root: &Path, context: &Value, mut record: Record) -> Result<Value, Str
             .surfaces
             .get(&surface)
             .ok_or_else(|| format!("Configure {} in {INPUTS} first", surface.id()))?;
-        let pins = refs::pinned(root, &[surface.id().into()])?;
+        let pins = super::design::scoped_pins(root, context, &[surface.id().into()])?;
         let verified = match (&input.exclusion, input.variants.is_empty(), record.decision) {
             (Some(reason), true, Decision::Exclude) if record.variant.is_none() => {
                 exclusion(root, context, surface, reason, custom.as_deref(), &pins)

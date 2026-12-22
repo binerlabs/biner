@@ -14,6 +14,7 @@ fn fixture(state: Value) -> App {
         binary: PathBuf::new(),
         state,
         sprint_title: None,
+        gallery: Default::default(),
         cancelled: Default::default(),
         branch: None,
         pages: Vec::new(),
@@ -401,8 +402,8 @@ fn recommendations_follow_the_resolver_instead_of_assuming_development() {
     for (phase, action, label, section) in [
         (
             "references",
-            "select references",
-            "Pilih referensi",
+            "choose design direction",
+            "Pilih arah desain",
             "Desain",
         ),
         ("design", "review design handoff", "Tinjau desain", "Desain"),
@@ -696,7 +697,7 @@ fn map_distinguishes_visual_scope_pause_and_selection_from_progress() {
     ));
     assert_eq!(app.state["project_state"], "paused");
     for (phase, label) in [
-        ("references", "Pilih referensi"),
+        ("references", "Pilih arah desain"),
         ("design", "Tentukan desain"),
         ("prototype", "Coba prototipe"),
         ("audit", "Periksa desain"),
@@ -732,7 +733,7 @@ fn palette_and_help_keep_search_and_shortcuts_scoped() {
     for (search, route) in [
         ("/learn", Route::Learn),
         ("/panduan", Route::Learn),
-        ("/refs", Route::References(vec![])),
+        ("/refs", Route::Gallery(vec![])),
         ("/sprint list", Route::Sprints),
         ("/peta", Route::Map),
         ("/omp", Route::Omp),

@@ -5,6 +5,154 @@ use fixture::*;
 use std::fs;
 
 #[test]
+fn optional_images_never_bypass_design_review_or_inherit_unrelated_pins() {
+    for source in ["scratch", "existing"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        ok(root, &["init", "--platform", "web", "--execute"]);
+        ok(
+            root,
+            &[
+                "sprint",
+                "new",
+                "visual",
+                "--task",
+                "Edit",
+                "--goal",
+                "New direction",
+                "--surface",
+                "app-icon",
+            ],
+        );
+        ok(root, &["sprint", "start", "visual"]);
+        blocked(root, &["sprint", "advance"], "Collect references");
+        blocked(
+            root,
+            &["sprint", "advance", "--design-source", "existing"],
+            "Figma",
+        );
+        blocked(
+            root,
+            &[
+                "sprint",
+                "advance",
+                "--design-source",
+                "existing",
+                "--figma",
+                "https://example.org/design/test",
+            ],
+            "Figma",
+        );
+        ok(
+            root,
+            &[
+                "sprint",
+                "surfaces",
+                "--surface",
+                "app-ui",
+                "--surface",
+                "app-icon",
+            ],
+        );
+        image(root, "old.png", [12, 12], 40);
+        let imported = ok(root, &["refs", "add", "old.png", "--category", "app-ui"]);
+        ok(
+            root,
+            &[
+                "refs",
+                "select",
+                "app-ui",
+                imported["imported"][0]["id"].as_str().unwrap(),
+            ],
+        );
+        let pins = ok(root, &["refs", "pin", "app-ui"]);
+        let path = pins["pins"][0]["path"].as_str().unwrap();
+        fs::remove_file(root.join(path)).unwrap();
+        let mut args = vec!["sprint", "advance", "--design-source", source];
+        if source == "existing" {
+            args.extend(["--figma", "https://www.figma.com/design/A11Fixture/Editor"]);
+        }
+        ok(root, &args);
+        ok(root, &["sprint", "pause"]);
+        ok(root, &["sprint", "resume", "visual"]);
+        let state = ok(root, &["next"]);
+        assert_eq!(state["phase"], "design");
+        assert_eq!(state["design_source"], source);
+        assert!(
+            !state["required_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == path)
+        );
+        let brief = ok(root, &["design", "brief"]);
+        assert!(
+            brief["text"]
+                .as_str()
+                .unwrap()
+                .contains(if source == "scratch" {
+                    "from scratch"
+                } else {
+                    "A11Fixture"
+                })
+        );
+        blocked(root, &["sprint", "surfaces", "--none"], "before design");
+        blocked(
+            root,
+            &["sprint", "advance", "--outcome", "Not reviewed"],
+            "representative",
+        );
+        open_evidence(root);
+        let mut handoff = sample(path, "Initial");
+        handoff["direction"]["observations"] = serde_json::json!({});
+        if source == "existing" {
+            let mut wrong = handoff.clone();
+            wrong["file"] = serde_json::json!("https://www.figma.com/design/Another/Editor");
+            put_json(root, "evidence/wrong.json", &wrong);
+            blocked(
+                root,
+                &["design", "import", "evidence/wrong.json"],
+                "existing Figma file",
+            );
+        }
+        submit(root, &handoff);
+        design_review(root, "approve", "Checked the sample and its error state");
+        ok(root, &["sprint", "advance", "--outcome", "Sample approved"]);
+        assert_eq!(ok(root, &["next"])["phase"], "prototype");
+    }
+}
+
+#[test]
+fn mistaken_visual_scope_can_be_corrected_before_starting_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    ok(root, &["init", "--platform", "web", "--execute"]);
+    ok(
+        root,
+        &[
+            "sprint",
+            "new",
+            "logic",
+            "--task",
+            "Parse",
+            "--goal",
+            "Nonvisual",
+            "--surface",
+            "app-icon",
+        ],
+    );
+    ok(root, &["sprint", "start"]);
+    ok(root, &["sprint", "surfaces", "--none"]);
+    assert_eq!(ok(root, &["next"])["phase"], "development");
+    ok(root, &["task", "start"]);
+    blocked(
+        root,
+        &["sprint", "surfaces", "--surface", "app-ui"],
+        "before design",
+    );
+}
+
+#[test]
 fn a11_scoped_handoff_revision_recovery_and_explicit_advance() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -1,6 +1,26 @@
 # Reference library
 
-The library keeps design inspiration separate from production assets. It starts in local-only mode, even in an empty project directory. Browsing, importing, selecting, pinning and previewing do not contact R2. A capture date or source note records what you entered; it does not prove somebody inspected an image.
+The library keeps design inspiration separate from production assets. The project library starts in local-only mode. `list`, `add`, `select`, `pin` and `preview` stay offline. A capture date or source note does not prove somebody inspected an image.
+
+## Shared gallery
+
+In 0.31.0+, press **G** in the terminal guide or browse the public R2 catalog with curl 8.4+. Readers need no account or storage setup. `refs gallery` fetches metadata; `--thumbnail` fetches a verified thumbnail into temporary storage outside the project. No project files are uploaded.
+
+In 0.32.0+, highlighting an image in a direct Ghostty or Kitty session downloads and verifies its original in memory. The terminal preview fits within 2,560 pixels per side. Press **P** for full screen and **Esc** to return. Other terminals use the thumbnail with character rendering. Previewing never imports a reference or changes a pin.
+
+```sh
+biner refs gallery --search bloom
+biner refs gallery --category app-ui --json
+biner refs gallery --thumbnail app-ui-1@1
+biner refs collect --sprint visual --pick app-icon=app-icon-1@1 \
+  --pick app-ui=app-ui-1@1 --pick app-ui=app-ui-2@1
+```
+
+Use the actual active sprint ID and declared surfaces, or omit `--sprint` for project-wide choices. A batch supports up to 32 picks and 64 MiB of originals. The first pick per surface is primary. Only chosen originals are saved in the project library; collection also generates thumbnails, selects and pins the verified versions in `docs/design/REFERENCES.json`. Review the affected surfaces before `--replace`: it replaces their full sets, not unrelated pins. Inspect those images before describing them.
+
+The public catalog is at `https://biner.binerlabs.com/biner-gallery/v1/index.json`. `BINER_GALLERY_URL` overrides the HTTPS base directory, without `index.json`. For offline use set `BINER_GALLERY_URL=''` for the session to choose the ten bundled originals instead. A remote error never silently switches catalogs.
+
+**Publishing is separate.** Use a dedicated public bucket, never the private project catalog bucket. With an explicitly approved target and the S3 write credentials below, `biner refs publish-gallery --samples` publishes only the original Biner studies under `biner-gallery/v1`. Alternatively `biner refs publish-gallery ID@VERSION ...` publishes the exact local images, IDs, categories and generated thumbnails. Verify redistribution rights and embedded image metadata first. Public object access applies to the whole bucket. Immutable content conflicts stop publication. `biner refs publish-gallery --samples --export gallery-export` instead creates a new project-relative directory for manual upload, without credentials or network. Upload the two image folders first and `index.json` last; never overwrite an existing index without reconciling it.
 
 ## Import and browse offline
 
@@ -31,7 +51,7 @@ biner refs pin app-ui
 biner refs list --surface app-ui --json
 ```
 
-The TUI's **P** action and `preview --open` open a static contact sheet in the OS default viewer. Click a thumbnail to open its local original. The sheet lives in a `biner-reference-gallery-*` directory under the OS temporary directory, references only local files, and runs no service. Its local metadata remains until you or the OS remove that temporary directory. Plain `preview` lists verified root-relative paths and does not open a viewer or write project files. Preview and sync without explicit IDs use the active task's surfaces when available; `--surface` targets one surface directly. You can always open exact IDs explicitly: `biner refs preview ID@1 --open`.
+In the local library, **P** and `preview --open` open a static contact sheet in the OS default viewer. Click a thumbnail to open its local original. The sheet lives in a `biner-reference-gallery-*` directory under the OS temporary directory, references only local files, and runs no service. Its local metadata remains until you or the OS remove that temporary directory. Plain `preview` lists verified root-relative paths and does not open a viewer or write project files. Preview and sync without explicit IDs use the active task's surfaces when available; `--surface` targets one surface directly. You can always open exact IDs explicitly: `biner refs preview ID@1 --open`.
 
 Selecting another primary replaces only the draft selection. Use `refs select SURFACE ID --remove` to remove a choice from the draft. Existing pins stay unchanged until you review the new selection and run `biner refs pin SURFACE --replace`. Inspect the resulting `docs/design/REFERENCES.json` diff before approving a design change. OMP resolves exact content and ignores pins for unrelated surfaces. If it cannot verify a relevant image, it does not treat the brand name, provenance or thumbnail as inspected evidence.
 

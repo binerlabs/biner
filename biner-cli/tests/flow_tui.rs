@@ -1,5 +1,10 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+#[path = "tui/gallery.rs"]
+mod gallery;
+#[path = "tui/sprint_tasks.rs"]
+mod sprint_tasks;
+
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -42,6 +47,9 @@ impl Screen {
                 continue;
             };
             let (params, rest) = sequence.split_at(end);
+            if rest.starts_with("H\x1b_G") {
+                continue;
+            }
             if rest.starts_with('H') {
                 y = params
                     .split(';')
@@ -133,6 +141,10 @@ impl Session {
         ]);
         cmd.current_dir(root)
             .env_remove("NO_COLOR")
+            .env_remove("TERM_PROGRAM")
+            .env_remove("TMUX")
+            .env_remove("STY")
+            .env_remove("ZELLIJ")
             .env("BINER_CLIPBOARD", "/usr/bin/false")
             .envs(env.iter().copied())
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -616,7 +628,7 @@ fn iteration_from_history_is_reviewable_and_never_starts_itself() {
     tui.page("Sprint first", "› Rencanakan sprint lanjutan");
     tui.key(b"n");
     tui.page("Rencanakan sprint lanjutan", "Imported locally");
-    tui.key(b"Faster imports\tBatch reads\r");
+    tui.key(b"Faster imports\t\t\t\t\tBatch reads\r");
     tui.show(&[
         "Konfirmasi  /  Rencanakan sprint lanjutan",
         "Lanjutan dari: first",
@@ -763,8 +775,8 @@ fn new_project_requires_separate_setup_plan_start_acceptance_and_closure() {
     tui.key(ENTER);
     tui.page("Semua sprint", "› Rencanakan sprint baru");
     tui.key(ENTER);
-    tui.page("Rencanakan sprint baru", "Tugas pertama");
-    tui.key(b"Import\tRead a list\r");
+    tui.page("Rencanakan sprint baru", "Judul tugas 01");
+    tui.key(b"Import\t\t\t\t\tRead a list\r");
     tui.show(&[
         "Konfirmasi  /  Rencanakan sprint baru",
         "Simpan sebagai rencana. Sprint belum dimulai.",

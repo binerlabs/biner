@@ -447,9 +447,23 @@ fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
         );
         let mut r = row(
             &label,
-            label_cells,
+            if field.task_control.is_some() {
+                cells
+            } else {
+                label_cells
+            },
             if active { Tone::Focus } else { Tone::Quiet },
         );
+        if field.task_control.is_some() {
+            rows.push(r);
+            if stacked && rows.len() < h {
+                rows.push(Vec::new());
+            }
+            if stacked && rows.len() < h {
+                rows.push(Vec::new());
+            }
+            continue;
+        }
         if stacked {
             rows.push(r);
             r = Vec::new();
@@ -620,6 +634,107 @@ fn workflow_context(app: &App, page: &Page, cells: usize) -> String {
     context
 }
 
+fn gallery_rows(app: &App, id: &str, cells: usize, height: usize) -> Vec<Row> {
+    use crate::workflow::refs::GalleryPreview;
+    let page = app.current();
+    let full = app.gallery.fullscreen;
+    let wide = !full && cells >= 55;
+    let list = if wide { (cells * 2 / 5).max(25) } else { cells };
+    let width = if wide { cells - list - 2 } else { cells };
+    let space = if wide || full {
+        height
+    } else {
+        height.saturating_sub(2)
+    };
+    let mut preview = vec![row(&page.items[page.selected].label, width, Tone::Accent)];
+    if space > 2 {
+        match app.gallery.preview(id) {
+            None => preview.push(row("Memuat gambar…", width, Tone::Quiet)),
+            Some(Err(reason)) => {
+                preview.extend(
+                    wrap(
+                        &format!("Pratinjau gagal. Ctrl+R untuk mencoba lagi. {reason}"),
+                        width,
+                    )
+                    .iter()
+                    .take(space - 1)
+                    .map(|s| row(s, width, Tone::Warning)),
+                );
+            }
+            Some(Ok(GalleryPreview::Native {
+                width: w,
+                height: h,
+                ..
+            })) => {
+                let (cols, rows) = graphics::fit(*w, *h, width, space - 2);
+                let mut anchor = vec![span(String::new(), Tone::Image(cols, rows))];
+                indent(&mut anchor, (width - usize::from(cols)) / 2);
+                let slack = space - 2 - usize::from(rows);
+                preview.resize_with(1 + slack / 2, Vec::new);
+                preview.push(anchor);
+                preview.resize_with(space - 1, Vec::new);
+                preview.push(row(&format!("{w} × {h} px  ·  {id}"), width, Tone::Quiet));
+            }
+            Some(Ok(GalleryPreview::Blocks(image))) => {
+                let scale = (width as f32 / image.width() as f32)
+                    .min((space - 2) as f32 * 2. / image.height() as f32);
+                let thumb = image::imageops::resize(
+                    image,
+                    (image.width() as f32 * scale).round().max(1.) as u32,
+                    (image.height() as f32 * scale).round().max(1.) as u32,
+                    image::imageops::FilterType::Triangle,
+                );
+                for y in (0..thumb.height()).step_by(2) {
+                    let mut pixels = Vec::with_capacity(thumb.width() as usize + 1);
+                    indent(&mut pixels, (width - thumb.width() as usize) / 2);
+                    for x in 0..thumb.width() {
+                        let top = thumb.get_pixel(x, y).0;
+                        let bottom = thumb.get_pixel(x, (y + 1).min(thumb.height() - 1)).0;
+                        pixels.push(span("▀".into(), Tone::Pixel(top, bottom)));
+                    }
+                    preview.push(pixels);
+                }
+                preview.push(row(
+                    page.items[page.selected]
+                        .detail
+                        .lines()
+                        .next()
+                        .unwrap_or(id),
+                    width,
+                    Tone::Quiet,
+                ));
+            }
+        }
+    }
+    if full {
+        return preview;
+    }
+    let room = if wide {
+        height
+    } else {
+        height.saturating_sub(preview.len()).max(1)
+    };
+    let start = viewport(page.selected, page.items.len(), room);
+    let mut rows = page
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(room)
+        .map(|(i, item)| action_row(item, i, page.selected, list, false))
+        .collect::<Vec<_>>();
+    if wide {
+        rows.resize_with(rows.len().max(preview.len()), Vec::new);
+        for (r, pixels) in rows.iter_mut().zip(preview) {
+            pad(r, list + 2, Tone::Normal);
+            r.extend(pixels);
+        }
+    } else {
+        rows.extend(preview);
+    }
+    rows
+}
+
 fn workflow(app: &App, cells: usize) -> Vec<Row> {
     let page = app.current();
     let h = body_height(app.size.1);
@@ -665,6 +780,8 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
         for line in lines.iter().skip(start).take(h) {
             rows.push(row(line, cells, line_tone(line)));
         }
+    } else if let Some(id) = page.preview_id() {
+        rows.extend(gallery_rows(app, id, cells, room));
     } else if guided(page) {
         rows.extend(guide(app, cells, room));
     } else {
@@ -903,8 +1020,11 @@ fn hints(app: &App) -> Vec<&'static str> {
                 return keys;
             }
             let submit = match &form.target {
+                _ if form.fields[form.selected].task_control.is_some() => "Enter Pilih",
                 FormTarget::Directory => "Enter Pratinjau",
-                FormTarget::RulesFilter | FormTarget::ReferenceFilter => "Enter Saring",
+                FormTarget::RulesFilter
+                | FormTarget::ReferenceFilter
+                | FormTarget::GalleryFilter => "Enter Saring",
                 FormTarget::Run(cmd) if cmd.mutation => "Enter Tinjau",
                 FormTarget::ConfirmExact { .. } => "Enter Tinjau",
                 _ => "Enter Pratinjau",
@@ -938,6 +1058,24 @@ fn hints(app: &App) -> Vec<&'static str> {
                 keys.push("? Bantuan");
             }
             keys
+        }
+        None if matches!(page.route, Some(Route::Gallery(_))) && !page.failed => {
+            if app.gallery.fullscreen {
+                return vec!["Esc Kembali", "↑↓ Gambar", "P Perkecil"];
+            }
+            let mut keys = vec!["Enter Pilih"];
+            if page.preview_id().is_some() {
+                keys.push("P Perbesar");
+            }
+            keys.push("↑↓ Gambar");
+            if !app.gallery.picks.is_empty() {
+                keys.push("S Simpan");
+            }
+            keys.extend(["/ Saring", "Esc Kembali", "L Lokal"]);
+            keys
+        }
+        None if matches!(page.route, Some(Route::Scope(_, _))) => {
+            vec!["Spasi Tandai", "S Simpan", "↑↓ Pilih", "Esc Kembali"]
         }
         None if page.route == Some(Route::Home) => vec![
             "Enter Buka",
@@ -1100,6 +1238,10 @@ fn standard_frame(app: &App, status: Option<&str>) -> Vec<Row> {
     let available = h - 1 - messages.len();
     let mut rows = if let Some(overlay) = &app.overlay {
         dialog(app, overlay, w, available)
+    } else if app.gallery.fullscreen
+        && let Some(id) = page.preview_id()
+    {
+        gallery_rows(app, id, w, available)
     } else {
         let mut cells = content_width(app.size);
         if !page.compact_details && (guided(page) || page.form.is_some()) {

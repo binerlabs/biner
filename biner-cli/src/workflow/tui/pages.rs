@@ -1,4 +1,7 @@
+mod gallery;
+pub(super) use gallery::Gallery;
 mod library;
+mod tasks;
 
 use super::*;
 
@@ -15,7 +18,6 @@ const VISUAL_CHOICES: &[&str] = &[
     "onboarding",
     "paywall",
 ];
-const TASK_KINDS: &[&str] = &["", "ui", "logic", "export", "bug-fix"];
 
 fn field(label: &'static str, flag: &'static str, value: impl Into<String>) -> Field {
     Field::text(label, flag, value)
@@ -66,11 +68,17 @@ impl App {
             Route::Setup => Ok(self.setup()),
             Route::Sprints => self.sprints(),
             Route::Sprint(id) => self.sprint(id),
+            Route::SprintTasks(id) => self.sprint_tasks(id),
+            Route::SprintTask(id, task) => self.sprint_task(id, task),
             Route::Task => self.task(),
             Route::Rules(filter) => self.rules(filter),
             Route::Rule(id, enabled) => self.rule(id, *enabled),
             Route::Presets => self.presets(),
             Route::Omp => Ok(self.omp()),
+            Route::Gallery(filters) => self.gallery_page(filters),
+            Route::GalleryUse(id) => Ok(self.gallery_use(id)),
+            Route::GalleryReview => self.gallery_review(),
+            Route::Scope(id, selected) => self.scope_page(id, selected),
             Route::References(filter) => self.references(filter),
             Route::Reference(reference) => self.reference(reference),
             Route::Standards => self.standards(),
@@ -347,10 +355,11 @@ impl App {
             )
             .key('m'),
             item(
-                "Pustaka referensi",
-                "Lihat gambar, penyimpanan, dan versi yang dipilih.",
-                go(Route::References(Vec::new())),
-            ),
+                "Galeri referensi",
+                "Lihat gambar, pilih kegunaannya, lalu simpan di proyek.",
+                go(Route::Gallery(Vec::new())),
+            )
+            .key('g'),
             item(
                 "Pustaka aturan",
                 "Periksa aturan yang berlaku dan templatnya.",
@@ -843,7 +852,7 @@ impl App {
                 "Rencanakan sprint lanjutan",
                 "improvement",
                 format!(
-                    "Setelah {id}: {}. Isi tujuan dan tugas baru. Enter membuka tinjauan; menyimpan rencana tidak memulai sprint.",
+                    "Setelah {id}: {}. Isi tujuan dan judul tugas. Pilih baris tambah atau hapus tugas dengan Enter sebelum meninjau rencana.",
                     str_at(sprint, "outcome")
                 ),
                 'n',
@@ -852,13 +861,12 @@ impl App {
             (
                 "Rencanakan sprint baru",
                 "feature",
-                "Contoh tujuan: Cegah pesanan ganda. Tugas pertama: Tolak ID pesanan yang sudah ada. Pilih bagian visual hanya untuk pekerjaan desain. Enter membuka tinjauan.".into(),
+                "Isi tujuan dan judul tugas. Gunakan Tab untuk memilih baris tambah atau hapus tugas, lalu Enter. Pada kolom isian, Enter meninjau rencana.".into(),
                 'a',
             )
         };
         let mut fields = vec![
             field("Tujuan", "--goal", ""),
-            field("Tugas pertama", "--task", ""),
             field("ID sprint", "", suggested_id),
         ];
         if super::super::project(&self.root)?
@@ -882,10 +890,7 @@ impl App {
                 ],
             ),
             choice("Bagian visual", "--surface", "", VISUAL_CHOICES).optional(),
-            choice("Jenis tugas", "--task-kind", "", TASK_KINDS).optional(),
-            field("Tugas kedua", "--task", "").optional(),
-            field("Tugas ketiga", "--task", "").optional(),
-            field("Kriteria penerimaan", "--acceptance", "").optional(),
+            field("Kriteria sprint", "--acceptance", "").optional(),
         ]);
         Ok(item(
             title,
@@ -897,7 +902,7 @@ impl App {
             } else {
                 "Isi tujuan dan tugas pertama. Menyimpan rencana tidak memulai sprint.".into()
             },
-            Form::command(title, help, fields, cmd),
+            Form::plan_tasks(title, help, fields, cmd),
         )
         .key(key))
     }
@@ -1129,11 +1134,7 @@ impl App {
             }
         } else if status == "active" && current {
             match phase {
-                "references" => items.push(item(
-                    "Pilih referensi",
-                    "Buka pustaka dan sematkan gambar untuk bagian visual sprint ini.",
-                    go(Route::References(Vec::new())),
-                )),
+                "references" => items.extend(self.direction_items(id)),
                 "design" | "prototype" | "audit" => items.push(item(
                     "Tinjau desain",
                     "Baca hasil desain dan lihat keputusan pemilik proyek yang masih diperlukan.",
@@ -1168,13 +1169,9 @@ impl App {
         }
         if current
             && status == "active"
-            && matches!(
-                phase,
-                "references" | "design" | "prototype" | "audit" | "qa" | "review"
-            )
+            && matches!(phase, "design" | "prototype" | "audit" | "qa" | "review")
         {
             let label = match phase {
-                "references" => "Selesaikan pemilihan referensi",
                 "design" => "Catat hasil desain",
                 "prototype" => "Catat hasil prototipe",
                 "audit" => "Catat hasil pemeriksaan desain",
@@ -1183,10 +1180,6 @@ impl App {
             };
             let invocation = Invocation::write(&["sprint", "advance", id]);
             let (detail, action) = match phase {
-                "references" => (
-                    "Setelah referensi disematkan, konfirmasi untuk pindah ke tahap desain.",
-                    Action::Run(invocation),
-                ),
                 "qa" => (
                     "Uji seluruh sprint di luar Biner, lalu catat hasilnya. Hasil lulus membawa sprint ke tahap tinjauan.",
                     Form::command(
@@ -1206,12 +1199,34 @@ impl App {
                     ),
                 ),
             };
-            let steps = if needs_inspection {
-                &mut more
-            } else {
-                &mut items
+            let ready = match phase {
+                "design" | "prototype" => {
+                    crate::workflow::design::sample_ready(&self.root, &self.state)
+                }
+                "audit" => crate::workflow::design::approved(&self.root, &self.state),
+                _ => Ok(()),
             };
-            steps.push(item(label, detail, action));
+            if let Err(reason) = ready {
+                if let Some(step) = items
+                    .iter_mut()
+                    .find(|step| matches!(step.action, Some(Action::Open(Route::Design))))
+                {
+                    let requirement = if phase == "audit" {
+                        "hasil audit akhir"
+                    } else {
+                        "contoh desain dan kondisi tersulit"
+                    };
+                    step.detail = format!(
+                        "Tinjau dan setujui {requirement} sebelum lanjut. Enter untuk melihat langkahnya.\nDetail teknis: {reason}"
+                    );
+                }
+            } else if needs_inspection {
+                more.push(item(label, detail, action));
+            } else if matches!(phase, "design" | "prototype" | "audit") {
+                items.insert(0, item(label, detail, action));
+            } else {
+                items.push(item(label, detail, action));
+            }
         }
         if !active_conflict && status == "active" && matches!(phase, "review" | "release") {
             let steps = if leading_record {
@@ -1247,6 +1262,14 @@ impl App {
                 ),
             ));
         }
+        if current
+            && status == "active"
+            && phase == "development"
+            && entries(sprint, "surfaces").next().is_none()
+            && entries(sprint, "tasks").all(|t| t["status"] == "todo")
+        {
+            items.push(self.scope_item(id));
+        }
         if status == "active" && !active_conflict {
             more.push(item(
                 "Jeda sprint ini",
@@ -1264,48 +1287,23 @@ impl App {
                 ),
             ));
         }
-        if matches!(status, "active" | "paused" | "planned")
-            && !active_conflict
-            && let Some((index, task)) = entries(sprint, "tasks")
-                .enumerate()
-                .find(|(_, task)| task["status"] != "verified")
-        {
-            let number = format!("{:02}", index + 1);
-            more.push(item(
-                format!("Revisi tugas {number}"),
-                format!("Ganti rincian “{}”. Bukti tugas ini akan dihapus, tetapi tugas yang sudah diterima tetap utuh.", str_at(task, "title")),
-                Form::command("Revisi tugas yang belum selesai", "Tulis rincian pengganti secara lengkap.", vec![
-                    field("Judul tugas", "--title", str_at(task, "title")),
-                    field("Rincian tugas baru", "--brief", ""),
-                ], Invocation::write(&["sprint", "replan", id, "--task", &number])),
-            ));
-        }
+        items.push(
+            item(
+                if status == "completed" {
+                    "Daftar tugas"
+                } else {
+                    "Kelola tugas sprint"
+                },
+                "Lihat urutan, kemajuan, rincian, dan tindakan untuk setiap tugas di sprint ini.",
+                go(Route::SprintTasks(id.into())),
+            )
+            .key('t'),
+        );
         items.push(item(
             "Baca rencana sprint",
             "Baca tujuan, cakupan, urutan tugas, dan syarat penerimaan di SPEC.md.",
             Action::File(PathBuf::from("docs/sprints").join(id).join("SPEC.md")),
         ));
-        for (index, task) in entries(sprint, "tasks").enumerate() {
-            if let Some(path) = task["file"].as_str() {
-                let path = if path.starts_with("docs/") {
-                    PathBuf::from(path)
-                } else {
-                    PathBuf::from("docs/sprints").join(id).join(path)
-                };
-                let mut detail = task_details(task);
-                detail.push_str(&format!("\nRincian tugas: {}", path.display()));
-                more.push(item(
-                    format!(
-                        "Tugas {:02} · {} · {}",
-                        index + 1,
-                        str_at(task, "title"),
-                        display_label(str_at(task, "status"))
-                    ),
-                    detail,
-                    Action::File(path),
-                ));
-            }
-        }
         if !(current && status == "active" && matches!(phase, "review" | "release"))
             && let Some(proof) = review()
         {
@@ -1507,6 +1505,13 @@ impl App {
         let applied_import = command == "import" && invocation.mutation;
         let is_sprint = command == "sprint";
         let is_task = command == "task";
+        let collected = command == "refs" && subcommand == "collect" && response.success;
+        let is_design = command == "design";
+        let reviewed = is_design && matches!(subcommand, "review" | "import");
+        let task_change = matches!(
+            subcommand,
+            "add-task" | "edit-task" | "move-task" | "delete-task"
+        );
         let can_save_prompt = matches!(command, "discover" | "prompts");
         let task_result_can_reopen = matches!((command, subcommand), ("task", "start" | "verify"))
             && !has_option(&invocation, "--id");
@@ -1703,6 +1708,19 @@ impl App {
                 }
             }
         }
+        if collected
+            && self.state["phase"] == "references"
+            && let Some(id) = self.state["sprint_id"].as_str()
+        {
+            items.extend(self.direction_items(id).into_iter().take(2));
+        }
+        if !failed && reviewed {
+            items.push(item(
+                "Lanjutkan tinjauan desain",
+                "Periksa status dan langkah berikutnya.",
+                go(Route::Design),
+            ));
+        }
         let initialized = !failed && is_init && response.value["applied"] == true;
         if initialized {
             items.push(item(
@@ -1712,6 +1730,13 @@ impl App {
             ));
         }
         if is_sprint && let Some(id) = response.value["sprint"]["id"].as_str() {
+            if !failed && task_change {
+                items.push(item(
+                    "Buka daftar tugas",
+                    "Lihat tugas dan urutan terbaru.",
+                    go(Route::SprintTasks(id.into())),
+                ));
+            }
             let (label, detail) = match response.value["sprint"]["status"].as_str() {
                 Some("completed") => (
                     "Tinjau hasil dan rencanakan sprint lanjutan",
@@ -1772,7 +1797,13 @@ impl App {
         page.copy = copy;
         page.guard = Some(self.guard());
         page.compact_details = page.items.is_empty()
-            || !(page.copy.is_some() || initialized || applied_import || is_sprint || is_task);
+            || !(page.copy.is_some()
+                || initialized
+                || applied_import
+                || is_sprint
+                || is_task
+                || collected
+                || is_design);
         page
     }
 }
@@ -1873,7 +1904,7 @@ fn sprint_summary(sprint: &Value) -> (String, usize, usize) {
         if task["status"] == "verified" {
             accepted += 1;
         } else if next.is_none() {
-            next = Some((total, str_at(task, "title")));
+            next = Some(task);
         }
     }
     let mut body = format!(
@@ -1883,8 +1914,13 @@ fn sprint_summary(sprint: &Value) -> (String, usize, usize) {
         display_label(str_at(sprint, "platform"))
     );
     append_label(&mut body, sprint, "kind", "Jenis sprint");
-    if let Some((index, title)) = next {
-        let _ = write!(body, "\nTugas {index:02} · {title}");
+    if let Some(task) = next {
+        let _ = write!(
+            body,
+            "\nTugas {} · {}",
+            str_at(task, "n"),
+            str_at(task, "title")
+        );
     }
     if sprint["status"] == "blocked"
         && let Some(reason) = entries(sprint, "history").last().and_then(Value::as_str)
@@ -1907,6 +1943,16 @@ fn task_details(task: &Value) -> String {
         .collect::<Vec<_>>();
     if !dependencies.is_empty() {
         let _ = write!(body, "\nMemerlukan tugas: {}", dependencies.join(", "));
+    }
+    let mut acceptance = entries(task, "acceptance")
+        .filter_map(Value::as_str)
+        .peekable();
+    if acceptance.peek().is_some() {
+        body.push_str("\n\nKriteria penerimaan:");
+        for criterion in acceptance {
+            let _ = write!(body, "\n• {criterion}");
+        }
+        body.push('\n');
     }
     if task["result"].is_object() {
         append_proof(&mut body, &task["result"], "Pengujian tugas");
@@ -2108,6 +2154,19 @@ fn result_content(invocation: &Invocation, response: &Response, root: &Path) -> 
             };
             (title.into(), body)
         }
+        ("refs", "collect") if response.success => {
+            let mut body = String::new();
+            for pin in entries(value, "pins") {
+                let _ = writeln!(
+                    body,
+                    "{} · {}\n{}",
+                    display_label(str_at(pin, "surface")),
+                    display_label(str_at(pin, "role")),
+                    str_at(pin, "path")
+                );
+            }
+            ("Referensi tersimpan".into(), body)
+        }
         ("refs", "preview") if value["images"].is_array() => reference_result(value),
         ("quality", "show" | "preflight") if value["surfaces"].is_array() => {
             let preflight = subcommand == "preflight";
@@ -2133,6 +2192,10 @@ fn result_content(invocation: &Invocation, response: &Response, root: &Path) -> 
                         format!("Sprint direncanakan · {id}"),
                         "Rencana disimpan. Sprint belum dimulai.",
                     ),
+                    ("add-task", _) => (format!("Tugas ditambahkan · {id}"), ""),
+                    ("edit-task", _) => (format!("Tugas diubah · {id}"), ""),
+                    ("move-task", _) => (format!("Tugas dipindahkan · {id}"), ""),
+                    ("delete-task", _) => (format!("Tugas dihapus · {id}"), ""),
                     ("complete", _) => (
                         format!("Sprint ditutup · {id}"),
                         "Tinjau hasil akhir. Buka sprint dan tekan N untuk merencanakan sprint lanjutan.",

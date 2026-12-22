@@ -110,7 +110,12 @@ impl Item {
                     "sprint list new history planning iteration progress semua sprint riwayat rencana"
                 }
                 Route::Sprint(_) => "sprint show tugas",
+                Route::SprintTasks(_) | Route::SprintTask(_, _) => "sprint task brief tasks tugas",
                 Route::Task => "task show brief tugas",
+                Route::Gallery(_) | Route::GalleryUse(_) | Route::GalleryReview => {
+                    "refs gallery gambar referensi r2"
+                }
+                Route::Scope(_, _) => "sprint surfaces bagian visual",
                 Route::References(_) | Route::Reference(_) => {
                     "refs list images storage referensi gambar"
                 }
@@ -274,6 +279,20 @@ impl App {
                 {
                     body.push_str(&format!("Lanjutan dari: {previous}\n"));
                 }
+            }
+            if let [command, subcommand, sprint, flag, task] = cmd.args.as_slice()
+                && command == "sprint"
+                && subcommand == "delete-task"
+                && flag == "--task"
+            {
+                body.push_str(&format!(
+                    "Hapus tugas {task} dari sprint {sprint} beserta berkas rinciannya. Tindakan ini tidak bisa dibatalkan.\n\n"
+                ));
+            }
+            if matches!(cmd.args.as_slice(), [command, sub, ..] if command == "refs" && sub == "collect")
+            {
+                body.push_str(&self.current().body);
+                body.push_str("\nGambar lain di proyek tidak berubah.\n\n");
             }
             if let Some(form) = &self.current().form {
                 for field in &form.fields {

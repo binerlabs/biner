@@ -2,6 +2,10 @@
 
 Revision history for `AGENTS.template.md`, `indiehacker.md` and `manual.md`. App copies carry only the current version line; this file stays in the Biner repository and is not copied into apps.
 
+## v23.62
+
+- Clarify task changes and optional image references in adopted sprint sessions at Steps 07–11. Preserve design review and delivery approvals.
+
 ## v23.61
 
 - Allow explicitly selected single-brief sessions from Step 07 on compatible sprint workspaces. Preserve discovery, approved design, QA and delivery checkpoints and ordinary step execution.

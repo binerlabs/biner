@@ -751,6 +751,37 @@ impl App {
                 .key('q'),
             ],
         );
+        if let Ok(value) = &design {
+            let pending =
+                value["status"] == "pending" && entries(value, "history").next().is_some();
+            let ready = match self.state["phase"].as_str() {
+                Some("design" | "prototype") => matches!(
+                    value["status"].as_str(),
+                    Some("sample-approved" | "approved")
+                ),
+                Some("audit") => value["status"] == "approved",
+                _ => false,
+            };
+            let inspect = page.items.remove(0);
+            page.more.push(inspect);
+            page.more.extend(page.items.drain(3..));
+            if pending {
+                let review = page.items.remove(2);
+                page.items.insert(0, review);
+            } else {
+                page.items.remove(2);
+            }
+            if ready && let Some(id) = self.state["sprint_id"].as_str() {
+                page.items.insert(
+                    0,
+                    item(
+                        "Kembali ke sprint untuk lanjut",
+                        "Catat hasil tahap ini untuk melanjutkan.",
+                        go(Route::Sprint(id.into())),
+                    ),
+                );
+            }
+        }
         page.failed = design.is_err();
         page.json = design.ok();
         page

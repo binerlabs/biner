@@ -10,6 +10,9 @@ mod tui;
 mod web;
 mod workspace;
 
+// Anonymous reads only. This public bucket is dedicated to redistributable artwork.
+const DEFAULT_GALLERY_URL: &str = "https://biner.binerlabs.com/biner-gallery/v1";
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -62,7 +65,7 @@ pub(crate) enum Commands {
     Next(Common),
     /// Inspect, map historical briefs or recover interrupted writes.
     Workspace(workspace::Args),
-    /// Plan, interrupt, resume or close one increment.
+    /// Plan a sprint, manage its tasks and design direction, resume or close it.
     Sprint(sprint::Args),
     /// Read a brief, begin it, record a result or accept verified work.
     Task(sprint::TaskArgs),
@@ -74,7 +77,7 @@ pub(crate) enum Commands {
     Import(discovery::ImportArgs),
     /// Manage scoped Markdown rules and personal preset snapshots.
     Rules(rules::Args),
-    /// Browse, import, pin or explicitly sync visual references.
+    /// Browse the shared gallery, collect inspiration or manage private references.
     Refs(refs::Args),
     /// Prepare a Figma handoff or review a specific design revision.
     Design(design::Args),

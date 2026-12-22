@@ -4,7 +4,7 @@ Run `biner` in a terminal or `biner tui --project /path/to/workspace` to choose 
 
 ## Beranda
 
-The 0.30.0 Indonesian terminal guide starts with **Mau mulai dari mana?** in a new folder. Click a choice or its description, or use **↑ / ↓** and **Enter**. In an existing workspace, **Langkah berikutnya** follows local progress. **Tab** on Beranda shows the working directory, resolved root, task, blockers, missing evidence and command details. Biner does not read chat history, scan sibling projects or create files on open.
+The 0.32.0 Indonesian terminal guide starts with **Mau mulai dari mana?** in a new folder. Click a choice or its description, or use **↑ / ↓** and **Enter**. In an existing workspace, **Langkah berikutnya** follows local progress. **Tab** on Beranda shows the working directory, resolved root, task, blockers, missing evidence and command details. Biner does not read chat history, scan sibling projects or create files on open.
 
 - **Starting from scratch:** choose **Saya belum punya ide**. Use **Space** or click to mark several interests, or leave all unchecked for open research. If you already know a problem or idea, pick that instead and describe it. **Enter** moves to the people you can reach. Enter again generates a prompt. **Tab** on the second question opens optional market, founder, budget, goal and platform overrides. **Esc** goes back without losing the earlier answer. **Ctrl+G** generates a prompt immediately.
 - **Research ready:** **Enter** or **C** copies the prompt, **Tab** reads it, and **S** saves a new project-relative `.md` or `.txt` file after confirmation. Paste the prompt into OMP yourself. After research, choose **Tinjau hasil riset**, or **Saya sudah punya hasil riset** on a fresh start. A root `HANDOFF.md` offers review; it is never imported automatically. Review the file or preview an explicit owner decision without one. STOP points to project files, TEST to validation prompts and BUILD to setup. Copying, saving and reviewing never approve work. Biner cannot infer an unfinished OMP conversation after you quit.
@@ -12,6 +12,16 @@ The 0.30.0 Indonesian terminal guide starts with **Mau mulai dari mana?** in a n
 - **Configured project:** choose **Rencanakan sprint pertama**. A sprint groups tasks around one goal. Give a goal and first task, check the suggested ID and choose a target for a mixed project. Select a visual surface only for design work. Review and save the plan. Starting it requires a separate confirmation.
 - **Work in progress:** open the current development task directly when eligible, or inspect the recommended sprint. If Biner asks you to **Pilih sprint**, compare the IDs before acting. Opening a sprint does not select a winner, start it or resume it. Check blockers or missing evidence first. For an interrupted change, review recovery under **Berkas proyek** when available.
 - **Completed work:** open a completed sprint, read its outcome and press **N** to plan a [follow-up](workspace.md#plan-a-follow-up). It links to the old spec without inheriting checks. Press **A** in the sprint list for an independent plan. To revise an unfinished task instead, open its planned, active or paused sprint. Replacing its brief clears its previous check.
+
+## Sprint tasks and visual direction
+
+Choose **+ Tambah tugas** while planning to add another title, kind, brief and criteria. Press **Enter** on an ordinary field to review the plan. In a saved sprint press **T** to open the ordered list. Open a task to inspect its brief, edit it, change its position or confirm deletion. Accepted tasks stay in the history. See [task limits and evidence](workspace.md#manage-tasks).
+
+If a sprint is waiting at **Referensi**, open **Pilih arah desain**. Choose **Ubah bagian visual** to mark several surfaces with Space and save with **S**. Clear all marks only for nonvisual work. Otherwise choose **Gunakan referensi**, **Desain dari nol** or **Gunakan desain yang sudah ada**. The last choice takes a Figma file URL. All visual paths retain sample and final review.
+
+**G** opens the shared gallery. Move with ↑/↓ to preview the highlighted image, **/** to filter, **Enter** to choose its use. **P** expands an image to the terminal window. Browse with ↑/↓ and press **Esc** or **P** to return to the highlighted image. Repeat for more images or uses. The first choice for each surface is primary. Press **S** to review, then confirm saving or replacing the listed pins. **Lanjut ke desain** is separate. **L** inside the gallery opens local imports and private storage settings.
+
+Direct Ghostty and Kitty sessions show high-resolution images using the Kitty graphics protocol. Other terminals and multiplexers use colored blocks, or a luminance preview with `NO_COLOR` or an ASCII locale.
 
 ## Learn
 

@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 use store::{Changes, fingerprint, io};
 mod commands;
+mod task_plan;
 pub(crate) use commands::{Args, TaskArgs, mapped, run, task};
 
 const KINDS: &[&str] = &[
@@ -44,6 +45,8 @@ struct Task {
     kind: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    acceptance: Vec<String>,
     #[serde(default)]
     evidence: Option<String>,
     #[serde(default)]
@@ -72,20 +75,39 @@ struct Sprint {
     kind: Option<String>,
     #[serde(default)]
     surfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    design_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    existing_design: Option<String>,
     #[serde(default)]
     capabilities: Vec<String>,
     #[serde(default)]
     qa: Option<Proof>,
     #[serde(default)]
     history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_sequence: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocker: Option<String>,
     #[serde(default)]
     outcome: Option<String>,
 }
 fn text(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
 }
-fn task_id(index: usize) -> String {
-    format!("{:02}", index + 1)
+fn task_id(number: usize) -> String {
+    format!("{number:02}")
+}
+impl Task {
+    fn file_parts(&self) -> Option<(&str, &str)> {
+        self.file
+            .strip_prefix("tasks/")?
+            .strip_suffix(".md")?
+            .split_once('-')
+    }
+    fn id(&self) -> &str {
+        self.file_parts().expect("validated task path").0
+    }
 }
 fn valid_list(list: &[String], check: impl Fn(&str) -> bool) -> bool {
     let mut seen = BTreeSet::new();
@@ -115,6 +137,15 @@ impl Sprint {
             .position(|t| t.status != "verified")
             .unwrap_or(self.tasks.len())
     }
+    fn default_task_kind(&self) -> &str {
+        if self.kind.as_deref() == Some("bug-fix") {
+            "bug-fix"
+        } else if self.surfaces.is_empty() {
+            "logic"
+        } else {
+            "ui"
+        }
+    }
     fn kind(&self) -> &str {
         match self.phase.as_str() {
             "references" | "design" | "prototype" => "figma-design",
@@ -131,20 +162,25 @@ impl Sprint {
     }
     fn inputs(&self, root: &Path, index: Option<usize>) -> Result<String, String> {
         let spec = require(root, &self.path("SPEC.md"))?;
+        let tasks = index.map_or(self.tasks.as_slice(), |i| &self.tasks[i..=i]);
         let mut files = vec![spec];
-        for (i, t) in self.tasks.iter().enumerate() {
-            if index.is_none_or(|n| i == n) {
-                files.push(require(root, &self.path(&t.file))?)
-            }
+        for t in tasks {
+            files.push(require(root, &self.path(&t.file))?);
         }
-        crate::plan::digest(&(&self.id, self.platform, files)).map_err(|e| e.message)
+        if tasks.iter().any(|t| !t.acceptance.is_empty()) {
+            let acceptance: Vec<_> = tasks.iter().map(|t| &t.acceptance).collect();
+            crate::plan::digest(&(&self.id, self.platform, files, acceptance))
+        } else {
+            // Preserve the existing digest for briefs without structured criteria.
+            crate::plan::digest(&(&self.id, self.platform, files))
+        }
+        .map_err(|e| e.message)
     }
     fn validate(&self) -> Result<(), String> {
         if self.schema != 1
             || !valid_id(&self.id)
             || self.platform == Platform::Mixed
             || self.tasks.is_empty()
-            || self.tasks.len() > 99
             || !matches!(
                 self.status.as_str(),
                 "planned" | "active" | "paused" | "blocked" | "completed"
@@ -155,11 +191,15 @@ impl Sprint {
                 .as_ref()
                 .is_some_and(|s| !KINDS.contains(&s.as_str()))
             || !valid_list(&self.surfaces, |s| SURFACES.contains(&s))
+            || self.design_source.is_some()
+                && (self.surfaces.is_empty() || self.phase == "references")
+            || !design::valid_source(
+                self.design_source.as_deref(),
+                self.existing_design.as_deref(),
+            )
             || !valid_list(&self.capabilities, valid_id)
         {
-            return Err(
-                "Check schema 1, id, platform, status, phase, surfaces and 1–99 tasks".into(),
-            );
+            return Err("Check schema 1, id, platform, status, phase, surfaces and tasks".into());
         }
         let first = self.current();
         if (self.status == "completed") != (self.phase == "complete")
@@ -176,20 +216,27 @@ impl Sprint {
         {
             return Err("Contradictory phase, outcome or verification order".into());
         }
+        let mut seen = BTreeSet::new();
         for (i, t) in self.tasks.iter().enumerate() {
-            let id = task_id(i);
-            let slug = t
-                .file
-                .strip_prefix(&format!("tasks/{id}-"))
-                .and_then(|v| v.strip_suffix(".md"));
-            if !slug.is_some_and(valid_id)
+            let error = || {
+                format!(
+                    "Check task file {}, title, kind, acceptance and earlier dependencies",
+                    t.file
+                )
+            };
+            let (id, slug) = t.file_parts().ok_or_else(error)?;
+            let number = id.parse::<usize>().map_err(|_| error())?;
+            if number == 0
+                || task_id(number) != id
+                || self.task_sequence.is_some_and(|last| number > last)
+                || !valid_id(slug)
                 || !text(&t.title)
-                || !valid_list(&t.depends_on, |d| (0..i).any(|n| task_id(n) == d))
+                || !valid_list(&t.acceptance, text)
+                || !valid_list(&t.depends_on, |d| seen.contains(d))
+                || !seen.insert(id)
                 || t.kind.as_deref().is_some_and(|k| !TASKS.contains(&k))
             {
-                return Err(format!(
-                    "Check tasks/{id}-short-name.md, title, kind and earlier dependencies"
-                ));
+                return Err(error());
             }
             match t.status.as_str() {
                 "verified"
@@ -235,7 +282,7 @@ impl Sprint {
                     Some(p) => self.proof(root, p, Some(i))?,
                     None => gaps.push(format!(
                         "Task {}: legacy narrative only; attach command evidence with task verify --id {}",
-                        task_id(i), task_id(i)
+                        t.id(), t.id()
                     )),
                 }
             }
@@ -252,14 +299,20 @@ impl Sprint {
         c["phase"] = json!(phase);
         c["task_kind"] = json!(self.kind());
         c["surfaces"] = json!(self.surfaces);
+        if let Some(source) = &self.design_source {
+            c["design_source"] = json!(source);
+            c["existing_design"] = json!(self.existing_design);
+        }
         c["capabilities"] = json!(self.capabilities);
         c["progress"] = json!({"verified":index,"total":self.tasks.len()});
         let gaps = self.gaps(root)?;
         c["evidence_gaps"] = json!(gaps);
         if let Some(t) = self.tasks.get(index) {
-            c["task_id"] = json!(task_id(index));
+            c["task_id"] = json!(t.id());
             c["task_title"] = json!(t.title);
-            c["task_status"] = json!(t.status)
+            c["task_status"] = json!(t.status);
+            c["task_depends_on"] = json!(t.depends_on);
+            c["task_acceptance"] = json!(t.acceptance)
         }
         let mut files = vec![];
         if safe(root, "AGENTS.md")?.exists() {
@@ -277,7 +330,7 @@ impl Sprint {
                 "figma-design" | "figma-audit" | "ui" | "qa" | "release"
             )
         {
-            match refs::pinned(root, &self.surfaces) {
+            match design::scoped_pins(root, c, &self.surfaces) {
                 Ok(pins) => {
                     if let Some(list) = pins.as_array().filter(|a| !a.is_empty()) {
                         files.push("docs/design/REFERENCES.json".into());
@@ -288,6 +341,7 @@ impl Sprint {
                         }
                     }
                 }
+                Err(e) if phase == "references" => c["reference_error"] = json!(e),
                 Err(e) => blocker = Some(e),
             }
             for doc in [
@@ -326,15 +380,19 @@ impl Sprint {
             "paused" => ("resume paused sprint", format!("biner sprint resume {id}")),
             "blocked" => {
                 blocker = Some(
-                    self.history
-                        .last()
+                    self.blocker
+                        .as_ref()
+                        .or_else(|| self.history.last())
                         .cloned()
                         .unwrap_or_else(|| "Resolve blockers before resuming".into()),
                 );
                 ("resolve blocker", "biner sprint resume --help".into())
             }
             _ => match phase.as_str() {
-                "references" => ("select references", "biner refs list".into()),
+                "references" => (
+                    "choose design direction",
+                    "biner sprint advance --help".into(),
+                ),
                 "design" | "prototype" | "audit" => {
                     ("review design handoff", "biner design brief".into())
                 }
@@ -379,6 +437,9 @@ impl Sprint {
         c["action"] = json!(action);
         c["invocation"] = json!(cmd);
         c["prerequisites"] = json!(match phase.as_str() {
+            "references" => vec![
+                "Choose references, scratch or an existing Figma file. Only references requires pins."
+            ],
             "development" => vec![
                 "Read project instructions, current spec, brief and matching rules",
                 "Record command, exit status, outcome and evidence before accepting"

@@ -1,5 +1,9 @@
 # iOS Vibing changelog
 
+## 2.0.4 — Sprint tasks and design direction
+
+- Clarify task changes and optional image references at Steps 07–11. Preserve direct-to-Figma entry, Product Decisions and approval checkpoints.
+
 ## 2.0.3 — Optional sprint sessions
 
 - Keep the direct-to-Figma entry point. Allow explicitly selected single-brief sessions from Step 07 on compatible workspaces without changing product, design or delivery approvals.

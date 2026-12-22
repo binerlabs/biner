@@ -14,6 +14,7 @@ use crossterm::{
 use std::io::Write;
 use unicode_width::UnicodeWidthChar;
 
+mod graphics;
 mod layout;
 use layout::frame;
 pub(super) use layout::{detail_limit, dialog_limit, split};
@@ -79,7 +80,7 @@ impl Theme {
         let cyan = self.color(0x81d9f6, 117, Color::Cyan);
         let highlight = self.color(0x30443f, 237, Color::Black);
         match tone {
-            Tone::Normal => (text, canvas),
+            Tone::Normal | Tone::Image(..) => (text, canvas),
             Tone::Title => (self.color(0xf3f6fb, 255, Color::White), canvas),
             Tone::Focus => (lime, canvas),
             Tone::Accent => (mint, canvas),
@@ -87,6 +88,14 @@ impl Theme {
             Tone::Border | Tone::Divider => (self.color(0x394150, 239, Color::DarkGrey), canvas),
             Tone::Warning => (self.color(0xffbf63, 215, Color::Yellow), canvas),
             Tone::Error => (self.color(0xff8f8f, 210, Color::Red), canvas),
+            Tone::Pixel(top, bottom) => {
+                let color = |[r, g, b]: [u8; 3]| match self.depth {
+                    Depth::Rgb => Color::Rgb { r, g, b },
+                    Depth::Indexed => Color::AnsiValue(16 + (r / 43) * 36 + (g / 43) * 6 + b / 43),
+                    _ => Color::AnsiValue((r >> 7) | ((g >> 7) << 1) | ((b >> 7) << 2)),
+                };
+                (color(top), color(bottom))
+            }
             Tone::Selected => (text, highlight),
             Tone::Edge => (lime, highlight),
             Tone::HomeSelected => (self.color(0x192218, 232, Color::Black), lime),
@@ -103,6 +112,7 @@ pub(super) struct Terminal {
     theme: Theme,
     output: io::Stdout,
     rows: Vec<Row>,
+    graphics: graphics::Graphics,
 }
 
 impl Terminal {
@@ -112,9 +122,13 @@ impl Terminal {
             theme: Theme::detect(),
             output: io::stdout(),
             rows: Vec::new(),
+            graphics: graphics::Graphics::default(),
         }
     }
 
+    pub(super) fn supports_graphics(&self) -> bool {
+        !self.theme.ascii && !matches!(self.theme.depth, Depth::Mono) && graphics::supported()
+    }
     pub(super) fn enter(&mut self) -> io::Result<()> {
         terminal::enable_raw_mode()?;
         self.active = true;
@@ -132,6 +146,7 @@ impl Terminal {
         if !self.active {
             return Ok(());
         }
+        let clear = self.graphics.clear(&mut self.output);
         let result = if matches!(self.theme.depth, Depth::Mono) {
             Ok(())
         } else {
@@ -147,7 +162,7 @@ impl Terminal {
         );
         let raw = terminal::disable_raw_mode();
         self.active = result.is_err() || restore.is_err() || raw.is_err();
-        result.and(restore).and(raw)
+        clear.and(result).and(restore).and(raw)
     }
 
     pub(super) fn suspend<T>(&mut self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -159,7 +174,18 @@ impl Terminal {
 
     pub(super) fn draw(&mut self, app: &App, overlay: Option<&str>) -> io::Result<()> {
         self.rows = frame(app, overlay, self.theme.ascii);
-        self.paint(app.size)
+        if self.theme.ascii || matches!(self.theme.depth, Depth::Mono) {
+            for pixel in self.rows.iter_mut().flatten() {
+                if let Tone::Pixel(a, b) = pixel.tone {
+                    let luminance =
+                        |[r, g, b]: [u8; 3]| u16::from(r) * 3 + u16::from(g) * 6 + u16::from(b);
+                    let level = (luminance(a) + luminance(b)) / 512;
+                    pixel.text = char::from(b" .:-=+*#%@"[usize::from(level)]).to_string();
+                    pixel.tone = Tone::Normal;
+                }
+            }
+        }
+        self.paint(app)
     }
 
     pub(super) fn hit(&self, column: u16, row: u16) -> Option<usize> {
@@ -175,10 +201,11 @@ impl Terminal {
         None
     }
 
-    fn paint(&self, size: (u16, u16)) -> io::Result<()> {
+    fn paint(&mut self, app: &App) -> io::Result<()> {
         let mut out = self.output.lock();
         queue!(out, BeginSynchronizedUpdate)?;
-        let result = paint_frame(&mut out, &self.rows, size, self.theme);
+        let result = paint_frame(&mut out, &self.rows, app.size, self.theme)
+            .and_then(|()| self.graphics.paint(&mut out, app, &self.rows));
         result.and(execute!(out, EndSynchronizedUpdate))
     }
 }
@@ -255,6 +282,8 @@ impl Drop for Terminal {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
+    Image(u16, u16),
+    Pixel([u8; 3], [u8; 3]),
     Normal,
     Title,
     Divider,
