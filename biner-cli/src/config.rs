@@ -458,6 +458,36 @@ fn bundle_type(path: &Path) -> Option<&str> {
         .to_str()
         .filter(|ext| matches!(*ext, "xcodeproj" | "xcworkspace"))
 }
+/// Classify the marker without initializing a missing manifest or probing providers.
+pub(crate) fn workflow_marker(root: &Path) -> Option<bool> {
+    match manifest::file_role(root) {
+        manifest::FileRole::Absent => None,
+        manifest::FileRole::App => Some(true),
+        manifest::FileRole::Studio | manifest::FileRole::Local => Some(false),
+    }
+}
+
+pub(crate) fn native_marker(root: &Path, name: &str) -> Result<String, String> {
+    let home = std::env::home_dir();
+    if manifest::studio_root(root, home.as_deref()).is_none() {
+        return Ok("[integrations]\n".into());
+    }
+    let marker = format!(
+        "schema_version = 1\nscope = \"app\"\n[app]\nname = {}\n[integrations]\n",
+        toml::Value::String(name.into())
+    );
+    let table = toml::from_str(&marker).map_err(|_| "Invalid project name")?;
+    manifest::validate_table(root, home.as_deref(), table).map_err(|e| e.into_owned())?;
+    Ok(marker)
+}
+
+pub(crate) fn workflow_name(root: &Path) -> Result<Option<String>, String> {
+    let home = std::env::home_dir();
+    manifest::load(root, home.as_deref(), false)
+        .map(|(pins, _)| pins.app.name)
+        .map_err(|e| e.into_owned())
+}
+
 fn marker(root: &Path) -> bool {
     match manifest::file_role(root) {
         manifest::FileRole::Studio | manifest::FileRole::Local => false,

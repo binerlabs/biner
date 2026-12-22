@@ -17,6 +17,9 @@ pub(crate) struct Args {
     common: Common,
     #[command(flatten)]
     identity: IdentityArgs,
+    /// Adopt a sprint workspace without replacing existing declarations.
+    #[arg(long, value_enum, conflicts_with_all = ["slug", "bundle_id", "integration"])]
+    platform: Option<crate::workflow::Platform>,
     /// Show missing paths only (default).
     #[arg(long, conflicts_with = "execute")]
     plan: bool,
@@ -194,6 +197,9 @@ pub(crate) fn create(path: &Path, contents: Option<&str>) -> Outcome {
 }
 
 pub(crate) fn run(args: Args) -> u8 {
+    if let Some(platform) = args.platform {
+        return crate::workflow::init(args.common, platform, args.identity.name, args.execute);
+    }
     Report::<ResultFields>::perform("init", &args.common, |r, d| {
         let host = plan::host()?;
         let root = resolve(&args.common, &host)?;

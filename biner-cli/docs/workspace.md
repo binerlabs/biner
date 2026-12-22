@@ -1,0 +1,76 @@
+# Local workspace quickstart · Biner 0.23.0 / revision 9
+
+Build from `biner-cli/` with `cargo build --release --locked`. Use that exact binary, not an older PATH installation. No background service, cloud account, Xcode or simulator is required for the workspace engine. `biner capabilities --json` describes compiled support, not tool readiness.
+
+```sh
+BIN="$PWD/target/release/biner"
+EMPTY=$(mktemp -d)
+"$BIN" next --project "$EMPTY" --json
+"$BIN" tui --project "$EMPTY"          # terminal only; Esc backs out
+"$BIN" discover --project "$EMPTY" --reach 'Local reading groups'
+```
+
+To try an active, unverified brief, copy the [sample](../examples/workspace) to a disposable workspace. Its build and unit test require npm and Node, with no package installation. Inspect the project scripts before running them. No credential or provider target is included.
+
+```sh
+APP=$(mktemp -d)
+cp -R examples/workspace/. "$APP/"
+cd "$APP"
+"$BIN" next --json
+"$BIN" task show
+"$BIN" init --platform web --execute   # add missing entry, rule and requirement files
+"$BIN" rules resolve --json
+"$BIN" build --json
+"$BIN" test --json
+"$BIN" tui
+```
+
+Open `dist/index.html` in a browser. Follow the brief; a passing unit test is not runtime or release evidence. Read the [keyboard guide](tui.md), [discovery and import guide](discovery.md), [scoped rules and preset schema](rules.md), [references and R2 guide](refs.md), [Figma handoff](design.md), [visual standards](quality.md) and [Web adapter](web.md).
+
+## Start or adopt a workspace
+
+Run `biner workspace inspect --json` before editing. `--project DIR` selects that exact existing canonical root. Without it, the nearest app `biner.toml` wins, up to and including the current Git/worktree boundary; studio/local declarations stop the search. No sibling selection, last-session pointer, automatic doctor, credential probe or migration. An unmarked folder stays selected. Existing native commands keep their command-specific targeting and reports.
+
+```sh
+biner init --platform web --name 'Reading list' --plan
+biner init --platform web --name 'Reading list' --execute
+biner sprint new 001-import --goal 'Import a list without losing the order' \
+  --kind feature --task 'Parse lines' --task 'Export sorted copy' \
+  --task-kind logic --task-kind export --depends 02:01 \
+  --exclude 'Cloud sync' --acceptance 'Round trip non-ASCII titles'
+biner sprint start 001-import
+biner next --json
+biner task start
+biner task show
+biner rules resolve --json
+```
+
+`init --platform ios` or `mixed` adds the same optional layout. Omit `--platform` for the legacy native initialization contract; native studio declarations, Xcode setup and simulator requirements still apply. Existing documents and identities are preserved. A new standalone marker uses the supported integration-only TOML form. `biner.workflow.json` is a strict separate object: `{"schema":1,"name":"Reading list","platform":"Web"}`; other platform values are `iOS` and `Mixed`. `biner.web.json` holds reviewed Web choices. When adopting existing scripts, Biner detects the manager rather than imposing pnpm. In mixed roots pass `--platform web` or `--platform ios` on sprint creation. For shared operations use `--target web` or `--target ios` after the command; `biner web build --help` shows the Web parser. The native `deploy` route retains the attached Astro site. `archive`, `release` and `ship` are native only. Web release planning is `biner web deploy --plan`.
+
+## One brief at a time
+
+Use this instruction in a product session:
+
+> Run `biner next --json` in the current project. Inspect the returned action and the current tree. If the next authorized action is implementation, read only its required context, implement the current brief, verify it and record the outcome with Biner. Otherwise handle or explain that action within scope. Stop before the next brief or any separately gated external action.
+
+`next` returns one schema-1 object: `root`, `project_name`, `platform`, `project_state`, `sprint_id`, `phase`, `task_id`, `task_kind`, `task_title`, `progress.{verified,total}`, `can_resume`, `implementation_authorized`, `action`, `invocation`, `prerequisites`, `required_files`, `blockers`, `evidence_gaps`, `surfaces`, `revision` and a short `text` summary. Inapplicable IDs are null. An empty folder is not an invalid project. A planned or paused sprint never authorizes edits. `task start` changes only the first eligible todo to doing. Inspect `next` again after each mutation. Pass `--revision SHA256` from a fresh `next` to fence a workflow operation against changes to workspace documents and branch. The revision is not a deployment digest. `--json` writes one newline-terminated object; check the exit status before reading it: 0 success or inspection, 1 failed check/output, 2 usage, 3 blocked. Command help and provider reports retain their own semantics.
+
+```sh
+# After running the real command, capture its exit code and retain non-secret evidence.
+biner task verify --command 'npm test' --exit-code "$STATUS" \
+  --evidence evidence/import.log --outcome "$OBSERVED_RESULT"
+biner task accept
+```
+
+`verify` records a result, never evaluates the command string. Use an existing nonempty project-relative evidence file, not the brief, outside sprint documents. Do not store credentials, raw private provider responses or personal data. The command, exit status, outcome, SHA-256 and input binding must still match at acceptance. Failed checks leave work open. Verification is an explicit evidence record, not independent proof that an agent ran a command. After acceptance stop; the next brief is not started. To refresh a legacy or stale verified record rerun the actual check and supply `task verify --id 01` with the evidence flags. This reopens downstream QA when applicable.
+
+`docs/sprints/<id>/STATE.json` schema 1 is authoritative. IDs use 1–80 ASCII letters, digits, `_` or `-`. A sprint has `schema`, `id` matching its directory, `platform` (`Web` or `iOS`), `status` (`planned`, `active`, `paused`, `blocked`, `completed`), `phase` and an ordered `tasks` array. The sample shows the minimum active record. Supply a nonempty `SPEC.md` and 1–99 nonempty `tasks/NN-slug.md` briefs numbered from 01. Each task has `file`, `title`, `status` (`todo`, `doing`, `verified`), optional `kind` (`ui`, `logic`, `export`, `bug-fix`), `depends_on` (earlier two-digit IDs), narrative `evidence` for verified work and a `result` for new checks. Legacy narrative-only evidence is reported as a gap and cannot satisfy QA. Only a contiguous prefix may be verified. Optional sprint fields: `kind`, `surfaces`, `capabilities`, `qa`, `history`, `outcome`. Milestones may span many sprints; use `docs/ROADMAP.md` for later scope. Kinds: `mvp`, `feature`, `bug-fix`, `improvement`, `redesign`, `refactor`, `custom`. Repeat `--capability ID` for explicitly selected rule scopes, not a claim of installation.
+
+Visual work (`--surface app-ui`, for example) starts in `references`. Pin the selected images, then `sprint advance`. Record `--outcome` at design, prototype and audit. A current reviewed handoff is required to leave audit. Approval alone never starts development. Nonvisual tasks start directly in development. All briefs verified means QA, never delivery. Record QA with `sprint advance` and the same four verification flags. Only a passing result reaches review. Review scoped real visual checks before `sprint advance --outcome 'Reviewed the candidate'` to enter release planning. `sprint reopen-qa --reason 'Build changed'` invalidates the QA decision. `sprint hold` pauses; `sprint complete --outcome 'Closed locally without publication'` closes after passed QA without any external action. Use separate provider plans, specific approvals, read-back and status checks. An upload is not processing, submission, review or availability.
+
+## Migration and recovery
+
+- `biner workspace migrate --plan --platform web --source docs/mvp-1/SPEC.md --id 001-adopt` previews a copy of the spec, `docs/MVP_FLOW.md` if present, and ordered sibling `features/NN-*.md`. A lone Markdown spec becomes one lightweight brief. Review every source and destination. Repeat with `--execute --approve SHA256` in place of `--plan` only after approving the exact digest. No originals are removed. Choose a new ID on collision. `biner config migrate --plan` remains a separate TOML operation.
+- `sprint list` and `sprint show ID` inspect history. `sprint pause` retains the phase and exact doing brief. Start an urgent `sprint new fix --kind bug-fix --goal 'Restore input' --task 'Handle blank rows'` separately, collect regression evidence, close it, then `sprint resume 001-import` when ready. A unique active sprint wins. Choose among paused IDs explicitly; `sprint resume ID --resolve` pauses other competing active sprints atomically. `sprint block --reason TEXT` requires `sprint resume ID --resolved TEXT` after resolution. Use `sprint replan ID --task 02 --title TITLE --brief TEXT` for an unfinished brief. Do not silently rewrite accepted work.
+- Restore missing documents or correct the specific schema, ID, order or evidence diagnostic. No read performs repairs. Writes use a per-root lock and atomic file publication. After an interrupted multi-file change, inspect `.biner-pending` and `workspace recover --plan`; verify staged bytes, paths and hashes against trusted inputs, then `workspace recover --execute --approve SHA256`. Unknown journals are untrusted. External edits that match neither side block recovery; preserve the edits separately and reconcile before retrying. Do not delete another session's files.
+- On older binaries use existing approved local workflows, inspect the spec and current brief directly, and leave unrecognized state untouched. No automatic update, template sync or installation.

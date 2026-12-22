@@ -1,5 +1,9 @@
 # iOS Vibing changelog
 
+## 2.0.3 — Optional sprint sessions
+
+- Keep the direct-to-Figma entry point. Allow explicitly selected single-brief sessions from Step 07 on compatible workspaces without changing product, design or delivery approvals.
+
 ## 2.0.2 — Onboarding review cards
 
 - Develop and ship the complete S23 onboarding review carousel with fictional cards where genuine reviews are unavailable. Remove the internal-only variant and card-label requirement. Keep genuine-review permissions and unrelated storefront and marketing rules.

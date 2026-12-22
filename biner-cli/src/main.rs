@@ -47,6 +47,7 @@ mod ui;
 mod update;
 mod version;
 mod watch;
+mod workflow;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{io, path::PathBuf, process::ExitCode};
@@ -56,6 +57,7 @@ use std::{io, path::PathBuf, process::ExitCode};
     name = "biner",
     version,
     about = "Biner Labs local development CLI",
+    after_help = "In a terminal, bare biner opens the workspace. For mixed roots use --target web or --target ios after doctor, build, run, test, qa, screenshot, logs or deploy. Use biner web <COMMAND> --help for Web options.",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -79,6 +81,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    Workflow(workflow::Commands),
     /// Show compiled build identity and command contracts, without probing accounts.
     Capabilities(identity::Args),
     /// Locate the applicable rules and step in this project's own workflow.
@@ -292,7 +296,11 @@ fn write_build(report: &build::BuildReport, writer: impl io::Write, json: bool) 
 }
 
 fn main() -> ExitCode {
-    let mut matches = Cli::command().get_matches();
+    let argv = match workflow::route() {
+        Ok(argv) => argv,
+        Err(code) => return ExitCode::from(code),
+    };
+    let mut matches = Cli::command().get_matches_from(argv);
     let command = matches
         .subcommand_name()
         .expect("required subcommand")
@@ -335,6 +343,7 @@ fn main() -> ExitCode {
     profile::start(&command, cli.profile, cli.compact);
     let phase = profile::phase("command");
     let code = match cli.command {
+        Action::Workflow(args) => workflow::run(args),
         Action::Capabilities(args) => identity::run(args),
         Action::Profile(args) => profile::run(args),
         Action::Guide(args) => guide::run(args, cli.compact),
