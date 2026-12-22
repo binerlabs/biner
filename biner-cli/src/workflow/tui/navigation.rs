@@ -40,9 +40,9 @@ impl Palette {
         let keywords = items.iter().map(Item::keywords).collect();
         let mut palette = Self {
             search: Form::new(
-                "Find an action",
+                "Cari tindakan",
                 "",
-                vec![Field::text("Search", "", "")],
+                vec![Field::text("Cari", "", "")],
                 FormTarget::Search,
             ),
             items,
@@ -85,7 +85,7 @@ impl Palette {
 impl Item {
     pub(super) fn shortcut(&self) -> String {
         match self.key {
-            Some(' ') => "Space".into(),
+            Some(' ') => "Spasi".into(),
             Some('\x12') => "Ctrl+R".into(),
             Some(k) => k.to_ascii_uppercase().to_string(),
             None => String::new(),
@@ -94,30 +94,39 @@ impl Item {
 
     fn keywords(&self) -> String {
         let mut words = format!(
-            "biner {} {}",
+            "biner {} {} {}",
+            self.aliases,
             self.label.to_lowercase(),
             self.shortcut().to_lowercase()
         );
         let aliases = match &self.action {
             Some(Action::Open(route)) => match route {
-                Route::Discovery => "discover idea research",
-                Route::Prompts => "prompts",
-                Route::Files => "workspace inspect recover root files",
-                Route::Setup => "init import adopt setup migrate",
-                Route::Sprints => "sprint list new history planning iteration progress",
-                Route::Sprint(_) => "sprint show resume continue",
-                Route::Task => "task show brief",
-                Route::References(_) | Route::Reference(_) => "refs list images storage",
-                Route::Rules(_) | Route::Rule(_, _) | Route::Presets => "rules list preset",
-                Route::Omp => "rules resolve handoff prompt",
-                Route::Standards | Route::Standard(_) => "quality review qa standards",
-                Route::Design => "design brief figma",
-                Route::Learn => "tutorial guide beginner basics getting started walkthrough",
-                Route::Map => "phases workflow map guide roadmap stages steps",
-                Route::Home => "home",
+                Route::Discovery => "discover idea research ide masalah riset",
+                Route::Prompts => "prompts pustaka instruksi",
+                Route::Files => "workspace inspect recover root files berkas proyek pemulihan",
+                Route::Setup => "init import adopt setup migrate proyek adopsi persiapan",
+                Route::Sprints => {
+                    "sprint list new history planning iteration progress semua sprint riwayat rencana"
+                }
+                Route::Sprint(_) => "sprint show tugas",
+                Route::Task => "task show brief tugas",
+                Route::References(_) | Route::Reference(_) => {
+                    "refs list images storage referensi gambar"
+                }
+                Route::Rules(_) | Route::Rule(_, _) | Route::Presets => "rules list preset aturan",
+                Route::Omp => "rules resolve handoff prompt omp instruksi",
+                Route::Standards | Route::Standard(_) => {
+                    "quality review qa standards standar visual"
+                }
+                Route::Design => "design brief figma desain",
+                Route::Learn => {
+                    "learn tutorial guide beginner basics getting started walkthrough panduan"
+                }
+                Route::Map => "phases workflow map guide roadmap stages steps peta alur",
+                Route::Home => "home beranda",
             },
             Some(Action::Form(form)) => match &form.target {
-                FormTarget::Directory => "directory path project folder cd",
+                FormTarget::Directory => "directory path project folder cd proyek ganti",
                 FormTarget::Run(cmd)
                 | FormTarget::ConfirmExact {
                     invocation: cmd, ..
@@ -126,13 +135,15 @@ impl Item {
                     words.push_str(&cmd.args.join(" ").to_lowercase());
                     ""
                 }
-                _ => "filter search",
+                _ => "filter search saring cari",
             },
             Some(Action::Run(cmd)) => {
                 words.push(' ');
                 words.push_str(&cmd.args.join(" ").to_lowercase());
                 ""
             }
+            Some(Action::Refresh) => "reload refresh muat ulang",
+            Some(Action::Copy) => "copy",
             _ => "",
         };
         words.push(' ');
@@ -162,22 +173,17 @@ impl App {
         [
             page.copy.is_some().then(|| {
                 Item::new(
-                    "Copy text",
-                    "Copy the visible handoff or prompt.",
+                    "Salin teks",
+                    "Salin teks yang tersedia di halaman ini.",
                     Action::Copy,
                 )
                 .key('c')
             }),
             page.json.is_some().then(|| {
-                Item::new("Show JSON", "Inspect the complete response.", Action::Json).key('j')
+                Item::new("Tampilkan JSON", "Periksa tanggapan lengkap.", Action::Json).key('j')
             }),
             (self.pages.len() > 1).then(|| {
-                Item::new(
-                    "Home",
-                    "Return to the workspace.",
-                    Action::Open(Route::Home),
-                )
-                .key('h')
+                Item::new("Beranda", "Kembali ke Beranda.", Action::Open(Route::Home)).key('h')
             }),
         ]
         .into_iter()
@@ -209,13 +215,13 @@ impl App {
             (true, _) => return Input::Stay,
             (false, '?') => {
                 let mut body = String::from(
-                    "Navigation\n↑↓        Move or scroll\nEnter     Open selected action\nTab       Toggle details / list\nPgUp/Dn   Scroll a page      Home/End  First / last\nEsc       Back or exit Home  Ctrl+C    Exit\nCtrl+K    All actions\n\nAvailable here\n",
+                    "Navigasi\n↑↓        Pilih atau gulir\nEnter     Buka pilihan\nTab       Beralih antara detail dan daftar\nPgUp/Dn   Gulir sehalaman    Home/End  Awal / akhir\nEsc       Kembali atau keluar dari Beranda\nCtrl+C    Keluar             Ctrl+K    Semua alat\n\nTombol di halaman ini\n",
                 );
                 for item in self.menu().iter().filter(|i| i.key.is_some()) {
                     body.push_str(&format!("{:<10}{}\n", item.shortcut(), item.label));
                 }
                 body.push_str(&format!(
-                    "\nWorking directory: {}\nResolved root: {}",
+                    "\nFolder kerja: {}\nAkar proyek: {}",
                     self.cwd.display(),
                     self.root.display()
                 ));
@@ -250,25 +256,33 @@ impl App {
             && cmd.mutation
             && cmd.external != External::Editor
         {
-            let mut body = format!("Target: {}\n\n", self.root.display());
+            let mut body = format!("Proyek: {}\n\n", self.root.display());
             if matches!(cmd.args.as_slice(), [command, subcommand, ..] if command == "sprint" && subcommand == "new")
-                && let Some(form) = &self.current().form
+                && self.current().form.is_some()
             {
-                body.push_str("Save as planned. No work starts now.\n");
+                body.push_str("Simpan sebagai rencana. Sprint belum dimulai.\n");
                 if let [_, _, flag, previous, ..] = cmd.args.as_slice()
                     && flag == "--after"
                 {
-                    body.push_str(&format!("Iteration of: {previous}\n"));
+                    body.push_str(&format!("Lanjutan dari: {previous}\n"));
                 }
+            }
+            if let Some(form) = &self.current().form {
                 for field in &form.fields {
-                    if !field.value.trim().is_empty() {
-                        body.push_str(&format!("{}: {}\n", field.label, field.value.trim()));
+                    let value = field.value.trim();
+                    if !value.is_empty() {
+                        let label = if field.choices.is_empty() {
+                            value
+                        } else {
+                            choice_label(field.flag, value)
+                        };
+                        body.push_str(&format!("{}: {label}\n", field.label));
                     }
                 }
                 body.push('\n');
             }
             body.push_str(&format!(
-                "Change: biner {}\n\nApply this change to the workspace?",
+                "Perintah: biner {}\n\nTerapkan perubahan ini pada proyek?",
                 cmd.args.join(" ")
             ));
             self.overlay = Some(Overlay::confirm(&title, body, action));

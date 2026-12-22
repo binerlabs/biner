@@ -1,6 +1,6 @@
-# Biner Labs CLI 0.28.0
+# Biner Labs CLI 0.29.0
 
-Run `biner` in your project folder. New to Biner? Press **L** on Home to [learn what to do next](docs/tui.md#learn). Press **Enter** for the recommended next step, **M** for the workflow map or **I** for sprints and iterations. Opening a page never starts work.
+Run `biner` in your project folder. The Indonesian terminal interface opens on **Beranda** with one recommendation based on the current workspace. Press **Enter** to inspect it, **L** for [Panduan](docs/tui.md#learn), **M** for **Peta alur**, **I** for **Semua sprint** or **/** to search. Opening a page never starts work. Older builds may show different labels; use `biner next --json` for the recorded state.
 
 Start with the [workspace quickstart](docs/workspace.md) for Web, iOS and mixed sprint projects. Bare `biner` opens the terminal workflow only with terminal input and output. Non-interactive bare calls still print help and exit 2. `biner next --json` is read-only. The [acceptance matrix](docs/acceptance.md) distinguishes fixture evidence from live checks.
 
@@ -12,7 +12,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Capability revision 9
 
-`--version` identifies the package, not a published release. This checkout targets 0.28.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.29.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build

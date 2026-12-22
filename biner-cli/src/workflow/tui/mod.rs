@@ -1,5 +1,6 @@
 //! Terminal workflow navigator. Project changes go through the same CLI as scripts.
 
+mod copy;
 mod journey;
 mod navigation;
 mod pages;
@@ -28,6 +29,7 @@ use crossterm::{
 };
 use serde_json::Value;
 
+use copy::{choice_label, display_label, next_label};
 use navigation::Overlay;
 use render::Terminal;
 
@@ -52,8 +54,9 @@ pub(crate) fn run(project: Option<PathBuf>) -> u8 {
 fn session(project: Option<&Path>) -> Result<()> {
     let physical = std::env::current_dir()
         .and_then(fs::canonicalize)
-        .map_err(|error| format!("Cannot read the working directory: {error}"))?;
-    let root = super::resolve(project)?;
+        .map_err(|error| format!("Periksa akses ke folder kerja. Detail teknis: {error}"))?;
+    let root = super::resolve(project)
+        .map_err(|error| format!("Periksa folder proyek. Detail teknis: {error}"))?;
     let cwd = if project.is_some() {
         root.clone()
     } else {
@@ -67,7 +70,6 @@ fn session(project: Option<&Path>) -> Result<()> {
     let mut terminal = Terminal::new();
     terminal.enter().map_err(|error| error.to_string())?;
     let mut last_branch_check = Instant::now();
-    let mut focused = true;
     loop {
         terminal
             .draw(&app, None)
@@ -78,11 +80,6 @@ fn session(project: Option<&Path>) -> Result<()> {
             }
             if event::poll(Duration::from_millis(250)).map_err(|error| error.to_string())? {
                 let input = event::read().map_err(|error| error.to_string())?;
-                match input {
-                    Event::FocusLost => focused = false,
-                    Event::FocusGained => focused = true,
-                    _ => {}
-                }
                 let response = match input {
                     Event::Mouse(mouse) => app.mouse(mouse, &terminal),
                     _ => app.input(input),
@@ -119,13 +116,10 @@ fn session(project: Option<&Path>) -> Result<()> {
                     app.message.clear();
                     app.refresh();
                     if app.message.is_empty() {
-                        app.message = "Git HEAD changed. Workspace state reloaded.".into();
+                        app.message = "Git HEAD berubah. Proyek dimuat ulang.".into();
                     }
                     break;
                 }
-            }
-            if focused {
-                terminal.tick().map_err(|error| error.to_string())?;
             }
         }
     }
@@ -261,6 +255,7 @@ struct Item {
     detail: String,
     key: Option<char>,
     badge: Option<&'static str>,
+    aliases: &'static str,
     action: Option<Action>,
 }
 
@@ -271,6 +266,7 @@ impl Item {
             detail: detail.into(),
             key: None,
             badge: None,
+            aliases: "",
             action: Some(action),
         }
     }
@@ -281,6 +277,7 @@ impl Item {
             detail: detail.into(),
             key: None,
             badge: None,
+            aliases: "",
             action: None,
         }
     }
@@ -383,7 +380,7 @@ impl Form {
     fn enter(&self) -> Result<Action> {
         if let FormTarget::ConfirmExact { id, invocation } = &self.target {
             if self.fields[0].value != *id {
-                return Err("Confirmation did not match. No change was made.".into());
+                return Err("ID tidak cocok. Tidak ada perubahan.".into());
             }
             let mut invocation = invocation.clone();
             invocation.expected.clone_from(&self.expected);
@@ -394,7 +391,7 @@ impl Form {
             let value = field.value.trim();
             if value.is_empty() {
                 if field.required {
-                    return Err(format!("{} is required.", field.label));
+                    return Err(format!("{} wajib diisi.", field.label));
                 }
                 continue;
             }
@@ -408,7 +405,7 @@ impl Form {
             } else {
                 if value.starts_with('-') && !matches!(self.target, FormTarget::Directory) {
                     return Err(format!(
-                        "{} cannot start with a hyphen. For paths, try ./ before the filename.",
+                        "{} tidak boleh diawali tanda hubung. Untuk berkas, awali dengan ./",
                         field.label
                     ));
                 }
@@ -504,6 +501,7 @@ impl Form {
 
 struct Page {
     title: String,
+    failed: bool,
     body: String,
     items: Vec<Item>,
     more: Vec<Item>,
@@ -522,6 +520,7 @@ impl Page {
         Self {
             title: title.into(),
             body: body.into(),
+            failed: false,
             items,
             more: Vec::new(),
             selected: 0,
@@ -623,7 +622,7 @@ enum Input {
 impl App {
     fn new(cwd: PathBuf, root: PathBuf, explicit: bool) -> Result<Self> {
         let binary = std::env::current_exe()
-            .map_err(|error| format!("Cannot locate the running Biner executable: {error}"))?;
+            .map_err(|error| format!("Periksa lokasi program Biner. Detail teknis: {error}"))?;
         let state = super::next(&root);
         let sprint_title = sprint_title(&root, &state);
         let branch = branch_head(&cwd);
@@ -708,7 +707,7 @@ impl App {
 
     fn refresh(&mut self) {
         if let Err(error) = self.reload() {
-            self.message = error;
+            self.message = format!("Gagal memuat ulang proyek. Detail teknis: {error}");
             return;
         }
         if self.pages.len() > 1
@@ -873,9 +872,9 @@ impl App {
 
     fn directory_form(&self) -> Action {
         Action::Form(Form::new(
-            "Switch working directory",
-            "Enter previews the candidate and its root. Relative paths start in the current folder.",
-            vec![Field::text("Directory", "", self.cwd.to_string_lossy())],
+            "Ganti folder",
+            "Enter menampilkan folder dan akar proyek. Jalur relatif dimulai dari folder saat ini.",
+            vec![Field::text("Folder", "", self.cwd.to_string_lossy())],
             FormTarget::Directory,
         ))
     }
@@ -903,7 +902,7 @@ impl App {
             Action::Refresh => {
                 self.refresh();
                 if self.message.is_empty() {
-                    self.message = "Reloaded workspace state.".into();
+                    self.message = "Proyek dimuat ulang.".into();
                 }
             }
             Action::Open(route) => {
@@ -918,7 +917,7 @@ impl App {
                 ) {
                     self.reload()?;
                     terminal
-                        .draw(self, Some("Loading…"))
+                        .draw(self, Some("Memuat…"))
                         .map_err(|error| error.to_string())?;
                 }
                 self.pages.push(self.page(route));
@@ -934,18 +933,18 @@ impl App {
                 let candidate = self.cwd.join(path);
                 let cwd = candidate.canonicalize().map_err(|error| {
                     format!(
-                        "Cannot open folder. Check the path and permissions. {error}: {}",
+                        "Periksa jalur dan izin folder. Detail teknis: {error}: {}",
                         candidate.display()
                     )
                 })?;
                 if !cwd.is_dir() {
-                    return Err(format!("Choose a directory, not a file: {}", cwd.display()));
+                    return Err(format!("Pilih folder, bukan berkas: {}", cwd.display()));
                 }
                 let root = super::locate(&cwd)?;
                 self.overlay = Some(Overlay::confirm(
-                    "Switch folder",
+                    "Ganti folder",
                     format!(
-                        "Current: {}\nCandidate: {}\nResolved root: {}\n\nOnly this session will switch.",
+                        "Saat ini: {}\nPilihan: {}\nAkar proyek: {}\n\nPerubahan hanya berlaku untuk sesi ini.",
                         self.cwd.display(),
                         cwd.display(),
                         root.display()
@@ -955,7 +954,7 @@ impl App {
             }
             Action::Switch { cwd, root } => {
                 if super::locate(&cwd)? != root || cwd.canonicalize().as_ref().ok() != Some(&cwd) {
-                    return Err("Folder changed. Preview the path again.".into());
+                    return Err("Folder berubah. Periksa kembali jalurnya.".into());
                 }
                 let mut next = Self::new(cwd, root, false)?;
                 next.size = self.size;
@@ -963,14 +962,14 @@ impl App {
                 *self = next;
             }
             Action::File(relative) => {
-                let file = relative.to_str().ok_or("The file path is not UTF-8.")?;
+                let file = relative.to_str().ok_or("Gunakan jalur berkas UTF-8.")?;
                 let text = super::read(&self.root, file)?;
                 self.pages.push(Page::new(file, text, Vec::new()));
             }
             Action::Edit(relative) => {
                 let expected = self.current().guard.clone().unwrap_or_else(|| self.guard());
                 self.check_current(&expected)?;
-                let file = relative.to_str().ok_or("The file path is not UTF-8.")?;
+                let file = relative.to_str().ok_or("Gunakan jalur berkas UTF-8.")?;
                 super::read(&self.root, file)?;
                 let path = super::safe(&self.root, file)?;
                 let editor = std::env::var_os("VISUAL")
@@ -985,24 +984,23 @@ impl App {
                 });
                 self.refresh();
                 if !result
-                    .map_err(|error| format!("Cannot start editor: {error}"))?
+                    .map_err(|error| format!("Periksa pengaturan editor. Detail teknis: {error}"))?
                     .success()
                 {
-                    return Err(
-                        "Editor did not finish successfully; inspect the file before retrying."
-                            .into(),
-                    );
+                    return Err("Editor gagal. Periksa berkas sebelum mencoba lagi.".into());
                 }
-                self.message = "Returned from editor; workspace reloaded.".into();
+                self.message = "Kembali dari editor. Proyek dimuat ulang.".into();
             }
             Action::Viewer(paths) => {
                 let paths = paths
                     .iter()
                     .map(|path| {
-                        let file = path.to_str().ok_or("The preview path is not UTF-8.")?;
+                        let file = path.to_str().ok_or("Gunakan jalur pratinjau UTF-8.")?;
                         let path = super::safe(&self.root, file)?;
                         if !path.is_file() {
-                            return Err(format!("Preview is unavailable: {file}"));
+                            return Err(format!(
+                                "Pratinjau tidak tersedia. Periksa berkas: {file}"
+                            ));
                         }
                         Ok(path)
                     })
@@ -1025,24 +1023,23 @@ impl App {
                 });
                 self.refresh();
                 result.map_err(|error| {
-                    format!("Cannot open the preview: {error}. Use the displayed local paths.")
+                    format!("Buka berkas lewat jalur lokal yang tertera. Detail teknis: {error}")
                 })?;
-                self.message = "Opened the local preview files.".into();
+                self.message = "Pratinjau berkas lokal dibuka.".into();
             }
             Action::Copy => {
                 let text = self
                     .current()
                     .copy
                     .as_deref()
-                    .ok_or("There is no text to copy on this page.")?;
+                    .ok_or("Tidak ada teks yang bisa disalin di halaman ini.")?;
                 match super::discovery::copy_to_clipboard(text) {
                     Ok(()) => {
-                        self.message =
-                            "Copied to the clipboard. Workspace state was not changed.".into()
+                        self.message = "Teks disalin ke papan klip. Proyek tidak berubah.".into()
                     }
                     Err(error) => {
                         self.message = format!(
-                            "Clipboard unavailable: {error}. Text is still visible; use the CLI for plain output."
+                            "Papan klip tidak tersedia. Salin teks dari layar atau gunakan CLI. Detail teknis: {error}"
                         )
                     }
                 }
@@ -1064,7 +1061,7 @@ impl App {
                     self.check_current(&expected)?;
                 }
                 terminal
-                    .draw(self, Some("Working…"))
+                    .draw(self, Some("Memproses…"))
                     .map_err(|error| error.to_string())?;
                 let mut command =
                     self.command(&invocation.args, invocation.external != External::Editor);
@@ -1089,16 +1086,24 @@ impl App {
                     External::Editor => {
                         let output = terminal.suspend(|| command.status());
                         self.refresh();
-                        let status =
-                            output.map_err(|error| format!("Cannot run editor: {error}"))?;
+                        let status = output.map_err(|error| {
+                            format!("Periksa pengaturan editor. Detail teknis: {error}")
+                        })?;
                         if !status.success() {
                             return Err(format!(
-                                "Editor action did not complete ({status}); review its terminal output and try again."
+                                "Editor gagal. Periksa keluaran terminal sebelum mencoba lagi. Detail teknis: {status}"
                             ));
                         }
-                        self.message = "Returned from editor; workspace reloaded.".into();
+                        self.message = "Kembali dari editor. Proyek dimuat ulang.".into();
                         return Ok(());
                     }
+                };
+                let task_context = match invocation.args.first().map(String::as_str) {
+                    Some("task") => self.state["sprint_id"]
+                        .as_str()
+                        .zip(self.state["task_id"].as_str())
+                        .map(|(sprint, task)| (sprint.to_owned(), task.to_owned())),
+                    _ => None,
                 };
                 if invocation.mutation || invocation.external != External::None {
                     self.reload()?;
@@ -1106,7 +1111,7 @@ impl App {
                 let response = result?;
                 let dismiss_form =
                     response.success && invocation.mutation && self.current().form.is_some();
-                let page = self.result_page(invocation, response);
+                let page = self.result_page(invocation, response, task_context);
                 if dismiss_form {
                     self.pages.pop();
                 }
@@ -1122,7 +1127,9 @@ impl App {
             if self.current().route.is_some() {
                 self.refresh();
             }
-            return Err("Workspace changed before this operation. Review the latest state and reopen the action before retrying.".into());
+            return Err(
+                "Proyek berubah. Buka ulang tindakan setelah memeriksa kondisi terbaru.".into(),
+            );
         }
         Ok(())
     }
@@ -1180,7 +1187,7 @@ fn capture(command: &mut Command) -> Result<Response> {
         command
             .stdin(Stdio::null())
             .output()
-            .map_err(|error| format!("Cannot run Biner: {error}"))?,
+            .map_err(|error| format!("Gagal menjalankan Biner. Detail teknis: {error}"))?,
     )
 }
 
@@ -1209,10 +1216,10 @@ fn capture_interactive(
         let _ = child.wait();
     }
 
-    let (mut stdout, output) =
-        redirected().map_err(|error| format!("Cannot capture Biner output: {error}"))?;
-    let (mut stderr, diagnostic) =
-        redirected().map_err(|error| format!("Cannot capture Biner diagnostics: {error}"))?;
+    let (mut stdout, output) = redirected()
+        .map_err(|error| format!("Gagal merekam keluaran Biner. Detail teknis: {error}"))?;
+    let (mut stderr, diagnostic) = redirected()
+        .map_err(|error| format!("Gagal merekam diagnostik Biner. Detail teknis: {error}"))?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::from(output))
@@ -1221,7 +1228,7 @@ fn capture_interactive(
     std::os::unix::process::CommandExt::process_group(command, 0);
     let mut child = command
         .spawn()
-        .map_err(|error| format!("Cannot run Biner: {error}"))?;
+        .map_err(|error| format!("Gagal menjalankan Biner. Detail teknis: {error}"))?;
     let waiting = (|| -> io::Result<_> {
         loop {
             if cancelled.load(Ordering::Relaxed) {
@@ -1252,7 +1259,7 @@ fn capture_interactive(
         }
         Err(error) => {
             stop(&mut child);
-            return Err(format!("Cannot wait for Biner: {error}"));
+            return Err(format!("Gagal menunggu Biner. Detail teknis: {error}"));
         }
     };
     let mut output = Output {
@@ -1265,7 +1272,7 @@ fn capture_interactive(
         .and_then(|()| stdout.read_to_end(&mut output.stdout))
         .and_then(|_| stderr.rewind())
         .and_then(|()| stderr.read_to_end(&mut output.stderr))
-        .map_err(|error| format!("Cannot read Biner output: {error}"))?;
+        .map_err(|error| format!("Gagal membaca keluaran Biner. Detail teknis: {error}"))?;
     decode(output).map(Some)
 }
 
@@ -1277,14 +1284,21 @@ fn decode(output: std::process::Output) -> Result<Response> {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let status = output.status;
             return Err(if !diagnostic.is_empty() {
-                diagnostic
+                format!("Periksa kegagalan perintah. Detail teknis: {diagnostic}")
             } else if !stdout.trim().is_empty() {
-                stdout.trim().into()
+                format!(
+                    "Periksa kegagalan perintah. Detail teknis: {}",
+                    stdout.trim()
+                )
             } else {
-                format!("Biner did not complete ({status}).")
+                format!("Perintah Biner gagal. Detail teknis: {status}")
             });
         }
-        Err(error) => return Err(format!("Biner returned invalid JSON: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "JSON dari Biner tidak valid. Detail teknis: {error}"
+            ));
+        }
     };
     Ok(Response {
         success: output.status.success(),

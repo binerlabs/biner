@@ -1,15 +1,17 @@
 use super::*;
-use crate::workflow::tui::{Action, Form, FormTarget, Item, Overlay, Route};
+use crate::workflow::tui::journey::{GROUPS, Stage, group};
+use crate::workflow::tui::{
+    Action, Form, FormTarget, Item, Overlay, Route, choice_label, display_label,
+};
 use std::path::Path;
 
-const MARK: [&str; 7] = [
+const MARK: [&str; 6] = [
     "███████▄  ██████  ██▄   ██  ███████  ███████▄",
     "██    ██    ██    ███▄  ██  ██       ██    ██",
     "██████▀     ██    ██▀█▄ ██  ██████   ███████▀",
     "██    ██    ██    ██ ▀█▄██  ██       ██  ▀█▄ ",
     "███████▀  ██████  ██  ▀███  ███████  ██   ▀██",
     " ▀▀▀▀▀▀    ▀▀▀▀▀▀  ▀▀   ▀▀▀  ▀▀▀▀▀▀▀  ▀▀    ▀▀",
-    "",
 ];
 
 const COMPACT_MARK: [&str; 5] = [
@@ -58,60 +60,39 @@ fn path_label(path: &Path, cells: usize) -> String {
     middle(&value, cells)
 }
 
-fn project(app: &App) -> String {
+fn project(app: &App, cells: usize) -> String {
     let state = &app.state;
-    match state["project_name"].as_str() {
-        Some(name) => state["platform"]
-            .as_str()
-            .map_or_else(|| name.into(), |p| format!("{name} · {p}")),
-        None if state["project_state"] == "legacy" => "Existing project · Not configured".into(),
-        None if state["project_state"] == "invalid" => "Workspace needs repair".into(),
-        None => "No project in this folder".into(),
+    let Some(name) = state["project_name"].as_str() else {
+        return display_label(state["project_state"].as_str().unwrap_or("empty")).into();
+    };
+    if let Some(platform) = state["platform"].as_str() {
+        let platform = clip(display_label(platform), cells / 2);
+        let name = middle(name, cells.saturating_sub(display_width(&platform) + 3));
+        format!("{name} · {platform}")
+    } else {
+        middle(name, cells)
     }
 }
 
-fn progress(app: &App) -> String {
+fn sprint_status(app: &App) -> String {
     let state = &app.state;
-    let mut parts = Vec::new();
-    if let Some(id) = state["sprint_id"].as_str() {
-        parts.push(format!("Sprint {}", sprint_label(id)));
+    let status = state["project_state"]
+        .as_str()
+        .map(display_label)
+        .unwrap_or("");
+    match state["phase"].as_str().map(display_label) {
+        Some(phase) if !status.is_empty() => format!("{phase} · {status}"),
+        Some(phase) => phase.into(),
+        None if state["project_name"].is_string() => status.into(),
+        None => String::new(),
     }
-    if let Some(phase) = state["phase"].as_str() {
-        let mut phase = phase.to_owned();
-        if phase == "qa" {
-            phase = "QA".into();
-        } else if let Some(first) = phase.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        parts.push(phase);
-    }
-    let status = match state["project_state"].as_str() {
-        Some("completed") => "Sprint history available",
-        Some("conflict") => "Multiple sprints · Choose one",
-        Some("invalid") if state["project_name"].is_null() => "",
-        _ if state["blocked"] == true => "Blocked",
-        _ if state["evidence_gaps"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()) =>
-        {
-            "Evidence missing"
-        }
-        Some("paused") => "Paused",
-        Some("planned") => "Planned",
-        Some("configured") => "Ready to plan",
-        _ => "",
-    };
-    if !status.is_empty() {
-        parts.push(status.into());
-    }
-    if let (Some(done), Some(total)) = (
-        state["progress"]["verified"].as_u64(),
-        state["progress"]["total"].as_u64(),
-    ) && total > 0
-    {
-        parts.push(format!("{done}/{total} accepted"));
-    }
-    parts.join(" · ")
+}
+
+fn accepted(app: &App) -> Option<String> {
+    let progress = &app.state["progress"];
+    let total = progress["total"].as_u64()?;
+    let done = progress["verified"].as_u64()?;
+    (total > 0).then(|| format!("{done}/{total} tugas diterima"))
 }
 
 fn action_row(item: &Item, index: usize, selected: usize, cells: usize, enter: bool) -> Row {
@@ -125,24 +106,26 @@ fn action_row(item: &Item, index: usize, selected: usize, cells: usize, enter: b
     } else {
         Tone::Normal
     };
+    let shortcut;
     let hint = if let Some(badge) = item.badge {
-        badge.into()
+        badge
     } else if item.action.is_none() {
-        "Unavailable".into()
+        "Tidak tersedia"
     } else if enter && active && cells >= 27 {
-        "Enter".into()
+        "Enter"
     } else {
-        item.shortcut()
+        shortcut = item.shortcut();
+        &shortcut
     };
     let edge = if active && !enter { Tone::Edge } else { tone };
     let mut r = vec![span(if active { "› " } else { "  " }.into(), edge)];
     r[0].action = Some((index, cells));
     if let Some(badge) = item.badge {
         let (symbol, color) = match badge {
-            "Current" | "Start here" | "Next" => ("●", Tone::Focus),
-            "Paused" | "Blocked" | "Repair" | "Choose" | "Planned" => ("◆", Tone::Warning),
-            "Passed" => ("✓", Tone::Accent),
-            "Skipped" => ("─", Tone::Border),
+            "Kini" | "Mulai" | "Berikutnya" => ("●", Tone::Focus),
+            "Dijeda" | "Terhambat" | "Perbaiki" | "Pilih" | "Rencana" => ("◆", Tone::Warning),
+            "Dilalui" => ("✓", Tone::Accent),
+            "Dilewati" => ("─", Tone::Border),
             _ => ("○", Tone::Quiet),
         };
         r.push(span(
@@ -150,22 +133,30 @@ fn action_row(item: &Item, index: usize, selected: usize, cells: usize, enter: b
             if active { edge } else { color },
         ));
     }
+    let label_width = display_width(&item.label);
+    let hint_width = display_width(hint);
+    let space = cells.saturating_sub(width(&r) + 1);
+    // A narrow row keeps the badge symbol or focus marker instead of losing its label.
+    let show_hint = !hint.is_empty() && hint_width + 1 + label_width.min(16) <= space;
     let label = clip(
         &item.label,
-        cells.saturating_sub(width(&r) + display_width(&hint) + 2),
+        space - if show_hint { hint_width + 1 } else { 0 },
     );
     r.push(span(label, tone));
-    pad(&mut r, cells.saturating_sub(display_width(&hint) + 1), tone);
-    r.push(span(
-        format!("{hint} "),
-        if active {
-            edge
-        } else if enter && item.action.is_some() {
-            Tone::HomeShortcut
-        } else {
-            Tone::Quiet
-        },
-    ));
+    if show_hint {
+        pad(&mut r, cells - hint_width - 1, tone);
+        r.push(span(
+            hint.into(),
+            if active {
+                edge
+            } else if enter && item.action.is_some() {
+                Tone::HomeShortcut
+            } else {
+                Tone::Quiet
+            },
+        ));
+    }
+    pad(&mut r, cells, tone);
     r
 }
 
@@ -193,130 +184,17 @@ fn center(mut lines: Vec<Row>, panel: usize, w: usize, h: usize) -> Vec<Row> {
 }
 
 fn home_stages(app: &App) -> impl Iterator<Item = (&'static str, bool)> {
-    use crate::workflow::tui::journey::Stage::*;
-    let stage = app.stage();
-    let stops = [
-        ("Idea", Decide),
-        ("Setup", Setup),
-        ("Plan", Plan),
-        ("Design", Audit),
-        ("Build", Build),
-        ("QA", Qa),
-        ("Review", Close),
-        ("Iterate", Iterate),
-    ];
+    let current = group(app.stage());
     let skip_design = app.state["sprint_id"].is_string()
         && app.state["surfaces"].as_array().is_some_and(Vec::is_empty);
-    let mut found = false;
-    stops.into_iter().filter_map(move |(name, end)| {
-        if end == Audit && skip_design {
-            return None;
-        }
-        let here = !found && stage <= end;
-        found |= here;
-        Some((name, here))
+    GROUPS.iter().filter_map(move |&(name, end)| {
+        (end != Stage::Audit || !skip_design).then_some((name, name == current))
     })
 }
 
-fn trail(app: &App, cells: usize) -> Row {
-    let mut line = Vec::new();
-    for (name, here) in home_stages(app) {
-        if !line.is_empty() {
-            line.push(span(" → ".into(), Tone::Border));
-        }
-        line.push(if here {
-            span(format!("[{name}]"), Tone::Focus)
-        } else {
-            span(name.into(), Tone::Quiet)
-        });
-    }
-    if width(&line) > cells {
-        return row("M  View the full workflow", cells, Tone::Accent);
-    }
-    line
-}
-
-fn warning(app: &App) -> bool {
-    app.state["blocked"] == true
-        || app.state["evidence_gaps"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-}
-
-fn home(app: &App, w: usize, h: usize, ascii: bool) -> Vec<Row> {
-    let page = app.current();
+fn home(app: &App, w: usize, h: usize) -> Vec<Row> {
     let cells = (w - 4).min(68);
-    let mut lines = Vec::new();
-    let roomy = h >= 18 && cells >= 48;
-    let art = roomy && !ascii && h >= 21;
-    if art {
-        for (i, text) in MARK.iter().enumerate() {
-            let mut line = row(text, cells, if i < 5 { Tone::Focus } else { Tone::Accent });
-            indent(&mut line, (cells - display_width(MARK[5])) / 2);
-            lines.push(line);
-        }
-    } else if h >= 8 {
-        lines.push(row("BINER CLI", cells, Tone::Focus));
-    }
-    if h >= 12 {
-        let mut line = trail(app, cells);
-        let offset = (cells - width(&line)) / 2;
-        indent(&mut line, offset);
-        lines.push(line);
-        if roomy {
-            lines.push(Vec::new());
-        }
-    }
-    let progress = progress(app);
-    let warning = warning(app);
-    if h >= 8 {
-        let mut context = row(&project(app), cells, Tone::Accent);
-        if !progress.is_empty() {
-            if width(&context) + display_width(&progress) + 3 <= cells {
-                context.push(span(
-                    format!("   {progress}"),
-                    if warning { Tone::Warning } else { Tone::Quiet },
-                ));
-            } else {
-                lines.push(context);
-                context = row(
-                    &progress,
-                    cells,
-                    if warning { Tone::Warning } else { Tone::Quiet },
-                );
-            }
-        }
-        lines.push(context);
-        if h >= 14 {
-            lines.push(Vec::new());
-        }
-    }
-    let reserve = if h >= 12 { 3 } else { 0 };
-    let available = h
-        .saturating_sub(lines.len() + reserve)
-        .max(1)
-        .min(page.items.len());
-    let start = viewport(page.selected, page.items.len(), available);
-    for (i, item) in page.items.iter().enumerate().skip(start).take(available) {
-        lines.push(action_row(item, i, page.selected, cells, true));
-    }
-    if reserve > 0 {
-        lines.push(Vec::new());
-        let item = &page.items[page.selected];
-        let help = wrap(&item.detail, cells);
-        for i in 0..2 {
-            lines.push(row(
-                help.get(i).map_or("", String::as_str),
-                cells,
-                if warning && page.selected == 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Quiet
-                },
-            ));
-        }
-    }
-    center(lines, cells, w, h)
+    center(home_panel(app, cells, h, true), cells, w, h)
 }
 
 pub(super) fn home_geometry(size: (u16, u16)) -> Option<(usize, usize, usize)> {
@@ -330,27 +208,18 @@ pub(super) fn home_geometry(size: (u16, u16)) -> Option<(usize, usize, usize)> {
     Some((rail, rail + 1 + (right - cells) / 2, cells))
 }
 
-fn sprint_label(id: &str) -> &str {
-    id.strip_prefix("sprint-")
-        .filter(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or(id)
-}
-
 fn sprint_rows(app: &App, rail: usize) -> Vec<Row> {
     let state = &app.state;
     let id = state["sprint_id"].as_str();
-    let heading = id.map_or_else(
-        || "SPRINT".into(),
-        |id| format!("SPRINT {}", sprint_label(id)),
-    );
+    let heading = id.map_or_else(|| "SPRINT".into(), |id| format!("SPRINT {id}"));
     let title = match id {
         Some(_) => app.sprint_title.as_deref(),
         None if state["action"] == "select sprint" || state["project_state"] == "conflict" => {
-            Some("Choose a sprint")
+            Some("Pilih sprint")
         }
-        None if state["project_state"] == "invalid" => Some("Check workspace"),
-        None if state["project_state"] == "completed" => Some("No open sprint"),
-        None => Some("No sprint yet"),
+        None if state["project_state"] == "invalid" => Some("Periksa berkas proyek"),
+        None if state["project_state"] == "completed" => Some("Tidak ada sprint terbuka"),
+        None => Some("Belum ada sprint"),
     };
     let cells = rail - 7;
     let mut rows = vec![row(
@@ -374,7 +243,7 @@ fn sprint_rows(app: &App, rail: usize) -> Vec<Row> {
 
 fn sidebar(app: &App, rail: usize, h: usize, ascii: bool) -> Vec<Row> {
     let art: &[&str] = if !ascii && rail >= 52 {
-        &MARK[..6]
+        &MARK
     } else if !ascii && rail >= 30 && COMPACT_MARK.iter().all(|s| display_width(s) + 6 <= rail) {
         &COMPACT_MARK
     } else {
@@ -393,7 +262,7 @@ fn sidebar(app: &App, rail: usize, h: usize, ascii: bool) -> Vec<Row> {
     lines.push(Vec::new());
     lines.extend(sprint_rows(app, rail));
     lines.push(Vec::new());
-    lines.push(row("    WORKFLOW", rail, Tone::SidebarQuiet));
+    lines.push(row("    ALUR", rail, Tone::SidebarQuiet));
     let stages: Vec<_> = home_stages(app).collect();
     if lines.len() + stages.len() < h {
         lines.push(Vec::new());
@@ -403,15 +272,14 @@ fn sidebar(app: &App, rail: usize, h: usize, ascii: bool) -> Vec<Row> {
         if spaced && i > 0 {
             lines.push(Vec::new());
         }
-        let (marker, label, number) = if here {
-            (" ◆ ", Tone::Stage, Tone::StageNumber)
+        let (marker, label) = if here {
+            (" ◆ ", Tone::Stage)
         } else {
-            ("   ", Tone::Sidebar, Tone::SidebarQuiet)
+            ("   ", Tone::SidebarQuiet)
         };
         let mut line = vec![
             span("   ".into(), Tone::Sidebar),
             span(marker.into(), label),
-            span(format!("{:02} ", i + 1), number),
             span(name.into(), label),
         ];
         pad(&mut line, rail - 3, label);
@@ -421,54 +289,112 @@ fn sidebar(app: &App, rail: usize, h: usize, ascii: bool) -> Vec<Row> {
 }
 
 fn workspace(app: &App, cells: usize, h: usize) -> Vec<Row> {
+    home_panel(app, cells, h, false)
+}
+
+fn home_panel(app: &App, cells: usize, h: usize, compact: bool) -> Vec<Row> {
     let page = app.current();
-    let warning = warning(app);
-    let legacy = app.state["project_state"] == "legacy" && !app.state["project_name"].is_string();
-    let (name, status) = if legacy {
-        ("Existing project".into(), "Not configured".into())
-    } else {
-        (project(app), progress(app))
+    let state = &app.state;
+    let blocked = state["blocked"] == true
+        || state["project_state"] == "blocked"
+        || state["blockers"]
+            .as_array()
+            .is_some_and(|values| !values.is_empty());
+    let missing = state["evidence_gaps"]
+        .as_array()
+        .is_some_and(|values| !values.is_empty());
+    let warning = match (blocked, missing) {
+        (true, true) if cells >= 32 => "Hambatan dan bukti kurang · Tab",
+        (true, true) => "Hambatan/bukti · Tab",
+        (true, false) => "Hambatan: lihat Tab",
+        (false, true) => "Bukti kurang · Tab",
+        _ => "",
     };
-    let mut lines = vec![row("WORKSPACE", cells, Tone::Accent)];
-    let mut title = row(&name, cells, Tone::Title);
-    let tone = if warning { Tone::Warning } else { Tone::Accent };
-    let status_width = display_width(&status);
-    if status_width > 0 && width(&title) + 2 + status_width <= cells {
-        pad(&mut title, cells - status_width, Tone::Normal);
-        title.push(span(status, tone));
-        lines.push(title);
-    } else {
-        lines.push(title);
-        if status_width > cells
-            && let Some((head, last)) = status.rsplit_once(" · ")
+    let mut lines = Vec::new();
+    let headings = h >= 12;
+    if headings {
+        lines.push(row("BERANDA", cells, Tone::Accent));
+    }
+    lines.push(row(&project(app, cells), cells, Tone::Title));
+    if !warning.is_empty() {
+        lines.push(row(warning, cells, Tone::Warning));
+        if !compact
+            && let Some(reason) = ["blockers", "evidence_gaps"]
+                .into_iter()
+                .filter_map(|key| state[key].as_array())
+                .flatten()
+                .find_map(|value| value.as_str().filter(|text| !text.is_empty()))
         {
-            lines.push(row(head, cells, tone));
-            lines.push(row(last, cells, tone));
-        } else if status_width > 0 {
-            lines.push(row(&status, cells, tone));
+            lines.push(row(&format!("Detail teknis: {reason}"), cells, Tone::Quiet));
         }
     }
-    let rule = || vec![span("─".repeat(cells), Tone::Divider)];
-    lines.push(rule());
-    let available = h.saturating_sub(lines.len() + 3);
-    let spaced = page.items.len() * 2 - 1 <= available;
+    if compact {
+        let current = group(app.stage());
+        let mut stage = format!("Tahap: {current}");
+        if let Some(id) = state["sprint_id"].as_str() {
+            if display_width(&stage) + display_width(id) + 3 > cells {
+                stage = current.into();
+            }
+            let space = cells.saturating_sub(display_width(&stage) + 3);
+            stage.push_str(" · ");
+            stage.push_str(&middle(id, space));
+        }
+        lines.push(row(&stage, cells, Tone::Focus));
+    }
+    let status = sprint_status(app);
+    if let Some(accepted) = accepted(app) {
+        if status.is_empty() {
+            lines.push(row(&accepted, cells, Tone::Accent));
+        } else if display_width(&status) + display_width(&accepted) + 3 <= cells {
+            lines.push(row(&format!("{status} · {accepted}"), cells, Tone::Accent));
+        } else if h > lines.len() + 2 {
+            lines.push(row(&status, cells, Tone::Quiet));
+            lines.push(row(&accepted, cells, Tone::Accent));
+        } else {
+            lines.push(row(&accepted, cells, Tone::Accent));
+        }
+    } else if !status.is_empty() {
+        lines.push(row(&status, cells, Tone::Accent));
+    }
+    if h > lines.len() + 1
+        && state["phase"] == "development"
+        && let (Some(id), Some(title)) = (state["task_id"].as_str(), state["task_title"].as_str())
+    {
+        lines.push(row(&format!("Tugas {id} · {title}"), cells, Tone::Quiet));
+    }
+    if page.items.is_empty() {
+        lines.truncate(h);
+        return lines;
+    }
+
+    lines.truncate(h.saturating_sub(1));
+    let room = h - lines.len();
+    let show_help = room >= page.items.len() + 3;
+    let show_headings = headings && room >= page.items.len() + 5;
+    let available = room - usize::from(show_headings) * 2 - usize::from(show_help) * 3;
     let start = viewport(page.selected, page.items.len(), available);
     for (i, item) in page.items.iter().enumerate().skip(start).take(available) {
-        if spaced && i > start {
-            lines.push(Vec::new());
+        if show_headings && i == 0 {
+            lines.push(row("LANGKAH BERIKUTNYA", cells, Tone::Accent));
+        } else if show_headings && i == 1 {
+            lines.push(row("Pilihan lain", cells, Tone::Quiet));
         }
         lines.push(action_row(item, i, page.selected, cells, true));
     }
-    lines.push(rule());
-    let selected = &page.items[page.selected];
-    let tone = if (warning && page.selected == 0) || selected.action.is_none() {
-        Tone::Warning
-    } else {
-        Tone::Quiet
-    };
-    let detail = wrap(&selected.detail, cells);
-    for i in 0..2 {
-        lines.push(row(detail.get(i).map_or("", String::as_str), cells, tone));
+    if show_help && let Some(selected) = page.items.get(page.selected) {
+        lines.push(vec![span("─".repeat(cells), Tone::Divider)]);
+        let help = wrap(&selected.detail, cells);
+        for i in 0..2 {
+            lines.push(row(
+                help.get(i).map_or("", String::as_str),
+                cells,
+                if selected.action.is_none() {
+                    Tone::Warning
+                } else {
+                    Tone::Quiet
+                },
+            ));
+        }
     }
     lines
 }
@@ -505,20 +431,21 @@ fn editor(value: &str, cursor: usize, cells: usize) -> String {
 
 fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
     let mut rows = Vec::new();
-    let help = wrap(&form.help, cells);
-    for line in help.iter().take(h.saturating_sub(2).min(3)) {
-        rows.push(row(line, cells, Tone::Quiet));
+    if !form.help.is_empty() {
+        let help = wrap(&form.help, cells);
+        for line in help.iter().take(h.saturating_sub(2).min(3)) {
+            rows.push(row(line, cells, Tone::Quiet));
+        }
     }
-    if h > rows.len() + 2 {
+    if !rows.is_empty() && h > rows.len() + 3 {
         rows.push(Vec::new());
     }
     let room = h.saturating_sub(rows.len());
-    let stacked = room >= 3
+    let stacked = room >= 2
         && (cells < 64
             || form.fields.len() * 3 <= room
             || matches!(form.target, FormTarget::Directory));
-    let stride = if stacked { 3 } else { 1 };
-    let count = (room / stride).max(1);
+    let count = if stacked { (room + 1) / 3 } else { room };
     let start = viewport(form.selected, form.fields.len(), count);
     let label_width = form
         .fields
@@ -529,15 +456,23 @@ fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
         .min(cells * 3 / 5);
     for (i, field) in form.fields.iter().enumerate().skip(start).take(count) {
         let active = form.selected == i;
+        let label_cells = if stacked {
+            cells
+        } else {
+            label_width.saturating_sub(1)
+        };
+        let suffix = if field.required { "" } else { " (opsional)" };
         let label = format!(
-            "{} {}{}",
+            "{} {}{suffix}",
             if active { '›' } else { ' ' },
-            field.label,
-            if field.required { "" } else { " (optional)" }
+            clip(
+                &field.label,
+                label_cells.saturating_sub(2 + display_width(suffix))
+            ),
         );
         let mut r = row(
             &label,
-            if stacked { cells } else { label_width - 1 },
+            label_cells,
             if active { Tone::Focus } else { Tone::Quiet },
         );
         if stacked {
@@ -550,10 +485,10 @@ fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
             editor(&field.value, form.cursor, space)
         } else if !field.choices.is_empty() {
             let v = match (field.value.as_str(), field.flag) {
-                ("", "--surface") => "None",
-                ("", _) if field.required => "Choose with Space",
-                ("", _) => "Default",
-                (value, _) => value,
+                ("", "--surface") => "Tanpa layar",
+                ("", _) if field.required => "Pilih dengan Spasi",
+                ("", _) => "Bawaan",
+                (value, flag) => choice_label(flag, value),
             };
             clip(&format!("‹ {v} ›"), space)
         } else {
@@ -567,7 +502,7 @@ fn fields(form: &Form, cells: usize, h: usize) -> Vec<Row> {
             pad(&mut r, cells, Tone::Selected);
         }
         rows.push(r);
-        if stacked {
+        if stacked && rows.len() < h {
             rows.push(Vec::new());
         }
     }
@@ -625,29 +560,35 @@ pub(in crate::workflow::tui) fn detail_limit(page: &Page, size: (u16, u16)) -> u
 }
 
 fn line_tone(text: &str) -> Tone {
-    if [
-        "Blocked",
-        "Blocker",
-        "Evidence gap",
-        "Missing",
-        "Conflict",
-        "Failed",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
+    if text.starts_with("Gagal:") {
+        Tone::Error
+    } else if ["Hambatan:", "Bukti kurang:", "Konflik:"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
     {
         Tone::Warning
-    } else if text.starts_with("Current ") || text.starts_with("Enter: ") {
+    } else if text.starts_with("Saat ini:") || text.starts_with("Enter:") {
         Tone::Focus
     } else {
         Tone::Normal
     }
 }
 
-fn workflow(app: &App, cells: usize) -> Vec<Row> {
-    let page = app.current();
-    let h = body_height(app.size.1);
-    let mut context = project(app);
+fn workflow_context(app: &App, page: &Page, cells: usize) -> String {
+    if matches!(
+        page.form.as_deref().map(|f| &f.target),
+        Some(FormTarget::Directory)
+    ) {
+        return format!(
+            "Folder saat ini: {}  ·  Akar proyek: {}",
+            path_label(&app.cwd, cells / 3),
+            path_label(&app.root, cells / 3),
+        );
+    }
+    if app.state["project_name"].is_null() {
+        return path_label(&app.cwd, cells);
+    }
+    let mut context = project(app, cells);
     let progress = if let Some(sprint) = page
         .json
         .as_ref()
@@ -656,55 +597,67 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
     {
         let tasks = sprint["tasks"].as_array().map_or(&[][..], Vec::as_slice);
         let done = tasks.iter().filter(|t| t["status"] == "verified").count();
-        let filled = (done * 10).checked_div(tasks.len()).unwrap_or_default();
-        let meter = format!("{}{}", "━".repeat(filled), "┄".repeat(10 - filled));
         context = app.state["project_name"]
             .as_str()
-            .unwrap_or("Project")
+            .unwrap_or("Proyek")
             .into();
-        format!(
-            "{} · {} · {}   {meter}  {done}/{} accepted",
-            sprint["platform"].as_str().unwrap_or_default(),
-            sprint["status"].as_str().unwrap_or_default(),
-            sprint["phase"].as_str().unwrap_or_default(),
-            tasks.len()
-        )
+        let label = |key: &str| display_label(sprint[key].as_str().unwrap_or_default());
+        let mut progress = format!(
+            "{} · {} · {}",
+            label("platform"),
+            label("status"),
+            label("phase"),
+        );
+        if !tasks.is_empty() {
+            let filled = done * 10 / tasks.len();
+            let meter = format!("{}{}", "━".repeat(filled), "┄".repeat(10 - filled));
+            progress.push_str(&format!(
+                "   {meter}  {done}/{} tugas diterima",
+                tasks.len()
+            ));
+        }
+        progress
     } else {
-        progress(app)
+        let mut status = sprint_status(app);
+        if let Some(count) = accepted(app) {
+            if !status.is_empty() {
+                status.push_str(" · ");
+            }
+            status.push_str(&count);
+        }
+        status
     };
     if !progress.is_empty() {
         context.push_str("  ·  ");
         context.push_str(&progress);
     }
-    if matches!(
-        page.form.as_deref().map(|f| &f.target),
-        Some(FormTarget::Directory)
-    ) {
-        context = format!(
-            "Current: {}  ·  Root: {}",
-            path_label(&app.cwd, cells / 3),
-            path_label(&app.root, cells / 3)
-        );
-    } else if app.state["project_name"].is_null() {
-        context = path_label(&app.cwd, cells);
-    }
-    let error = page.title.starts_with("Action failed") || page.title == "Unavailable";
+    context
+}
+
+fn workflow(app: &App, cells: usize) -> Vec<Row> {
+    let page = app.current();
+    let h = body_height(app.size.1);
     let unsaved = page
         .form
         .as_ref()
         .is_some_and(|f| f.edited && matches!(&f.target, FormTarget::Run(cmd) if cmd.mutation));
-    let suffix = if unsaved { "  ·  Unsaved" } else { "" };
-    let mut rows = vec![
-        row(
-            &format!("BINER  /  {}{suffix}", page.title),
-            cells,
-            if error { Tone::Error } else { Tone::Focus },
-        ),
-        row(&context, cells, Tone::Quiet),
-        vec![span("─".repeat(cells), Tone::Divider)],
-    ];
+    let suffix = if unsaved { "  ·  Belum disimpan" } else { "" };
+    let mut rows = vec![row(
+        &format!("BINER  /  {}{suffix}", page.title),
+        cells,
+        if page.failed {
+            Tone::Error
+        } else {
+            Tone::Focus
+        },
+    )];
+    let compact_form = page.form.is_some() && app.size.1 <= 12;
+    if !compact_form {
+        rows.push(row(&workflow_context(app, page, cells), cells, Tone::Quiet));
+        rows.push(vec![span("─".repeat(cells), Tone::Divider)]);
+    }
     if let Some(form) = &page.form {
-        rows.extend(fields(form, cells, h));
+        rows.extend(fields(form, cells, h + if compact_form { 2 } else { 0 }));
     } else if page.items.is_empty() || page.compact_details {
         let lines = details(page, cells);
         let start = page.scroll.min(lines.len().saturating_sub(h));
@@ -753,7 +706,7 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
         if preview > 0 {
             let item = &page.items[page.selected];
             rows.push(Vec::new());
-            let text = if error || (page.route.is_none() && page.json.is_some()) {
+            let text = if page.failed || (page.route.is_none() && page.json.is_some()) {
                 &page.body
             } else {
                 &item.detail
@@ -762,12 +715,10 @@ fn workflow(app: &App, cells: usize) -> Vec<Row> {
                 rows.push(row(
                     line,
                     cells,
-                    if item.action.is_none() || error {
-                        Tone::Warning
-                    } else if learn {
-                        line_tone(line)
-                    } else {
-                        Tone::Quiet
+                    match line_tone(line) {
+                        Tone::Normal if page.failed || item.action.is_none() => Tone::Warning,
+                        Tone::Normal if !learn => Tone::Quiet,
+                        tone => tone,
                     },
                 ));
             }
@@ -797,7 +748,7 @@ fn dialog(app: &App, overlay: &Overlay, w: usize, height: usize) -> Vec<Row> {
     match overlay {
         Overlay::Palette(p) => {
             rows.push(row(
-                &format!("All actions  /  {}", app.current().title),
+                &format!("Semua alat  /  {}", app.current().title),
                 cells,
                 Tone::Focus,
             ));
@@ -833,11 +784,10 @@ fn dialog(app: &App, overlay: &Overlay, w: usize, height: usize) -> Vec<Row> {
                     ));
                 }
             } else {
-                rows.push(row(
-                    "No matches. Edit your search or press Esc.",
-                    cells,
-                    Tone::Warning,
-                ));
+                let message = "Tidak ada hasil. Ubah pencarian atau tekan Esc.";
+                for line in wrap(message, cells).into_iter().take(h - rows.len()) {
+                    rows.push(row(&line, cells, Tone::Warning));
+                }
             }
             if h >= 7 {
                 rows.resize_with(count + 6, Vec::new);
@@ -845,34 +795,45 @@ fn dialog(app: &App, overlay: &Overlay, w: usize, height: usize) -> Vec<Row> {
         }
         Overlay::Help { body, scroll } | Overlay::Confirm { body, scroll, .. } => {
             let title = match overlay {
-                Overlay::Confirm { title, .. } => format!("Confirm  /  {title}"),
-                _ => format!("Help  /  {}", app.current().title),
+                Overlay::Confirm { title, .. } => format!("Konfirmasi  /  {title}"),
+                _ => format!("Bantuan  /  {}", app.current().title),
             };
             rows.push(row(&title, cells, Tone::Focus));
             rows.push(Vec::new());
             let lines = wrap(body, cells);
             let limit = lines.len().saturating_sub(h - 4);
             for line in lines.iter().skip((*scroll).min(limit)).take(h - 4) {
-                rows.push(row(line, cells, Tone::Normal));
+                rows.push(row(line, cells, line_tone(line)));
             }
             rows.push(Vec::new());
             if let Overlay::Confirm { apply, action, .. } = overlay {
                 let label = if matches!(action, Action::Switch { .. }) {
-                    "Switch"
+                    "Ganti folder"
                 } else {
-                    "Apply"
+                    "Terapkan"
                 };
                 let mut r = Vec::new();
-                for (active, text) in [(!*apply, "Cancel"), (*apply, label)] {
+                for (i, (active, text)) in [(!*apply, "Batal"), (*apply, label)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let gap = if i == 0 {
+                        ""
+                    } else if cells >= 26 {
+                        "   "
+                    } else {
+                        " "
+                    };
+                    let marker = if active { "› " } else { "" };
                     r.push(span(
-                        format!("{} {text} ", if active { '›' } else { ' ' }),
+                        format!("{gap}{marker}{text}"),
                         if active { Tone::Edge } else { Tone::Normal },
                     ));
                 }
                 rows.push(r);
             } else if limit > 0 {
                 rows.push(row(
-                    &format!("Line {} of {}", (*scroll).min(limit) + 1, lines.len()),
+                    &format!("Baris {} dari {}", (*scroll).min(limit) + 1, lines.len()),
                     cells,
                     Tone::Quiet,
                 ));
@@ -890,70 +851,83 @@ fn hints(app: &App) -> Vec<&'static str> {
     match &app.overlay {
         Some(Overlay::Palette(p)) => {
             if p.current().is_some_and(|i| i.action.is_some()) {
-                vec!["↑↓ Move", "Enter Select", "Esc Close"]
+                vec!["Enter Pilih", "↑↓ Pilih", "Esc Tutup"]
             } else {
-                vec!["Esc Close", "↑↓ Move", "Backspace Edit"]
+                vec!["Esc Tutup", "↑↓ Pilih", "Backspace Ubah"]
             }
         }
-        Some(Overlay::Help { .. }) => vec!["Esc Close", "↑↓ Scroll", "PgUp/Dn Page"],
+        Some(Overlay::Help { .. }) => vec!["Esc Tutup", "↑↓ Gulir", "PgUp/Dn Halaman"],
         Some(Overlay::Confirm { .. }) => {
-            vec!["←→ Choose", "Enter Select", "Esc Cancel", "↑↓ Scroll"]
+            vec!["←→ Pilih", "Enter Pilih", "Esc Batal", "↑↓ Gulir"]
         }
         None if page.form.is_some() => {
-            let f = page.form.as_ref().unwrap();
-            let submit = match &f.target {
-                FormTarget::Directory => "Enter Preview",
-                FormTarget::RulesFilter | FormTarget::ReferenceFilter => "Enter Filter",
-                FormTarget::Run(cmd) if cmd.mutation => "Enter Review",
-                _ => "Enter Submit",
+            let form = page.form.as_ref().unwrap();
+            if app.size.0 < 32 {
+                let mut keys = vec!["Enter"];
+                if !form.fields[form.selected].choices.is_empty() {
+                    keys.push("Spasi");
+                }
+                if form.fields.len() > 1 {
+                    keys.push("Tab");
+                }
+                keys.push("Esc Batal");
+                return keys;
+            }
+            let submit = match &form.target {
+                FormTarget::Directory => "Enter Pratinjau",
+                FormTarget::RulesFilter | FormTarget::ReferenceFilter => "Enter Saring",
+                FormTarget::Run(cmd) if cmd.mutation => "Enter Tinjau",
+                FormTarget::ConfirmExact { .. } => "Enter Tinjau",
+                _ => "Enter Kirim",
             };
-            let mut keys = vec![submit, "Esc Cancel"];
-            if !f.fields[f.selected].choices.is_empty() {
-                keys.push("Space Choose");
+            let mut keys = vec![submit];
+            if !form.fields[form.selected].choices.is_empty() {
+                keys.push("Spasi Pilih");
             }
-            if f.fields.len() > 1 {
-                keys.push("Tab Field");
+            if form.fields.len() > 1 {
+                keys.push("Tab Berikutnya");
             }
+            keys.push("Esc Batal");
             keys
         }
         None if page.compact_details || page.items.is_empty() => {
-            let mut keys = vec!["Esc Back", "↑↓ Scroll"];
+            let mut keys = Vec::new();
             if !page.items.is_empty() {
-                keys.push("Tab Actions");
+                keys.push("Tab Tindakan");
             }
+            keys.extend(["Esc Kembali", "↑↓ Gulir"]);
             if page.copy.is_some() {
-                keys.push("C Copy");
+                keys.push("C Salin");
             }
             if page.json.is_some() {
                 keys.push("J JSON");
             }
             if keys.len() < 5 {
-                keys.push("? Help");
+                keys.push("? Bantuan");
             }
             keys
         }
-        None if page.route == Some(Route::Home) => {
-            vec![
-                "↑↓ Move",
-                "Enter Open",
-                "L Learn",
-                "? Help",
-                "/ Search",
-                "Esc Exit",
-            ]
-        }
+        None if page.route == Some(Route::Home) => vec![
+            "Enter Buka",
+            "↑↓ Pilih",
+            "Tab Detail",
+            "/ Cari",
+            "L Panduan",
+            "M Peta",
+            "? Bantuan",
+            "Esc Keluar",
+        ],
         None => {
-            let mut keys = vec!["Esc Back", "↑↓ Move"];
+            let mut keys = Vec::new();
             if let Some(item) = page.items.get(page.selected) {
                 match &item.action {
-                    Some(Action::Run(c)) if c.mutation => keys.push("Enter Review"),
-                    Some(Action::Run(_)) => keys.push("Enter Run"),
-                    Some(_) => keys.push("Enter Open"),
+                    Some(Action::Run(c)) if c.mutation => keys.push("Enter Tinjau"),
+                    Some(Action::Run(_)) => keys.push("Enter Jalankan"),
+                    Some(_) => keys.push("Enter Buka"),
                     None => (),
                 }
             }
-            keys.push("Tab Details");
-            keys.push("? Help");
+            keys.extend(["Tab Detail", "↑↓ Pilih", "Esc Kembali", "? Bantuan"]);
             keys
         }
     }
@@ -979,11 +953,13 @@ fn plain(ch: char) -> char {
 }
 
 fn add_hints(footer: &mut Row, keys: &[&str], gap: &str, w: usize) {
-    for (i, key) in keys.iter().enumerate() {
-        let gap = if i == 0 { "" } else { gap };
+    let mut first = true;
+    for key in keys {
+        let gap = if first { "" } else { gap };
         if width(footer) + gap.len() + display_width(key) > w - 2 {
             continue;
         }
+        first = false;
         let (shortcut, label) = key.split_once(' ').unwrap_or((key, ""));
         footer.push(span(format!("{gap}{shortcut}"), Tone::Rail));
         if !label.is_empty() {
@@ -992,11 +968,17 @@ fn add_hints(footer: &mut Row, keys: &[&str], gap: &str, w: usize) {
     }
 }
 
-fn home_dock(app: &App, w: usize, message: bool) -> Vec<Row> {
+fn home_dock(app: &App, w: usize, show_info: bool) -> Vec<Row> {
     let mut dock = Vec::new();
     let mut footer = vec![span("  ".into(), Tone::Strip)];
-    add_hints(&mut footer, &hints(app), "  ", w);
-    if !message {
+    let keys = hints(app);
+    let gap = if keys.iter().map(|key| display_width(key) + 2).sum::<usize>() + 2 > w {
+        " "
+    } else {
+        "  "
+    };
+    add_hints(&mut footer, &keys, gap, w);
+    if show_info {
         let version = concat!("biner v", env!("CARGO_PKG_VERSION"), " · ");
         let space = w.saturating_sub(width(&footer) + 4 + display_width(version));
         let mut info = Vec::new();
@@ -1023,14 +1005,8 @@ fn home_dock(app: &App, w: usize, message: bool) -> Vec<Row> {
     dock
 }
 
-pub(super) struct Frame {
-    pub(super) rows: Vec<Row>,
-    pub(super) rain_height: Option<usize>,
-}
-
-pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Frame {
+pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Vec<Row> {
     let (w, h) = (usize::from(app.size.0), usize::from(app.size.1));
-    let mut rain_height = None;
     let page = app.current();
     let mut rows = if let Some((rail, home_left, home_cells)) = home_geometry(app.size) {
         let home =
@@ -1040,7 +1016,7 @@ pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Frame {
         } else {
             status.unwrap_or(&app.message)
         };
-        let dock = home_dock(app, w, !message.is_empty());
+        let dock = home_dock(app, w, message.is_empty());
         let body = h - dock.len();
         let panel = w - rail - 1;
         let cells = if home {
@@ -1063,8 +1039,6 @@ pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Frame {
             for line in wrap(message, cells).iter().take(2) {
                 messages.push(rail_row(Vec::new(), row(line, cells, tone), rail, left));
             }
-        } else if home && status.is_none() && !ascii {
-            rain_height = Some(body);
         }
         let available = body - messages.len();
         let (right, x, top) = if let Some(overlay) = &app.overlay {
@@ -1079,28 +1053,24 @@ pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Frame {
             (lines, left, top)
         };
         let mut right = right.into_iter();
-        let mut sidebar = sidebar(app, rail, h - 3, ascii).into_iter();
-        let start = (h - 2).saturating_sub(sidebar.len()) / 2;
+        let mut sidebar = sidebar(app, rail, available, ascii).into_iter();
+        let start = available.saturating_sub(sidebar.len()) / 2;
         let mut rows = Vec::with_capacity(h);
         for y in 0..available {
             let side = if y >= start { sidebar.next() } else { None };
             let content = if y >= top { right.next() } else { None };
-            let mut line = rail_row(
+            rows.push(rail_row(
                 side.unwrap_or_default(),
                 content.unwrap_or_default(),
                 rail,
                 x,
-            );
-            if rain_height.is_some() {
-                pad(&mut line, w, Tone::Normal);
-            }
-            rows.push(line);
+            ));
         }
         rows.extend(messages);
         rows.extend(dock);
         rows
     } else {
-        standard_frame(app, status, ascii)
+        standard_frame(app, status)
     };
     for s in rows.iter_mut().flatten() {
         if s.text
@@ -1115,79 +1085,52 @@ pub(super) fn frame(app: &App, status: Option<&str>, ascii: bool) -> Frame {
                 .collect();
         }
     }
-    Frame { rows, rain_height }
+    rows
 }
 
-fn standard_frame(app: &App, status: Option<&str>, ascii: bool) -> Vec<Row> {
+fn standard_frame(app: &App, status: Option<&str>) -> Vec<Row> {
     let (w, h) = (usize::from(app.size.0), usize::from(app.size.1));
     if w == 0 || h == 0 {
         return Vec::new();
     }
     if w < 24 || h < 8 {
-        let mut rows = vec![row("Esc Back  Resize terminal", w, Tone::Warning)];
+        let mut rows = vec![row("Perbesar terminal", w, Tone::Warning)];
         if h > 1 {
-            rows.push(row("Use at least 24 x 8", w, Tone::Quiet));
+            rows.push(row("Minimal 24 x 8", w, Tone::Quiet));
         }
         return rows;
     }
-    let available = h - 3;
+    let page = app.current();
+    let message = if app.overlay.is_some() {
+        ""
+    } else {
+        status.unwrap_or(&app.message)
+    };
+    let dock = home_dock(app, w, message.is_empty() && w >= 40 && h >= 12);
+    let mut messages = Vec::new();
+    if !message.is_empty() {
+        let tone = if status.is_some() {
+            Tone::Focus
+        } else {
+            Tone::Warning
+        };
+        for line in wrap(message, w - 4).iter().take(2) {
+            let mut r = row(line, w - 4, tone);
+            indent(&mut r, 2);
+            messages.push(r);
+        }
+    }
+    let available = h - dock.len() - messages.len();
     let mut rows = if let Some(overlay) = &app.overlay {
         dialog(app, overlay, w, available)
-    } else if app.current().route == Some(Route::Home) && !app.current().compact_details {
-        home(app, w, available, ascii)
+    } else if page.route == Some(Route::Home) && !page.compact_details {
+        home(app, w, available)
     } else {
         let cells = content_width(app.size);
         center(workflow(app, cells), cells, w, available)
     };
     rows.resize_with(available, Vec::new);
-    let message = status.unwrap_or(&app.message);
-    if !message.is_empty() && app.overlay.is_none() {
-        for line in wrap(message, w - 4).iter().take(2) {
-            let mut r = row(
-                line,
-                w - 4,
-                if status.is_some() {
-                    Tone::Focus
-                } else {
-                    Tone::Warning
-                },
-            );
-            indent(&mut r, 2);
-            rows.push(r);
-        }
-    }
-    rows.resize_with(h - 1, Vec::new);
-    let dock = || {
-        vec![
-            span("  ".into(), Tone::Strip),
-            span("▌ ".into(), Tone::Rail),
-        ]
-    };
-    if message.is_empty() && app.overlay.is_none() && w >= 40 && h >= 12 {
-        let mut info = dock();
-        let version = format!("biner v{}  ·  ", env!("CARGO_PKG_VERSION"));
-        let space = w.saturating_sub(7 + display_width(&version));
-        info.push(span(version, Tone::Hint));
-        info.push(span(path_label(&app.cwd, space), Tone::Rail));
-        pad(&mut info, w, Tone::Strip);
-        rows[h - 2] = info;
-    }
-    let mut footer = dock();
-    let keys = if w < 38 {
-        if app.overlay.is_some() || app.current().form.is_some() {
-            vec!["Esc Cancel", "Enter"]
-        } else if app.current().route == Some(Route::Home) && !app.current().compact_details {
-            vec!["L Learn", "Esc Exit", "Enter", "/ Find"]
-        } else if app.current().route == Some(Route::Learn) {
-            vec!["Esc Back", "Tab Read", "Enter Open"]
-        } else {
-            vec!["Esc Back", "? Help"]
-        }
-    } else {
-        hints(app)
-    };
-    add_hints(&mut footer, &keys, "   ", w);
-    pad(&mut footer, w, Tone::Strip);
-    rows.push(footer);
+    rows.extend(messages);
+    rows.extend(dock);
     rows
 }

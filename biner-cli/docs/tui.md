@@ -1,55 +1,56 @@
 # Interactive Biner workflow
 
-Run `biner` in a terminal, or use `biner tui --project /path/to/workspace` to choose an exact directory. Both stdin and stdout must be terminals. Bare non-interactive invocations retain the CLI help behavior; scripts should use explicit commands such as `biner next --project /path/to/workspace --json`.
+Run `biner` in a terminal or `biner tui --project /path/to/workspace` to choose an exact directory. Both stdin and stdout must be terminals. Bare non-interactive calls still print help. For automation, use explicit commands such as `biner next --project /path/to/workspace --json`.
 
-Home highlights where you are and selects the next safe action. Press **Enter** to open it. The explanation below the list follows your selection. **Tab** shows the exact folder, resolved root, recommendation and blockers. Biner does not search sibling folders or create a project on open.
+## Beranda
 
-- **M · Workflow map:** Follow an idea through setup, planning, design, development, QA, review, closure and the next iteration. Select any step to see what it requires. Enter opens the relevant tools, not a phase change. Visual steps are skipped for nonvisual sprints. Release planning is optional when closing locally.
-- **I · Sprints & iterations:** A sprint groups small tasks around one goal. With no project, choose setup first, preview project initialization and confirm the files you want to create. Return with **I** and press **A** to plan. Give the goal and first task, check the suggested ID and choose a target for a mixed project. Use Space to choose a visual surface if applicable. Review and apply to save a plan. Starting it is separate.
-- **Iterate:** Open a completed sprint, read its outcome and press **N**. Choose a new goal and tasks. The [follow-up plan](workspace.md#plan-a-follow-up) links back to the old spec without inheriting its checks. To change the next unfinished task instead, open its planned, active or paused sprint and choose **Revise task**. Replacing that brief clears its previous check.
+The 0.29.0 terminal interface is in Indonesian. **Beranda** shows the current project, recorded progress and one recommended action under **LANGKAH BERIKUTNYA**. Press **Enter** to open it. Moving the selection changes the explanation, not project state. **Tab** shows the working directory, resolved root, task, blockers, missing evidence and command details. Biner reads this workspace, not chat history or step numbers in a playbook. It does not search sibling folders or create files on open.
 
-Choose **All actions** or press `/` to search by label or command, such as `refs` or `sprint list`. This is a local filter, not a shell. Unavailable actions explain what is missing and cannot run. Esc closes search without moving focus. The reference and rule libraries keep `/` for their own filters; use Ctrl+K for All actions there.
+- **Empty folder:** choose **Cari atau uji ide** for research, or **Siapkan proyek** if you are ready to set up the folder. A recorded STOP points to project files, TEST to validation prompts and BUILD to setup. Recognized documents lead to an adoption preview. A recommendation never grants approval.
+- **Configured project:** choose **Rencanakan sprint pertama**. A sprint groups tasks around one goal. Give a goal and first task, check the suggested ID and choose a target for a mixed project. Select a visual surface only for design work. Review and save the plan. Starting it requires a separate confirmation.
+- **Work in progress:** open the suggested sprint to inspect its phase. If Biner asks you to **Pilih sprint**, compare the IDs before acting. Opening a sprint does not select a winner, start it or resume it. Check blockers or missing evidence first. For an interrupted change, review recovery under **Berkas proyek** when available.
+- **Completed work:** open a completed sprint, read its outcome and press **N** to plan a [follow-up](workspace.md#plan-a-follow-up). It links to the old spec without inheriting checks. Press **A** in the sprint list for an independent plan. To revise an unfinished task instead, open its planned, active or paused sprint. Replacing its brief clears its previous check.
 
 ## Learn
 
-In 0.26.0 or later, press **L** on Home or search for `learn`. **What should I do now?** explains the recommendation for this folder. Use **↑ / ↓** to pick another question and **Tab** to read the full example on a small screen. From the list, **Enter** opens the real tool without changing files or starting work. **Esc** returns to the question.
+Press **L** on Beranda for **Panduan** or search for `learn` or `panduan`. **Apa langkah saya sekarang?** opens the same destination as the recommendation. Pick another question with **↑ / ↓**. **Tab** shows the full example. Return to the list and press **Enter** to open the tool without changing files. **Esc** returns to the question.
 
-For a first exercise, choose **How do I test an idea?** Open **Known problem**, enter who you can reach, press **Tab** and describe the problem. Press **Enter** to preview the research prompt. You can back out without saving anything. In Discovery, **L** still opens the Prompt Library. Press **H** outside a form to get back to Home.
+Try **Bagaimana cara menguji ide?** Choose **Sudah tahu masalahnya**, enter who you can reach, press **Tab** and describe the problem. **Enter** previews a research prompt. Use **C** to copy it or **S** to save a new project-relative `.md` or `.txt` file. To print without the TUI, use `biner discover --mode no-idea --reach 'People I can interview this week'`. Copying does not validate an idea or approve work. On **Cari atau uji ide**, **L** opens **Pustaka prompt** instead of Panduan.
+
+**M** opens **Peta alur**. The map expands the sidebar's eight groups into the individual steps from **Cari masalah** through **Rencanakan lanjutan**. Each step shows its purpose, prerequisites and Enter destination. **Jika visual** means conditional before a sprint is selected. **Dilewati** marks design steps skipped by a nonvisual sprint. Release planning is optional for local closure. Opening a step never advances it.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓, Enter | Move and open the selected action. |
-| L | Open Learn from Home. In Discovery, open the Prompt Library. |
-| ? | Show the current shortcuts, full working directory and resolved root. |
-| / or Ctrl+K | Find an action. Library filters take precedence over `/`. |
-| ← / →, Enter | In a confirmation, choose Cancel (default) or Apply, then confirm. Scroll the target and proposed change with ↑ / ↓. |
-| Tab | Toggle full details and the action list; return to the list before applying a plan. In forms, move between fields. |
-| PgUp / PgDn | Scroll details, or move through a compact action list. |
-| Space | Cycle a choice in a form or toggle a selected optional rule. |
-| Esc / H / Ctrl+C | Cancel or go back / Home / exit. Esc on Home also exits. H is ordinary text inside a form. |
-| W / M | Enter a path, preview the folder and root, then explicitly switch this session only / open or close the read-only workflow map. |
-| I / N | Browse sprints and iterations / plan an iteration from a completed sprint. |
-| R / O / Q | Open Rules Library / OMP context / Visual Standards. |
-| A / E / S | Add an item, edit it or save a preset, when advertised. In a discovery prompt, S saves a printable file. |
-| D / P | Choose reference storage / preview selected images or a study, when advertised. |
-| C / J | Copy visible prompt or context / open the available JSON representation. |
-| Ctrl+R | Reload the current workspace and rebuild a navigable page. |
+| ↑ / ↓, Enter | Move and open the selected action. Click a menu row to open it or scroll with the wheel. |
+| Tab | Toggle full details and the action list. On a preview, use **Tab Tindakan** before selecting an operation. In a form, move to the next field. |
+| Space | Cycle a choice or toggle a selected optional rule. |
+| ← / →, Enter | Choose **Batal** (default) or **Terapkan** / **Ganti folder**, then confirm. Scroll the proposed change with ↑ / ↓. Confirmation requires the keyboard. |
+| PgUp / PgDn | Scroll details or move through a compact action list. |
+| / or Ctrl+K | Search **Semua alat** by label or command, such as `refs` or `sprint list`. The rule and reference libraries use / for their own filters; Ctrl+K still searches all actions. |
+| ? | Show local shortcuts, working directory and resolved root. |
+| Esc / H / Ctrl+C | Cancel or go back / return to Beranda / exit. Esc on the Beranda list exits. Forms and search treat shortcut letters as text. |
+| W | Preview a path and its root, then explicitly switch this session only. |
+| L / M / I | On Beranda, open **Panduan** / **Peta alur** / **Semua sprint**. |
+| R / O / Q | Open **Pustaka aturan** / **Konteks OMP** / **Standar visual**. |
+| A / E / S | Add an item, edit it or save a preset where offered. In a discovery prompt, S saves a printable file. |
+| D / P | Choose reference storage / preview selected images or a study where offered. |
+| C / J | Copy the available prompt or reading plan / inspect the original JSON. |
+| Ctrl+R | Reload the current workspace and refresh a navigable page. |
 
-In 0.28.0 or later, click a menu row or press Enter to open it. Scroll the wheel to move through a list or document. Confirm changes with the keyboard. Esc returns to the previous selection. Forms and search accept shortcut letters as text.
-
-At 80×24 or larger, the workflow stays on the left while you open menus, forms, details and dialogs. The marker follows recorded progress, not the cursor. Smaller windows use a centered menu. Explanations sit beside the list when the content area has at least 84 columns, otherwise below it.
-
-The sidebar shows the sprint selected by `biner next`, even when browsing history. `sprint-007` appears as **SPRINT 007**. Custom IDs keep their names rather than getting a number based on folder order. The title comes from `## Goal` in that sprint's `SPEC.md`, or the main heading of a migrated spec. If several sprints need a choice, use **I** to review them. An unconfigured folder has no current sprint. Use **Ctrl+R** to refresh after external changes.
-
-Biner paints a dark background in color terminals. On truecolor and 256-color terminals with Unicode, binary digits drift in the margins while Home is idle. Use `NO_COLOR=1` for static monochrome, or `TERM=dumb` for ASCII controls and a plain wordmark. Unavailable actions and failures are labeled in text. Older builds may use a shorter map and a different Home menu; use `biner next --json` and `biner sprint list` for recorded progress.
+Search is a local filter, not a shell. Unavailable actions explain why they cannot run. Esc closes search without moving focus. Canceling a confirmation keeps form input. A stale revision or branch change requires reopening the action against the latest workspace.
 
 ## Common journeys
 
-- **Empty folder:** open Discovery, select an entry point, and write who you can reach. Use C to copy the resulting prompt or S to save a new project-relative `.md` or `.txt` file. To print without the TUI, use `biner discover --mode no-idea --reach 'People I can interview this week'`. No paste or copy implies validation or grants permission to build.
-- **Adopt or initialize:** choose Start or adopt a project. Preview a HANDOFF import, select the owner decision and any conflict policy, then explicitly apply the displayed plan. For a legacy migration, preview the mapping and approve the displayed digest; the original files stay intact. For a new project, select a platform and name before initializing.
-- **Resume:** Open the recommended sprint to inspect the recorded phase. Choose an ID if there are multiple candidates. If paused, resume explicitly. Sprint actions use the observed revision. If another process or a branch switch changes the workspace, reopen the action with fresh state. Inspect interrupted changes under project files when recovery is available. The workflow map does not bypass gates.
-- **Verify:** enter the command that actually ran, its exit code, a project-relative evidence file, and the observed outcome. Biner records the check rather than executing the entered text. Accept is a separate action; navigation, preview and copying never advance a brief. Closing with an outcome never deploys, submits or uploads anything.
-- **Edit rules or prompts:** press E on an appropriate library page. `VISUAL` takes precedence over `EDITOR`; set it to an executable path, not a shell command line. Biner restores normal terminal input before opening the editor and reloads the workspace afterward. Rule edits use the CLI's validation. Use O and J to inspect the live rule decisions and resolved handoff context.
-- **Reference and study previews:** press P where shown to open the selected images or export the original before/after study and open its local files. If no viewer is available, inspect the reported local paths. Switching storage and viewing an image never uploads content. A practice review cannot satisfy release checks.
+- **Initialize or adopt:** choose **Siapkan proyek**. For a new project, preview initialization, choose a platform and optional name, then inspect the files. For existing documents, preview adoption or a HANDOFF import. Check the owner decision and conflict choices before applying. For a legacy migration, inspect the mapping and approval digest; the originals stay intact. After setup press **I** and **A** to plan.
+- **Start and implement:** review the planned sprint and confirm its start. Open the current task and choose **Mulai tugas**. Check **Konteks OMP** for authorization. C there copies the reading plan; C on a generated prompt copies the prompt. Neither starts OMP. You can also work and verify without OMP.
+- **Verify:** run the check outside Biner. Choose **Catat hasil pengujian** and enter the actual command, exit code, project-relative evidence file and observed outcome. Biner records the run; it does not execute the entered command. A failed check stays failed even when saved. Fix the problem, rerun the check and record fresh evidence. **Lulus saat dicatat** is not **Diterima**: review and accept a passing task separately. After all tasks are accepted, run and record sprint-wide QA, review the result and close locally with an outcome. Closing never deploys, submits or uploads anything.
+- **Edit rules or prompts:** press E where offered. `VISUAL` takes precedence over `EDITOR`; set it to an executable path, not a shell command line. Biner restores normal terminal input before opening the editor and reloads the workspace afterward. Rule edits use CLI validation. O and J show live rule decisions and handoff context.
+- **Reference and study previews:** press P where shown to open selected images or export and open a before/after study. If no viewer is available, inspect the reported local paths. Switching storage and viewing an image never upload content. A practice review cannot satisfy release checks.
+
+## Display and compatibility
+
+At 80×24 or larger, the sidebar stays visible across menus, forms, details and dialogs. The marker follows recorded progress, not the cursor. It shows the ID selected by `biner next`, even while browsing history, and the goal from `## Goal` in its `SPEC.md` or a migrated spec's main heading. No title is invented. Smaller windows show one column with the current group. List details appear alongside the list with at least 84 content columns. The minimum is 24×8.
+
+The display is static, with a dark background in color terminals. Use `NO_COLOR=1` for monochrome or `TERM=dumb` for ASCII controls and a plain wordmark. Earlier builds may show English labels or different recommendations. Learn first appeared in 0.26.0 and mouse navigation in 0.28.0. On older builds, check command help and use `biner next --json` and `biner sprint list` for recorded progress.

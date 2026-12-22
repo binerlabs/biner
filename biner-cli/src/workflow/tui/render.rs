@@ -15,7 +15,6 @@ use std::io::Write;
 use unicode_width::UnicodeWidthChar;
 
 mod layout;
-mod rain;
 use layout::frame;
 pub(super) use layout::{detail_limit, dialog_limit, split};
 
@@ -57,13 +56,6 @@ impl Theme {
         }
     }
 
-    fn rain_area(self, frame: &layout::Frame, size: (u16, u16)) -> Option<((u16, u16), usize)> {
-        frame
-            .rain_height
-            .filter(|_| matches!(self.depth, Depth::Rgb | Depth::Indexed))
-            .map(|height| (size, height))
-    }
-
     fn color(self, rgb: u32, indexed: u8, basic: Color) -> Color {
         match self.depth {
             Depth::Mono => Color::Reset,
@@ -103,11 +95,8 @@ impl Theme {
             Tone::SidebarQuiet => (quiet, sidebar),
             Tone::SidebarLogo => (lime, sidebar),
             Tone::SidebarShadow => (mint, sidebar),
-            Tone::Stage | Tone::StageNumber if matches!(self.depth, Depth::Ansi) => {
-                (Color::White, stage)
-            }
+            Tone::Stage if matches!(self.depth, Depth::Ansi) => (Color::White, stage),
             Tone::Stage => (lime, stage),
-            Tone::StageNumber => (mint, stage),
             Tone::HomeSelected => (self.color(0x192218, 232, Color::Black), lime),
             Tone::HomeShortcut => (cyan, canvas),
             Tone::Rail => (cyan, dock),
@@ -121,8 +110,6 @@ pub(super) struct Terminal {
     active: bool,
     theme: Theme,
     output: io::Stdout,
-    tick: u64,
-    rain_area: Option<((u16, u16), usize)>,
     rows: Vec<Row>,
 }
 
@@ -132,8 +119,6 @@ impl Terminal {
             active: false,
             theme: Theme::detect(),
             output: io::stdout(),
-            tick: 0,
-            rain_area: None,
             rows: Vec::new(),
         }
     }
@@ -152,7 +137,6 @@ impl Terminal {
     }
 
     fn leave(&mut self) -> io::Result<()> {
-        self.rain_area = None;
         if !self.active {
             return Ok(());
         }
@@ -182,10 +166,8 @@ impl Terminal {
     }
 
     pub(super) fn draw(&mut self, app: &App, overlay: Option<&str>) -> io::Result<()> {
-        let frame = frame(app, overlay, self.theme.ascii);
-        self.rain_area = self.theme.rain_area(&frame, app.size);
-        self.rows = frame.rows;
-        self.paint(app.size, None)
+        self.rows = frame(app, overlay, self.theme.ascii);
+        self.paint(app.size)
     }
 
     pub(super) fn hit(&self, column: u16, row: u16) -> Option<usize> {
@@ -201,26 +183,11 @@ impl Terminal {
         None
     }
 
-    fn paint(&self, size: (u16, u16), previous: Option<u64>) -> io::Result<()> {
-        let rain = self
-            .rain_area
-            .map(|(_, height)| rain::Rain::new(self.theme, size, height, previous, self.tick));
+    fn paint(&self, size: (u16, u16)) -> io::Result<()> {
         let mut out = self.output.lock();
         queue!(out, BeginSynchronizedUpdate)?;
-        let result = paint_frame(&mut out, &self.rows, size, self.theme, rain.as_ref());
+        let result = paint_frame(&mut out, &self.rows, size, self.theme);
         result.and(execute!(out, EndSynchronizedUpdate))
-    }
-
-    pub(super) fn tick(&mut self) -> io::Result<()> {
-        let Some((size, _)) = self.rain_area else {
-            return Ok(());
-        };
-        if !self.active {
-            return Ok(());
-        }
-        let previous = self.tick;
-        self.tick = previous.wrapping_add(1);
-        self.paint(size, Some(previous))
     }
 }
 
@@ -244,7 +211,6 @@ fn paint_frame(
     rows: &[Row],
     (w, h): (u16, u16),
     theme: Theme,
-    rain: Option<&rain::Rain>,
 ) -> io::Result<()> {
     if w == 0 || h == 0 {
         return Ok(());
@@ -266,42 +232,15 @@ fn paint_frame(
     let canvas = theme.colors(Tone::Normal).1;
     let mut current = (Color::Reset, Color::Reset);
     for y in 0..h {
-        if rain.is_some_and(|r| !r.changed(usize::from(y))) {
-            continue;
-        }
-        // Paint each dirty line in one pass, including the spaces behind expired trails.
-        // Never jump into an otherwise blank run to patch an isolated digit.
         queue!(out, MoveTo(0, y))?;
-        let mut digits = rain
-            .iter()
-            .flat_map(|r| r.digits(usize::from(y)))
-            .peekable();
         let mut x = 0;
         if let Some(row) = rows.get(usize::from(y)) {
             for span in row {
-                let colors = theme.colors(span.tone);
-                set_colors(out, &mut current, colors)?;
-                let end = x + display_width(&span.text);
-                let mut text = span.text.as_str();
-                while let Some(&(column, digit, fg)) = digits.peek()
-                    && column < end
-                {
-                    // Lanes are confined to ASCII padding, before any label in this span.
-                    let offset = column - x;
-                    debug_assert!(text.as_bytes()[..=offset].iter().all(|&b| b == b' '));
-                    out.write_all(&text.as_bytes()[..offset])?;
-                    set_colors(out, &mut current, (fg, colors.1))?;
-                    queue!(out, Print(digit))?;
-                    set_colors(out, &mut current, colors)?;
-                    text = &text[offset + 1..];
-                    x = column + 1;
-                    digits.next();
-                }
-                out.write_all(text.as_bytes())?;
-                x = end;
+                set_colors(out, &mut current, theme.colors(span.tone))?;
+                out.write_all(span.text.as_bytes())?;
+                x += display_width(&span.text);
             }
         }
-        debug_assert!(digits.next().is_none());
         let mut remaining = usize::from(w).saturating_sub(x);
         if remaining > 0 && current.1 != canvas {
             queue!(out, SetBackgroundColor(canvas))?;
@@ -332,7 +271,6 @@ enum Tone {
     SidebarLogo,
     SidebarShadow,
     Stage,
-    StageNumber,
     HomeSelected,
     HomeShortcut,
     Focus,

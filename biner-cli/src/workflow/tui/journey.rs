@@ -1,4 +1,4 @@
-use super::{Action, App, Item, Page, Route};
+use super::{Action, App, Item, Page, Route, choice_label};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Stage {
@@ -20,76 +20,96 @@ pub(super) enum Stage {
 
 use Stage::*;
 
+// Each endpoint is inclusive. The rail and map describe the same progression.
+pub(super) const GROUPS: &[(&str, Stage)] = &[
+    ("Ide", Decide),
+    ("Persiapan", Setup),
+    ("Rencana", Plan),
+    ("Desain", Audit),
+    ("Pengerjaan", Build),
+    ("Pengujian", Qa),
+    ("Peninjauan", Close),
+    ("Iterasi", Iterate),
+];
+
+pub(super) fn group(stage: Stage) -> &'static str {
+    GROUPS
+        .iter()
+        .find(|(_, end)| stage <= *end)
+        .expect("every stage belongs to a group")
+        .0
+}
+
 const STEPS: &[(Stage, &str, &str)] = &[
     (
         Discover,
-        "Discover a problem",
-        "Start with people you can reach. Explore a problem or test an existing idea with a research prompt.",
+        "Cari masalah",
+        "Cari masalah yang sering terjadi. Mulai dari orang yang bisa Anda hubungi dan uji dugaan dengan prompt riset.",
     ),
     (
         Decide,
-        "Decide what to build",
-        "Review the evidence. Record the owner's choice: stop, test again or build. A prompt is not approval.",
+        "Putuskan ide",
+        "Tinjau bukti, lalu catat keputusan pemilik: hentikan, uji lagi, atau lanjut ke persiapan. Prompt bukan persetujuan.",
     ),
     (
         Setup,
-        "Set up the project",
-        "Choose Web, iOS or Mixed. Preview project initialization or adopt existing documents before writing files.",
+        "Siapkan proyek",
+        "Pilih Web, iOS, atau Campuran. Tinjau inisialisasi atau adopsi dokumen sebelum menulis berkas.",
     ),
     (
         Plan,
-        "Plan a sprint",
-        "Choose one goal and split it into small tasks called briefs. Review the plan, then start the sprint separately.",
+        "Rencanakan sprint",
+        "Satu sprint berisi beberapa tugas untuk satu tujuan. Periksa rencana, lalu mulai sprint secara terpisah.",
     ),
     (
         References,
-        "Pin references",
-        "Choose real examples for each visual surface. Pin the versions you will use before moving to design.",
+        "Pilih referensi",
+        "Cari contoh nyata untuk setiap bagian visual. Tetapkan versi yang akan dipakai sebelum mendesain.",
     ),
     (
         Design,
-        "Design the direction",
-        "Review the proposed direction and sample. Record what you decided before prototyping.",
+        "Tentukan desain",
+        "Tinjau arah desain dan contohnya. Catat keputusan sebelum membuat prototipe.",
     ),
     (
         Prototype,
-        "Try the prototype",
-        "Walk through the main interaction. Record what worked and what needs to change.",
+        "Coba prototipe",
+        "Coba interaksi utama. Catat bagian yang sudah berfungsi dan yang perlu diperbaiki.",
     ),
     (
         Audit,
-        "Audit the design",
-        "Compare the result with the approved scope. A current, reviewed design handoff is required before development.",
+        "Periksa desain",
+        "Bandingkan hasil dengan cakupan yang disetujui. Pastikan serah terima desain terbaru sudah ditinjau sebelum pengerjaan.",
     ),
     (
         Build,
-        "Build & verify",
-        "Start one brief, do the work, then record the check and evidence. Accept it separately. Repeat for each brief.",
+        "Kerjakan tugas",
+        "Mulai satu tugas, kerjakan, lalu catat pengujian dan buktinya. Terima tugas secara terpisah. Ulangi untuk setiap tugas.",
     ),
     (
         Qa,
-        "Test the full sprint",
-        "Run the real regression checks. Record the command, exit code, evidence file and result. Only a pass reaches review.",
+        "Uji sprint",
+        "Jalankan uji regresi. Catat perintah, kode keluar, berkas bukti, dan hasilnya. Hanya hasil lulus yang bisa ditinjau.",
     ),
     (
         Review,
-        "Review the evidence",
-        "Review the result and any visual checks. Reopen QA if needed, close locally or move to release planning.",
+        "Tinjau hasil",
+        "Periksa hasil dan bukti visual jika ada. Ulangi pengujian bila perlu, tutup secara lokal, atau rencanakan rilis.",
     ),
     (
         Release,
-        "Plan a release",
-        "Review the delivery plan and obtain separate approval to publish. This map never uploads or deploys anything.",
+        "Rencanakan rilis",
+        "Periksa rencana rilis. Publikasi perlu persetujuan terpisah. Peta ini tidak mengunggah atau menerbitkan apa pun.",
     ),
     (
         Close,
-        "Close the sprint",
-        "After passing QA, record the outcome from review or release planning. Closing is not proof of publication.",
+        "Tutup sprint",
+        "Setelah pengujian lulus, catat hasil dari tahap peninjauan atau rilis. Sprint selesai bukan bukti publikasi.",
     ),
     (
         Iterate,
-        "Plan the next iteration",
-        "Choose a closed sprint, read its outcome and plan an improvement. The new sprint starts with fresh tasks and checks.",
+        "Rencanakan lanjutan",
+        "Baca hasil sprint yang selesai, lalu rencanakan perbaikan. Sprint lanjutan memerlukan tugas dan pengujian baru.",
     ),
 ];
 
@@ -98,19 +118,15 @@ impl App {
         let state = &self.state;
         match state["project_state"].as_str() {
             Some("invalid") => Setup,
+            _ if self.needs_sprint_choice() => Plan,
             Some("empty" | "legacy") => match state["decision"].as_str() {
                 Some("STOP" | "TEST") => Decide,
                 Some("BUILD") => Setup,
-                _ if state["project_state"] == "legacy"
-                    || state["task_kind"] == "setup"
-                    || state["invocation"] == "biner import --existing" =>
-                {
-                    Setup
-                }
+                _ if self.existing_documents() || state["task_kind"] == "setup" => Setup,
                 _ => Discover,
             },
             Some("completed") => Iterate,
-            Some("planned" | "configured" | "conflict") => Plan,
+            Some("planned" | "configured") => Plan,
             _ => match state["phase"].as_str() {
                 Some("references") => References,
                 Some("design") => Design,
@@ -132,43 +148,43 @@ impl App {
         };
         let tip = match route {
             Route::Discovery => {
-                "Choose No idea yet if you know who to talk to, or Existing idea if you already have a solution in mind."
+                "Pilih Belum punya ide jika Anda baru tahu siapa yang bisa dihubungi. Di sini L membuka Pustaka prompt, bukan Panduan seperti di Beranda."
             }
             Route::Setup => {
-                "For a new project, preview initialization. If you already have project documents, preview adoption instead."
+                "Pilih Pratinjau inisialisasi proyek untuk proyek baru atau Pratinjau adopsi dokumen bila sudah punya dokumen."
             }
             Route::Sprints if self.state["project_state"] == "configured" => {
-                "Press A to plan your first sprint. Saving the plan does not start it."
+                "Tekan A. Contoh tujuan: cegah pesanan ganda. Menyimpan rencana tidak memulai sprint."
             }
             Route::Sprints if self.state["project_state"] == "completed" => {
-                "Open a completed sprint, read its outcome and press N to plan a follow-up."
+                "Buka sprint yang selesai, baca hasilnya, lalu tekan N untuk merencanakan perbaikan."
             }
             Route::Sprints => {
-                "Check the sprint ID and status before choosing one. Opening it does not start or resume work."
+                "Bandingkan ID dan status sprint, lalu buka salah satunya. Membuka sprint tidak memulai atau melanjutkan pekerjaan."
             }
             Route::Sprint(_) => {
-                "Press Tab in the sprint to read the goal, current phase and any missing evidence before acting."
+                "Tekan Tab untuk memeriksa tujuan dan bukti yang kurang, misalnya berkas hasil pengujian."
             }
             Route::Files => {
-                "Check the folder and inspect the files. Press Ctrl+R after fixing a problem to refresh the recommendation."
+                "Periksa folder dan berkas seperti biner.toml. Setelah memperbaiki masalah, tekan Ctrl+R untuk memuat ulang."
             }
             Route::Prompts => {
-                "Choose a research prompt to test the idea. The decision to build is still separate."
+                "Pilih prompt validasi untuk menguji ide, misalnya lewat wawancara dengan pemilik toko. Keputusan membangun tetap terpisah."
             }
-            _ => "Press Tab to read the details before choosing an action.",
+            _ => "Tekan Tab untuk membaca detail sebelum memilih tindakan.",
         };
         let mut topics = vec![
             Item::new(
-                "What should I do now?",
+                "Apa langkah saya sekarang?",
                 format!(
-                    "Enter: {}\n{}\n\n{tip}\n\nBiner tracks your project from an idea to tested work. It reads this folder to suggest your next step. Use the arrow keys to explore other questions.",
+                    "Enter: {}\n{}\n\n{tip}\n\nRekomendasi mengikuti kondisi proyek di folder ini. Gunakan ↑↓ untuk memilih pertanyaan lain.",
                     lead.label, lead.detail
                 ),
                 Action::Open(route.clone()),
             ),
             Item::new(
-                "How do I test an idea?",
-                "Enter: Discovery\n\nChoose Known problem. In the first field, describe who you can reach, for example: five shop owners I know.\n\nPress Tab and describe the problem: importing the same order twice. Press Enter to preview a research prompt.\n\nPress C to copy it, then paste it into OMP. You still need to talk to those people.",
+                "Bagaimana cara menguji ide?",
+                "Enter: Cari atau uji ide\n\nPilih Sudah tahu masalahnya. Contoh: lima pemilik toko yang saya kenal. Tekan Tab dan tulis masalahnya: pesanan yang sama diimpor dua kali.\n\nTekan Enter untuk meninjau prompt, lalu C untuk menyalinnya ke OMP. L di halaman ide membuka Pustaka prompt. Anda tetap perlu mewawancarai mereka.",
                 Action::Open(Route::Discovery),
             ),
         ];
@@ -177,30 +193,14 @@ impl App {
             Some("empty" | "legacy")
         ) && !matches!(self.state["decision"].as_str(), Some("STOP" | "TEST"))
         {
-            topics.push(Item::new(
-                "How do I set up this folder?",
-                "Enter: Project setup\n\nNew project: choose Preview project initialization. Use Space to choose a platform, Tab to name the project and Enter to see the file plan.\n\nExisting documents: choose Preview adoption of existing documents. Check the target and conflicts. Only apply a plan you want to keep.",
-                Action::Open(Route::Setup),
-            ));
+            topics.push(Item::new("Bagaimana cara menyiapkan folder ini?", "Enter: Siapkan proyek\n\nUntuk proyek baru, pilih Pratinjau inisialisasi proyek. Tekan Spasi untuk memilih platform, misalnya Web, Tab untuk mengisi nama, lalu Enter untuk meninjau berkas.\n\nSudah punya dokumen? Pilih Pratinjau adopsi dokumen. Periksa tujuan dan konflik sebelum menerapkan.", Action::Open(Route::Setup)));
         }
         topics.extend([
-            Item::new(
-                "How do I plan a sprint?",
-                "Enter: Sprints & iterations\n\nA sprint is one goal split into tasks. Resolve any blockers first. If setup is needed, return with I after the project is ready.\n\nWhen Plan a new sprint is available, press A. Try Goal: Prevent duplicate orders. Press Tab. First task: Reject an order ID that already exists.\n\nEnter reviews the plan. Esc cancels. Saving a plan does not start it.",
-                Action::Open(Route::Sprints),
-            ),
-            Item::new(
-                "What do I give OMP?",
-                "Enter: OMP context\n\nA brief describes one task. OMP is the coding agent that can work on it. Check the reading order and whether implementation is authorized.\n\nFor an authorized brief, preview the implementation prompt. Press C on the result and paste it into OMP. Copying does not start the agent.",
-                Action::Open(Route::Omp),
-            ),
-            Item::new(
-                "How do I finish the work?",
-                "Enter: Workflow map\n\nFind Build & verify. In development, open the current brief and start it before working. Run the check outside Biner. For example, import the same order twice and check that only one was saved.\n\nRecord the real command, exit code, evidence file and outcome. Accept passing work separately. After all tasks, run QA for the whole sprint and review the result. Closing does not publish.",
-                Action::Open(Route::Map),
-            ),
+            Item::new("Bagaimana cara merencanakan sprint?", "Enter: Semua sprint\n\nSatu sprint berisi beberapa tugas untuk satu tujuan. Selesaikan hambatan dahulu. Setelah proyek siap, tekan I lalu A untuk membuat rencana.\n\nContoh tujuan: cegah pesanan ganda. Tekan Tab. Tugas pertama: tolak ID pesanan yang sudah ada. Enter untuk meninjau, Esc untuk membatalkan. Menyimpan rencana tidak memulai sprint.", Action::Open(Route::Sprints)),
+            Item::new("Apa yang saya berikan kepada OMP?", "Enter: Konteks OMP\n\nPeriksa urutan baca dan izin pengerjaan. Misalnya, untuk tugas menolak ID ganda, tinjau instruksi untuk OMP setelah tugas diizinkan.\n\nC di halaman konteks menyalin urutan baca. C pada hasil prompt menyalin instruksinya. Tempelkan sendiri ke OMP. Menyalin tidak menjalankan OMP.", Action::Open(Route::Omp)),
+            Item::new("Bagaimana cara menyelesaikan pekerjaan?", "Enter: Peta alur\n\nPilih Kerjakan tugas. Mulai tugas sebelum bekerja. Jalankan pengujian di luar Biner, misalnya impor pesanan dua kali dan pastikan hanya satu yang tersimpan.\n\nCatat perintah, kode keluar, berkas bukti, dan hasilnya. Terima tugas yang lulus secara terpisah. Setelah semua tugas diterima, uji seluruh sprint dan tinjau hasilnya. Menutup sprint tidak menerbitkan produk.", Action::Open(Route::Map)),
         ]);
-        Page::new("Learn · Choose a question", "", topics)
+        Page::new("Panduan · Pilih pertanyaan", "", topics)
     }
 
     pub(super) fn map(&self) -> Page {
@@ -215,58 +215,63 @@ impl App {
             let badge = if stage == current {
                 selected = items.len();
                 match state["project_state"].as_str() {
-                    Some("conflict") => "Choose",
-                    Some("invalid") => "Repair",
-                    _ if state["blocked"] == true => "Blocked",
-                    Some("paused") => "Paused",
-                    Some("planned") if id.is_some() => "Planned",
-                    Some("completed") => "Next",
-                    Some("active") => "Current",
-                    _ => "Start here",
+                    Some("invalid") => "Perbaiki",
+                    _ if self.needs_sprint_choice() => "Pilih",
+                    Some("blocked") => "Terhambat",
+                    _ if state["blocked"] == true => "Terhambat",
+                    Some("paused") => "Dijeda",
+                    Some("planned") => "Rencana",
+                    Some("completed") => "Berikutnya",
+                    Some("active") => "Kini",
+                    _ => "Mulai",
                 }
             } else if visual_step && !visual {
-                if id.is_some() {
-                    "Skipped"
+                if id.is_some() && state["surfaces"].is_array() {
+                    "Dilewati"
                 } else {
-                    "Visual only"
+                    "Jika visual"
                 }
             } else if stage == Release && current != Close {
-                "Optional"
+                "Opsional"
             } else if id.is_some() && stage >= Plan && stage < current {
-                "Passed"
+                "Dilalui"
             } else {
                 ""
             };
             let (route, destination) = match stage {
-                Discover | Decide => (Route::Discovery, "Discovery"),
-                Setup if state["project_state"] == "invalid" => (Route::Files, "Project files"),
-                Setup => (Route::Setup, "Project setup"),
-                Plan | Iterate => (Route::Sprints, "Sprints & iterations"),
-                References => (Route::References(Vec::new()), "Reference Library"),
-                Design | Prototype | Audit if visual => (Route::Design, "Design handoff"),
-                Design | Prototype | Audit => (Route::Standards, "Visual Standards"),
+                Discover | Decide => (Route::Discovery, "Cari atau uji ide"),
+                Setup if state["project_state"] == "invalid" => (Route::Files, "Berkas proyek"),
+                Setup => (Route::Setup, "Siapkan proyek"),
+                Plan | Iterate => (Route::Sprints, "Semua sprint"),
+                References => (Route::References(Vec::new()), "Pustaka referensi"),
+                Design | Prototype | Audit if visual => (Route::Design, "Serah terima desain"),
+                Design | Prototype | Audit => (Route::Standards, "Standar visual"),
                 _ => match id {
-                    Some(id) => (Route::Sprint(id.into()), "Sprint actions"),
-                    None => (Route::Sprints, "Sprints & iterations"),
+                    Some(id) => (Route::Sprint(id.into()), "Tindakan sprint"),
+                    None => (Route::Sprints, "Semua sprint"),
                 },
             };
             let mut item = Item::new(
                 title,
-                format!("{description}\n\nEnter opens {destination}."),
+                format!(
+                    "Tahap: {}\n{description}\n\nEnter: {destination}",
+                    group(stage)
+                ),
                 Action::Open(route),
             );
             item.badge = Some(badge);
             items.push(item);
         }
-        let mut body = format!(
-            "Current recommendation\n{}\n{}",
-            self.pages[0].items[0].label, self.pages[0].items[0].detail
-        );
+        let lead = &self.pages[0].items[0];
+        let mut body = format!("Saat ini: {}\n{}", lead.label, lead.detail);
         if let Some(decision) = state["decision"].as_str() {
-            body.push_str(&format!("\nOwner decision: {decision}"));
+            body.push_str(&format!(
+                "\nKeputusan pemilik: {}",
+                choice_label("--decision", decision)
+            ));
         }
-        body.push_str("\n\nOnly visual sprints need references through audit. Opening a step does not advance it.");
-        let mut page = Page::new("Workflow map", body, items);
+        body.push_str("\n\nAlur ini mengikuti sprint, bukan nomor langkah di indiehacker.md.\nTahap desain hanya untuk sprint visual. Membuka tahap tidak memajukan sprint.");
+        let mut page = Page::new("Peta alur", body, items);
         page.selected = selected;
         page
     }

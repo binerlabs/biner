@@ -30,7 +30,7 @@ fn empty() -> App {
 }
 
 fn screen(app: &App, ascii: bool) -> String {
-    let rows = frame(app, None, ascii).rows;
+    let rows = frame(app, None, ascii);
     assert!(rows.len() <= usize::from(app.size.1));
     let mut text = String::new();
     for row in rows {
@@ -61,11 +61,11 @@ fn type_text(app: &mut App, text: &str) {
 fn welcome_has_one_focus_and_adapts_to_terminal_cells() {
     let mut app = empty();
     let text = screen(&app, false);
-    assert!(text.contains("◆ 01 Idea") && text.contains("08 Iterate"));
-    assert!(text.contains("Workflow map") && text.contains("Sprints & iterations"));
+    assert!(text.contains("◆ Ide") && text.contains("Iterasi"));
+    assert!(text.contains("BERANDA") && text.contains("LANGKAH BERIKUTNYA"));
     assert_eq!(text.matches(env!("CARGO_PKG_VERSION")).count(), 1);
     assert!(text.contains('█'));
-    assert!(!text.contains("Resume sprint") && !text.contains("No platform"));
+    assert!(!text.contains("Lanjutkan sprint") && !text.contains("Semua sprint"));
     for (w, h) in [
         (180, 50),
         (144, 24),
@@ -75,20 +75,24 @@ fn welcome_has_one_focus_and_adapts_to_terminal_cells() {
         (79, 24),
         (80, 23),
         (60, 18),
+        (42, 16),
         (24, 8),
         (120, 36),
     ] {
         app.input(Event::Resize(w, h));
         let view = screen(&app, false);
-        assert!(view.contains("› Start disc"));
+        assert!(view.contains("› Cari atau uji"), "{view}");
         assert_eq!(view.matches('›').count(), 1);
-        assert!(view.contains("L Learn"));
+        assert!(view.contains("Enter"));
         if w >= 60 {
-            assert!(view.contains("Explore an idea") && view.contains("? Help"));
+            assert!(
+                view.contains("Pilih masalah") && view.contains("Tab Detail"),
+                "{view}"
+            );
         }
         if w >= 80 && h >= 24 {
-            assert!(view.contains("Workflow map") && view.contains("Sprints & iterations"));
-            assert!(view.contains("Learn · New to Biner?") && view.contains("WORKSPACE"));
+            assert!(view.contains("Semua alat") && view.contains("Pilihan lain"));
+            assert!(view.contains("L Panduan") && view.contains("ALUR"));
             assert_eq!(view.matches('◆').count(), 1);
             assert_eq!(view.matches(env!("CARGO_PKG_VERSION")).count(), 1);
             assert!(view.contains(match w {
@@ -97,20 +101,25 @@ fn welcome_has_one_focus_and_adapts_to_terminal_cells() {
                 _ => "BINER CLI",
             }));
             let dock = view.lines().last().unwrap();
-            assert!(dock.contains("L Learn") && dock.contains("Esc Exit"));
+            assert!(
+                view.contains("M Peta") && view.contains("Esc Keluar"),
+                "{view}"
+            );
             assert_eq!(display_width(dock), usize::from(w));
-            assert_eq!(dock.contains("biner v"), w >= 100);
-        } else if w >= 79 {
-            assert!(view.contains("[Idea]") && !view.contains("WORKFLOW"));
+        } else if w >= 42 {
+            assert!(
+                view.contains("Tahap: Ide") && !view.contains("ALUR"),
+                "{view}"
+            );
         }
     }
     press(&mut app, KeyCode::Down);
     let text = screen(&app, false);
-    assert!(text.contains("› Start or adopt") && text.contains("Preview setup"));
-    assert!(text.find("Start discovery") < text.find("› Start or adopt"));
+    assert!(text.contains("› Siapkan proyek") && text.contains("Tinjau berkas"));
+    assert!(text.find("Cari atau uji ide") < text.find("› Siapkan proyek"));
     press(&mut app, KeyCode::Tab);
     let details = screen(&app, false);
-    assert!(details.contains("Resolved root: /workspace/東京"));
+    assert!(details.contains("Akar proyek: /workspace/東京"));
     assert!(matches!(press(&mut app, KeyCode::Enter), Input::Redraw));
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
@@ -122,12 +131,12 @@ fn welcome_has_one_focus_and_adapts_to_terminal_cells() {
         if w == 0 || h == 0 {
             assert!(text.is_empty());
         } else {
-            assert!(text.contains("Esc"));
+            assert!(text.contains("Perbesar"), "{text}");
         }
         assert!(matches!(press(&mut app, KeyCode::Enter), Input::Stay));
     }
     app.input(Event::Resize(80, 24));
-    assert!(screen(&app, false).contains("› Start or adopt"));
+    assert!(screen(&app, false).contains("› Siapkan proyek"));
 }
 
 #[test]
@@ -137,16 +146,21 @@ fn rail_tracks_the_project_while_the_cursor_and_preview_move() {
     for (w, h, rail, menu) in [(80, 24, 24, 47), (120, 36, 36, 75), (180, 50, 54, 76)] {
         app.input(Event::Resize(w, h));
         let view = screen(&app, false);
-        assert!(view.contains("◆ 02 Setup") && view.contains("› Review existing project"));
-        assert!(view.contains("Preview setup or adoption") && view.contains("終点"));
-        let title = view
-            .lines()
-            .find(|s| s.contains("Existing project"))
-            .unwrap();
-        assert!(title.trim_end().ends_with("Not configured"));
+        assert!(
+            view.contains("◆ Persiapan") && view.contains("› Tinjau proyek yang ada"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Tinjau berkas") && view.contains("終点"),
+            "{view}"
+        );
+        assert!(view.contains("Belum disiapkan"));
         let frame = frame(&app, None, false);
-        let body = frame.rain_height.unwrap();
-        for line in &frame.rows[..body] {
+        let body = frame
+            .iter()
+            .position(|line| line.iter().any(|s| s.tone == Tone::Strip))
+            .unwrap();
+        for line in &frame[..body] {
             let divider = line.iter().position(|s| s.text == "│").unwrap();
             let panel = &line[..divider];
             assert_eq!(
@@ -160,12 +174,10 @@ fn rail_tracks_the_project_while_the_cursor_and_preview_move() {
                     | Tone::SidebarLogo
                     | Tone::SidebarShadow
                     | Tone::Stage
-                    | Tone::StageNumber
             )));
         }
         let cells = |tone| {
             frame
-                .rows
                 .iter()
                 .flatten()
                 .filter(|s| s.tone == tone)
@@ -173,8 +185,8 @@ fn rail_tracks_the_project_while_the_cursor_and_preview_move() {
                 .sum::<usize>()
         };
         assert_eq!(cells(Tone::HomeSelected), menu);
-        assert_eq!(cells(Tone::Stage) + cells(Tone::StageNumber), rail - 6);
-        for line in &frame.rows[body..] {
+        assert_eq!(cells(Tone::Stage), rail - 6);
+        for line in &frame[body..] {
             assert!(
                 line.iter()
                     .all(|s| matches!(s.tone, Tone::Strip | Tone::Rail | Tone::Hint))
@@ -189,15 +201,15 @@ fn rail_tracks_the_project_while_the_cursor_and_preview_move() {
     for (w, h) in [(180, 50), (60, 18), (80, 24)] {
         app.input(Event::Resize(w, h));
         let text = screen(&app, false);
-        assert!(text.contains("› Start discovery") && text.contains("Explore an idea"));
+        assert!(text.contains("› Cari atau uji ide") && text.contains("Pilih masalah"));
         assert!(text.contains(if w >= 80 {
-            "◆ 02 Setup"
+            "◆ Persiapan"
         } else {
-            "M  View the full workflow"
+            "Tahap: Persiapan"
         }));
     }
     let text = screen(&app, true);
-    assert!(text.contains("* 02 Setup") && text.contains("> Start discovery"));
+    assert!(text.contains("* Persiapan") && text.contains("> Cari atau uji ide"));
 }
 
 #[test]
@@ -209,20 +221,28 @@ fn rail_keeps_messages_above_shortcuts_and_preserves_identity_and_warnings() {
     app.size = (80, 24);
     app.message = "First warning\nSecond warning".into();
     let text = screen(&app, false);
-    assert!(text.contains("東京 · Lab · web") && text.contains("Sprint mobile · QA"));
-    assert!(text.contains("Evidence missing") && text.contains("Missing QA log"));
-    assert!(!text.contains("biner v"));
+    assert!(
+        text.contains("東京 · Lab · Web")
+            && text.contains("SPRINT mobile")
+            && text.contains("Pengujian"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Bukti kurang") && text.contains("Missing QA log"),
+        "{text}"
+    );
+    assert_eq!(text.matches("mobile").count(), 1);
     let mut bottom = text.lines().rev();
-    assert!(bottom.next().unwrap().contains("L Learn"));
+    assert!(bottom.next().unwrap().contains("L Panduan"));
     assert!(bottom.next().unwrap().ends_with("Second warning"));
     assert!(bottom.next().unwrap().ends_with("First warning"));
-    for status in ["Loading…", "Working…"] {
+    for status in ["Memuat…", "Memproses…"] {
         let frame = frame(&app, Some(status), false);
-        let mut spans = frame.rows.iter().flatten();
+        let mut spans = frame.iter().flatten();
         assert!(
             spans
                 .clone()
-                .any(|s| s.text.contains("Evidence missing") && s.tone == Tone::Warning)
+                .any(|s| s.text.contains("Bukti kurang") && s.tone == Tone::Warning)
         );
         assert!(
             spans
@@ -245,7 +265,7 @@ fn paint_covers_missing_rows_and_restores_the_workspace_after_selection() {
         depth: Depth::Mono,
         ascii: false,
     };
-    paint_frame(&mut out, &rows, (5, 4), mono, None).unwrap();
+    paint_frame(&mut out, &rows, (5, 4), mono).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert_eq!(text, "\x1b[1;1H\x1b[2J\x1b[2;1H東e\u{301}\x1b[3;1HA");
     for size in [(0, 4), (4, 0)] {
@@ -258,7 +278,6 @@ fn paint_covers_missing_rows_and_restores_the_workspace_after_selection() {
                 depth: Depth::Rgb,
                 ascii: false,
             },
-            None,
         )
         .unwrap();
         assert!(out.is_empty());
@@ -284,142 +303,13 @@ fn paint_covers_missing_rows_and_restores_the_workspace_after_selection() {
             ascii: false,
         };
         let mut out = Vec::new();
-        paint_frame(&mut out, &rows, (5, 4), theme, None).unwrap();
+        paint_frame(&mut out, &rows, (5, 4), theme).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with(&format!("\x1b[1;1H\x1b[{canvas}m     \x1b[2;1H")));
         assert!(text.contains(&format!("\x1b[{lime}m東e\u{301}\x1b[{canvas}m  \x1b[3;1H")));
         assert!(text.ends_with("A    \x1b[4;1H     \x1b[0m"));
         assert!(!text.contains("\x1b[49m") && !text.contains("\x1b[2J"));
     }
-    check_rain_patches();
-}
-
-fn check_rain_patches() {
-    use std::collections::BTreeMap;
-    let theme = Theme {
-        depth: Depth::Rgb,
-        ascii: false,
-    };
-    for (size, columns) in [
-        ((80, 24), &[1, 78][..]),
-        ((140, 36), &[1, 138, 45, 133]),
-        ((180, 50), &[1, 178, 57, 173, 75, 158]),
-    ] {
-        let mut app = empty();
-        app.size = size;
-        let frame = frame(&app, None, false);
-        let height = frame.rain_height.unwrap();
-        let paint = |rain: Option<&rain::Rain>| {
-            let mut bytes = Vec::new();
-            paint_frame(&mut bytes, &frame.rows, size, theme, rain).unwrap();
-            let output = String::from_utf8(bytes).unwrap();
-            let mut rows = BTreeMap::new();
-            let mut y = 0;
-            let mut bg = "";
-            let mut fg = "";
-            for code in output.split("\x1b[").skip(1) {
-                let (params, rest) = code.split_at(code.find(['H', 'm']).unwrap());
-                if rest.starts_with('H') {
-                    let (row, x) = params.split_once(';').unwrap();
-                    assert_eq!(x, "1", "partial row repaint");
-                    y = row.parse::<usize>().unwrap() - 1;
-                    assert!(rows.insert(y, Vec::new()).is_none());
-                } else if params.starts_with("48;") {
-                    bg = params;
-                } else if params.starts_with("38;") {
-                    fg = params;
-                } else {
-                    assert_eq!(params, "0");
-                }
-                for ch in rest[1..].chars() {
-                    let line = rows.get_mut(&y).unwrap();
-                    assert!(!bg.is_empty());
-                    for _ in 0..ch.width().unwrap_or(0) {
-                        line.push((ch, fg.to_owned(), bg.to_owned()));
-                    }
-                }
-            }
-            assert!(rows.values().all(|row| row.len() == usize::from(size.0)));
-            rows
-        };
-        let base = paint(None);
-        let mut visible = base.clone();
-        let mut seen = std::collections::BTreeSet::new();
-        for tick in 0..=2 * (height as u64 + 6) {
-            let rain = rain::Rain::new(theme, size, height, tick.checked_sub(1), tick);
-            let patch = paint(Some(&rain));
-            if tick > 0 {
-                assert!(patch.len() < height && !patch.contains_key(&height));
-            }
-            visible.extend(patch);
-            for (&y, row) in &visible {
-                for (x, (ch, fg, bg)) in row.iter().enumerate() {
-                    let original = &base[&y][x];
-                    assert_eq!(bg, &original.2, "lost background at {x},{y}");
-                    if let Some((_, digit, _)) = rain.digits(y).find(|d| d.0 == x) {
-                        assert!(columns.contains(&x) && (1..height - 1).contains(&y));
-                        assert_eq!(original.0, ' ');
-                        assert_eq!(*ch, digit);
-                        assert_ne!(fg, &original.1);
-                        seen.insert(x);
-                    } else {
-                        assert_eq!(*ch, original.0, "stale trail at {x},{y}");
-                    }
-                }
-            }
-        }
-        assert!(columns.iter().all(|x| seen.contains(x)));
-    }
-}
-
-#[test]
-fn rain_is_limited_to_unobstructed_unicode_home() {
-    let mut app = empty();
-    let rgb = Theme {
-        depth: Depth::Rgb,
-        ascii: false,
-    };
-    let area = |app: &App, theme: Theme, status| {
-        theme.rain_area(&frame(app, status, theme.ascii), app.size)
-    };
-    assert_eq!(area(&app, rgb, None), Some(((120, 36), 35)));
-    assert_eq!(
-        area(
-            &app,
-            Theme {
-                depth: Depth::Indexed,
-                ..rgb
-            },
-            None
-        ),
-        Some(((120, 36), 35))
-    );
-    assert_eq!(area(&app, Theme { ascii: true, ..rgb }, None), None);
-    for depth in [Depth::Mono, Depth::Ansi] {
-        assert_eq!(area(&app, Theme { depth, ..rgb }, None), None);
-    }
-    assert_eq!(area(&app, rgb, Some("Working…")), None);
-    app.message = "Warning".into();
-    assert_eq!(area(&app, rgb, None), None);
-    app.message.clear();
-    for key in [KeyCode::Char('/'), KeyCode::Char('?'), KeyCode::Tab] {
-        press(&mut app, key);
-        assert_eq!(area(&app, rgb, None), None);
-        press(&mut app, KeyCode::Esc);
-        assert!(area(&app, rgb, None).is_some());
-    }
-    app.input(Event::Resize(80, 23));
-    assert_eq!(area(&app, rgb, None), None);
-    app.input(Event::Resize(80, 24));
-    assert_eq!(area(&app, rgb, None), Some(((80, 24), 22)));
-    app.pages.push(app.page(Route::Map));
-    assert_eq!(area(&app, rgb, None), None);
-    let mut terminal = Terminal::new();
-    terminal.rain_area = Some((app.size, 22));
-    terminal.tick().unwrap();
-    assert_eq!(terminal.tick, 0);
-    terminal.leave().unwrap();
-    assert!(terminal.rain_area.is_none());
 }
 
 #[test]
@@ -438,7 +328,7 @@ fn sprint_and_workflow_stay_put_across_menus_and_dialogs() {
                 .collect::<Vec<_>>()
         };
         let home = screen(&app, false);
-        assert!(home.contains("SPRINT 007") && home.contains("Import orders"));
+        assert!(home.contains("SPRINT sprint-007") && home.contains("Import orders"));
         assert!(!home.contains("Sprint sprint-"));
         let rail = sidebar(&home);
         for route in [Route::Setup, Route::Learn, Route::Map] {
@@ -449,7 +339,7 @@ fn sprint_and_workflow_stay_put_across_menus_and_dialogs() {
                 let (y, line) = menu
                     .lines()
                     .enumerate()
-                    .find(|(_, line)| line.contains("Project setup"))
+                    .find(|(_, line)| line.contains("Siapkan proyek"))
                     .unwrap();
                 assert!(y >= 3);
                 assert!(line.split_once('│').unwrap().1.starts_with("    "));
@@ -465,82 +355,375 @@ fn sprint_and_workflow_stay_put_across_menus_and_dialogs() {
     app.size = (80, 24);
     app.sprint_title = Some("東京の注文をまとめて処理するための画面を追加する".into());
     let view = screen(&app, false);
-    assert!(view.contains("東京") && view.contains('…') && view.contains("07 Iterate"));
+    assert!(view.contains("東京") && view.contains('…') && view.contains("Iterasi"));
     app.state = json!({"project_state":"conflict","action":"select sprint"});
+    app.pages[0] = app.page(Route::Home);
     let view = screen(&app, false);
-    assert!(view.contains("Choose a sprint") && !view.contains("SPRINT 007"));
+    assert!(view.contains("Pilih sprint") && !view.contains("SPRINT sprint-007"));
 }
 
 #[test]
 fn recommendations_follow_the_resolver_instead_of_assuming_development() {
-    for (state, label, route) in [
+    use crate::workflow::tui::journey::group;
+    let sprint = || Route::Sprint("signup".into());
+    let mut cases = vec![
+        (
+            json!({"project_state":"empty"}),
+            "Cari atau uji ide",
+            Route::Discovery,
+            "Ide",
+        ),
         (
             json!({"project_state":"legacy"}),
-            "Review existing project",
+            "Tinjau proyek yang ada",
             Route::Setup,
+            "Persiapan",
+        ),
+        (
+            json!({"project_state":"empty","invocation":"biner import --existing"}),
+            "Tinjau proyek yang ada",
+            Route::Setup,
+            "Persiapan",
+        ),
+        (
+            json!({"project_state":"legacy","decision":"STOP"}),
+            "Lihat keputusan berhenti",
+            Route::Files,
+            "Ide",
         ),
         (
             json!({"project_state":"empty","decision":"TEST"}),
-            "validation prompts",
+            "Uji ulang ide",
             Route::Prompts,
+            "Ide",
         ),
         (
-            json!({"project_state":"empty","decision":"STOP"}),
-            "STOP recorded",
+            json!({"project_state":"empty","decision":"BUILD"}),
+            "Siapkan proyek",
+            Route::Setup,
+            "Persiapan",
+        ),
+        (
+            json!({"project_state":"empty","task_kind":"setup"}),
+            "Siapkan proyek",
+            Route::Setup,
+            "Persiapan",
+        ),
+        (
+            json!({"project_state":"invalid","blocked":true,"blockers":["Repair STATE.json"],"invocation":"biner workspace recover --plan"}),
+            "Periksa berkas proyek",
             Route::Files,
+            "Persiapan",
         ),
         (
             json!({"project_state":"configured"}),
-            "Plan a sprint",
+            "Rencanakan sprint pertama",
             Route::Sprints,
+            "Rencana",
         ),
         (
-            json!({"project_state":"planned","sprint_id":"002"}),
-            "Review planned",
-            Route::Sprint("002".into()),
+            json!({"project_state":"planned","sprint_id":"signup"}),
+            "Tinjau rencana sprint",
+            sprint(),
+            "Rencana",
         ),
         (
-            json!({"project_state":"active","can_resume":true,"sprint_id":"003","phase":"design","task_title":"Later work","action":"review design handoff"}),
-            "Continue · review design handoff",
-            Route::Sprint("003".into()),
-        ),
-        (
-            json!({"project_state":"paused","can_resume":true,"sprint_id":"004"}),
-            "Review paused",
-            Route::Sprint("004".into()),
-        ),
-        (
-            json!({"project_state":"conflict","blocked":true,"blockers":["Multiple paused sprints: A, B"]}),
-            "A, B",
+            json!({"project_state":"planned"}),
+            "Pilih sprint",
             Route::Sprints,
+            "Rencana",
         ),
         (
-            json!({"project_state":"blocked","blocked":true,"blockers":["Missing QA record"],"sprint_id":"005"}),
-            "Missing QA record",
-            Route::Sprint("005".into()),
+            json!({"project_state":"planned","action":"select sprint","blockers":["A or B"]}),
+            "Pilih sprint",
+            Route::Sprints,
+            "Rencana",
         ),
         (
-            json!({"project_state":"invalid","blocked":true,"blockers":["Repair docs/sprints/X/STATE.json"]}),
-            "STATE.json",
-            Route::Files,
+            json!({"project_state":"conflict","blocked":true,"blockers":["Multiple active sprints: A, B"]}),
+            "Pilih sprint",
+            Route::Sprints,
+            "Rencana",
+        ),
+        (
+            json!({"project_state":"paused","can_resume":true,"sprint_id":"signup","phase":"development"}),
+            "Tinjau sprint yang dijeda",
+            sprint(),
+            "Pengerjaan",
+        ),
+        (
+            json!({"project_state":"blocked","blocked":true,"sprint_id":"signup","phase":"qa"}),
+            "Periksa hambatan",
+            sprint(),
+            "Pengujian",
+        ),
+        (
+            json!({"project_state":"active","sprint_id":"signup","phase":"qa","can_resume":true,"blockers":["A","B"],"evidence_gaps":["C","D"]}),
+            "Periksa hambatan",
+            sprint(),
+            "Pengujian",
+        ),
+        (
+            json!({"project_state":"active","sprint_id":"signup","phase":"development","can_resume":true,"action":"begin brief","evidence_gaps":["Missing proof"]}),
+            "Periksa bukti yang kurang",
+            sprint(),
+            "Pengerjaan",
         ),
         (
             json!({"project_state":"completed"}),
-            "Plan the next iteration",
+            "Rencanakan sprint lanjutan",
             Route::Sprints,
+            "Iterasi",
+        ),
+        (
+            json!({"project_state":"active","sprint_id":"signup","action":"begin brief","can_resume":false,"phase":"development"}),
+            "Periksa sprint",
+            sprint(),
+            "Pengerjaan",
+        ),
+        (
+            json!({"project_state":"unknown","sprint_id":"signup"}),
+            "Periksa sprint",
+            sprint(),
+            "Rencana",
+        ),
+        (
+            json!({"project_state":"unknown"}),
+            "Periksa berkas proyek",
+            Route::Files,
+            "Rencana",
+        ),
+    ];
+    for (phase, action, label, section) in [
+        (
+            "references",
+            "select references",
+            "Pilih referensi",
+            "Desain",
+        ),
+        ("design", "review design handoff", "Tinjau desain", "Desain"),
+        (
+            "prototype",
+            "review design handoff",
+            "Tinjau desain",
+            "Desain",
+        ),
+        ("audit", "review design handoff", "Tinjau desain", "Desain"),
+        (
+            "development",
+            "begin brief",
+            "Tinjau tugas berikutnya",
+            "Pengerjaan",
+        ),
+        (
+            "development",
+            "implement current brief",
+            "Lanjutkan tugas",
+            "Pengerjaan",
+        ),
+        (
+            "development",
+            "accept evidence",
+            "Tinjau hasil pengujian",
+            "Pengerjaan",
+        ),
+        (
+            "qa",
+            "verify runtime and regression checks",
+            "Uji seluruh sprint",
+            "Pengujian",
+        ),
+        (
+            "review",
+            "review evidence or close without publishing",
+            "Tinjau hasil sprint",
+            "Peninjauan",
+        ),
+        (
+            "release",
+            "review release plan or hold",
+            "Tinjau rencana rilis",
+            "Peninjauan",
+        ),
+        (
+            "development",
+            "unrecognized action",
+            "Periksa sprint",
+            "Pengerjaan",
         ),
     ] {
-        let mut app = fixture(state);
-        assert!(screen(&app, false).contains(label), "{label}");
+        cases.push((json!({"project_state":"active","sprint_id":"signup","surfaces":["app-ui"],"can_resume":true,"action":action,"phase":phase,"task_title":"Preserve me"}),label,sprint(),section));
+    }
+    for (state, label, route, section) in cases {
+        let mut app = fixture(state.clone());
+        assert_eq!(app.current().items[0].label, label, "{state}");
+        assert!(app.current().items.len() <= 4);
+        assert!(screen(&app, false).contains(label), "{state}");
+        assert_eq!(group(app.stage()), section);
+        assert!(
+            screen(&app, false).contains(&format!("◆ {section}")),
+            "{state}"
+        );
+        for reason in ["blockers", "evidence_gaps"]
+            .iter()
+            .flat_map(|key| state[*key].as_array())
+            .flatten()
+        {
+            assert!(app.current().body.contains(reason.as_str().unwrap()));
+        }
+        if state["project_state"] == "invalid" {
+            let files = app.page(Route::Files);
+            assert!(
+                matches!(&files.items[0].action, Some(Action::Run(cmd)) if !cmd.mutation && cmd.args == ["workspace", "recover", "--plan"])
+            );
+        }
         assert!(
             matches!(press(&mut app, KeyCode::Enter),Input::Act(Action::Open(r)) if r == route)
         );
         app.pages.push(app.page(Route::Learn));
-        assert!(screen(&app, false).contains(label), "{label}");
+        assert!(
+            app.current().items[0]
+                .detail
+                .starts_with(&format!("Enter: {label}\n"))
+        );
         assert!(
             matches!(press(&mut app, KeyCode::Enter),Input::Act(Action::Open(r)) if r == route)
         );
+        app.pages.push(app.page(Route::Map));
+        let map = app.current();
+        assert!(
+            map.items[map.selected]
+                .detail
+                .starts_with(&format!("Tahap: {section}\n"))
+        );
+        assert!(
+            map.items
+                .iter()
+                .all(|i| matches!(i.action, Some(Action::Open(_))))
+        );
+        assert_eq!(app.state, state);
     }
+}
+
+#[test]
+fn initialization_and_planning_keep_translated_choices_out_of_commands() {
+    let mut app = empty();
+    let setup = app.page(Route::Setup);
+    let Some(Action::Form(mut init)) = setup.items[setup.selected].action.clone() else {
+        panic!()
+    };
+    init.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let Action::Run(cmd) = init.enter().unwrap() else {
+        panic!()
+    };
+    assert_eq!(cmd.args, ["init", "--plan", "--platform=mixed"]);
+    assert!(!cmd.mutation);
+    let mut page = Page::new("Inisialisasi proyek", "", vec![]);
+    page.form = Some(init);
+    app.pages.push(page);
+    assert!(screen(&app, false).contains("Campuran"));
+    app.pages.pop();
+    let mut preferences = app.page(Route::Discovery);
+    let Some(Action::Form(mut form)) = preferences
+        .items
+        .iter_mut()
+        .find(|i| i.key == Some('e'))
+        .unwrap()
+        .action
+        .take()
+    else {
+        panic!()
+    };
+    form.select(form.fields.len() - 1);
+    form.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let mut page = Page::new("Preferensi riset", "", vec![]);
+    page.form = Some(form);
+    app.pages.push(page);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        matches!(&app.overlay, Some(Overlay::Confirm { body, apply: false, .. }) if body.contains("Platform: Campuran") && body.contains("--platform=mixed"))
+    );
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.current()
+            .form
+            .as_ref()
+            .unwrap()
+            .fields
+            .last()
+            .unwrap()
+            .value,
+        "mixed"
+    );
+    let existing = fixture(json!({"project_state":"legacy"})).page(Route::Setup);
+    assert!(
+        matches!(&existing.items[existing.selected].action, Some(Action::Run(cmd)) if cmd.args == ["import","--existing"] && !cmd.mutation)
+    );
+}
+
+#[test]
+fn receipts_preserve_raw_payloads_and_only_reopen_the_same_task() {
+    use crate::workflow::tui::{Response, ResultView};
+    let mut app = fixture(
+        json!({"project_state":"active","sprint_id":"demo","phase":"development","task_id":"001","task_status":"doing"}),
+    );
+    let receipt = |value: Value| Response {
+        success: true,
+        status: String::new(),
+        diagnostic: String::new(),
+        value,
+    };
+    let prompt = json!({"prompt":"# Start discovery\nKeep mixed and verified.\n", "text":"raw"});
+    let page = app.result_page(
+        Invocation::read(&["discover"]).result(ResultView::Prompt),
+        receipt(prompt.clone()),
+        None,
+    );
+    assert_eq!(page.copy.as_deref(), prompt["prompt"].as_str());
+    app.pages.push(page);
+    let mut terminal = Terminal::new();
+    app.apply(Action::Json, &mut terminal).unwrap();
+    assert_eq!(
+        app.current().body,
+        serde_json::to_string_pretty(&prompt).unwrap()
+    );
+    let task = json!({"task":{"status":"doing","title":"Read a list","file":"001.md"},"phase":"development","failed":false});
+    for (id, task_id, same) in [
+        ("demo", "001", true),
+        ("old", "001", false),
+        ("demo", "002", false),
+    ] {
+        let page = app.result_page(
+            Invocation::write(&["task", "start"]),
+            receipt(task.clone()),
+            Some((id.into(), task_id.into())),
+        );
+        assert_eq!(
+            matches!(page.items[0].action, Some(Action::Open(Route::Task))),
+            same
+        );
+        if !same {
+            assert!(
+                matches!(&page.items[0].action, Some(Action::Open(Route::Sprint(s))) if s == id)
+            );
+        }
+    }
+    let failed = json!({"failed":true,"sprint":{"id":"demo","status":"active","phase":"qa","qa":{"command":"check","exit_code":1,"evidence":"check.log","outcome":"regression"}}});
+    let mut page = app.result_page(
+        Invocation::write(&["sprint", "advance"]),
+        receipt(failed.clone()),
+        None,
+    );
+    assert!(page.failed);
+    assert_eq!(page.json.as_ref(), Some(&failed));
+    page.title = "Hasil".into();
+    app.pages.push(page);
+    assert!(
+        frame(&app, None, false)
+            .iter()
+            .flatten()
+            .any(|s| s.tone == Tone::Error && s.text.contains("Hasil"))
+    );
 }
 
 #[test]
@@ -559,13 +742,13 @@ fn learn_keeps_the_selected_question_when_two_topics_open_discovery() {
     for size in [(120, 36), (80, 24), (42, 16), (24, 8)] {
         app.size = size;
         let text = screen(&app, false);
-        assert!(text.contains("› How do I test"));
+        assert!(text.contains("› Bagaimana cara"));
         if size.0 >= 80 {
-            assert!(text.contains("Known problem") && text.contains("Press C"));
+            assert!(text.contains("Sudah tahu masalahnya") && text.contains("lalu C"));
         }
         press(&mut app, KeyCode::Tab);
         press(&mut app, KeyCode::End);
-        assert!(screen(&app, true).contains("people."));
+        assert!(screen(&app, true).contains("mereka."));
         press(&mut app, KeyCode::Esc);
     }
     assert!(matches!(
@@ -582,20 +765,20 @@ fn map_distinguishes_visual_scope_pause_and_selection_from_progress() {
     }));
     app.size = (80, 24);
     let home = screen(&app, false);
-    assert!(home.contains("◆ 04 Build") && home.contains("1/3 accepted"));
-    assert!(home.contains("07 Iterate") && home.contains("Paused"));
-    assert!(!home.contains("Design"));
+    assert!(home.contains("◆ Pengerjaan") && home.contains("1/3 tugas diterima"));
+    assert!(home.contains("Iterasi") && home.contains("Dijeda"));
+    assert!(!home.contains("Desain"));
     app.pages.push(app.page(Route::Map));
     let map = screen(&app, false);
     assert!(
         map.lines()
-            .any(|line| line.contains("Build & verify") && line.contains("Paused"))
+            .any(|line| line.contains("Kerjakan tugas") && line.contains("Dijeda"))
     );
     assert!(
         map.lines()
-            .any(|line| line.contains("Audit") && line.contains("Skipped"))
+            .any(|line| line.contains("Periksa desain") && line.contains("Dilewati"))
     );
-    assert!(map.contains("Plan the next iteration") && map.contains("Close the sprint"));
+    assert!(map.contains("Rencanakan lanjutan") && map.contains("Tutup sprint"));
     press(&mut app, KeyCode::End);
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
@@ -603,13 +786,13 @@ fn map_distinguishes_visual_scope_pause_and_selection_from_progress() {
     ));
     assert_eq!(app.state["project_state"], "paused");
     for (phase, label) in [
-        ("references", "Pin references"),
-        ("design", "Design the direction"),
-        ("prototype", "Try the prototype"),
-        ("audit", "Audit the design"),
-        ("qa", "Test the full sprint"),
-        ("review", "Review the evidence"),
-        ("release", "Plan a release"),
+        ("references", "Pilih referensi"),
+        ("design", "Tentukan desain"),
+        ("prototype", "Coba prototipe"),
+        ("audit", "Periksa desain"),
+        ("qa", "Uji sprint"),
+        ("review", "Tinjau hasil"),
+        ("release", "Rencanakan rilis"),
     ] {
         let mut app = fixture(
             json!({"project_state":"active","can_resume":true,"sprint_id":"visual","surfaces":["app-ui"],"phase":phase,"action":"review"}),
@@ -618,13 +801,16 @@ fn map_distinguishes_visual_scope_pause_and_selection_from_progress() {
         for size in [(120, 36), (80, 24), (42, 16), (24, 8)] {
             app.size = size;
             let view = screen(&app, false);
-            assert!(view.contains("Current"));
+            assert!(view.contains("› ●"), "{view}");
+            if size.0 >= 42 {
+                assert!(view.contains("Kini"), "{view}");
+            }
             if size.0 >= 80 {
                 assert!(
                     view.lines()
-                        .any(|line| line.contains(label) && line.contains("Current"))
+                        .any(|line| line.contains(label) && line.contains("Kini"))
                 );
-                assert!(!view.contains("Skipped"));
+                assert!(!view.contains("Dilewati"));
             }
         }
     }
@@ -633,20 +819,37 @@ fn map_distinguishes_visual_scope_pause_and_selection_from_progress() {
 #[test]
 fn palette_and_help_keep_search_and_shortcuts_scoped() {
     let mut app = empty();
+    for (search, route) in [
+        ("/learn", Route::Learn),
+        ("/panduan", Route::Learn),
+        ("/refs", Route::References(vec![])),
+        ("/sprint list", Route::Sprints),
+        ("/peta", Route::Map),
+        ("/omp", Route::Omp),
+    ] {
+        type_text(&mut app, search);
+        assert!(
+            matches!(press(&mut app,KeyCode::Enter),Input::Act(Action::Open(r)) if r == route),
+            "{search}"
+        );
+    }
+    type_text(&mut app, "/lanjut");
+    assert!(matches!(press(&mut app, KeyCode::Enter), Input::Stay));
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::End);
     press(&mut app, KeyCode::Enter);
     type_text(&mut app, "resume");
-    assert!(screen(&app, false).contains("Only an eligible"));
+    assert!(screen(&app, false).contains("Hanya sprint aktif"));
     assert!(matches!(press(&mut app, KeyCode::Enter), Input::Stay));
     type_text(&mut app, " /? QW");
-    assert!(screen(&app, false).contains("No matches"));
+    assert!(screen(&app, false).contains("Tidak ada hasil"));
     press(&mut app, KeyCode::Esc);
-    assert!(screen(&app, false).contains("› All actions"));
+    assert!(screen(&app, false).contains("› Semua alat"));
     type_text(&mut app, "?");
-    assert!(screen(&app, false).contains("Visual Standards"));
+    assert!(screen(&app, false).contains("Standar visual"));
     assert!(matches!(press(&mut app, KeyCode::Char('Q')), Input::Stay));
     press(&mut app, KeyCode::Esc);
-    assert!(screen(&app, false).contains("› All actions"));
+    assert!(screen(&app, false).contains("› Semua alat"));
     type_text(&mut app, "/biner quality");
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
@@ -686,6 +889,108 @@ fn palette_and_help_keep_search_and_shortcuts_scoped() {
 }
 
 #[test]
+fn exact_sprint_confirmation_and_prompt_failures_do_not_turn_into_success() {
+    use crate::workflow::tui::{Response, ResultView};
+    let mut app = empty();
+    let mut form = Form::new(
+        "Pilih sprint",
+        "",
+        vec![Field::text("ID", "", "demo ")],
+        FormTarget::ConfirmExact {
+            id: "demo".into(),
+            invocation: Invocation::write(&["sprint", "resume", "demo", "--resolve"]),
+        },
+    );
+    assert!(form.enter().is_err());
+    form.fields[0].value = "Demo".into();
+    assert!(form.enter().is_err());
+    form.fields[0].value = "demo".into();
+    assert!(
+        matches!(form.enter(),Ok(Action::Run(cmd)) if cmd.mutation && cmd.args == ["sprint", "resume", "demo", "--resolve"])
+    );
+    let failure = json!({"error":"Unresolved input", "missing_inputs":["scope"]});
+    let response = Response {
+        success: false,
+        value: failure.clone(),
+        status: "exit status: 1".into(),
+        diagnostic: String::new(),
+    };
+    let page = app.result_page(
+        Invocation::read(&["prompts", "implementation"]).result(ResultView::Prompt),
+        response,
+        None,
+    );
+    assert!(page.failed && page.copy.is_none());
+    assert_eq!(page.json.as_ref(), Some(&failure));
+    app.pages.push(page);
+    assert!(
+        frame(&app, None, false)
+            .iter()
+            .flatten()
+            .any(|s| s.tone == Tone::Error)
+    );
+}
+
+#[test]
+fn warning_details_survive_selection_and_search_in_both_libraries() {
+    let mut app = fixture(
+        json!({"project_state":"active","phase":"development","sprint_id":"東京-1","task_id":"01","task_title":"注文".repeat(120),"project_name":"東京".repeat(100),"blockers":["first error","second error"],"evidence_gaps":["missing log"]}),
+    );
+    app.size = (80, 24);
+    press(&mut app, KeyCode::End);
+    let view = screen(&app, false);
+    assert!(
+        view.contains("Hambatan") && view.contains("› Semua alat"),
+        "{view}"
+    );
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::End);
+    let view = screen(&app, false);
+    assert!(
+        view.contains("second error") && view.contains("missing log"),
+        "{view}"
+    );
+    press(&mut app, KeyCode::Esc);
+    for (route, target) in [
+        (Route::Rules(vec![]), FormTarget::RulesFilter),
+        (Route::References(vec![]), FormTarget::ReferenceFilter),
+    ] {
+        let mut page = Page::new(
+            "Pustaka",
+            "",
+            vec![
+                Item::new(
+                    "Saring",
+                    "",
+                    Action::Form(Form::new(
+                        "Saring",
+                        "",
+                        vec![Field::text("Kata", "", "")],
+                        target,
+                    )),
+                )
+                .key('/'),
+            ],
+        );
+        page.route = Some(route);
+        app.pages.push(page);
+        let Input::Act(Action::Form(mut filter)) = press(&mut app, KeyCode::Char('/')) else {
+            panic!()
+        };
+        for ch in "h?/oL".chars() {
+            filter.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(filter.fields[0].value, "h?/oL");
+        app.input(Event::Key(KeyEvent::new(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(matches!(app.overlay, Some(Overlay::Palette(_))));
+        press(&mut app, KeyCode::Esc);
+        app.pages.pop();
+    }
+}
+#[test]
 fn guarded_actions_default_to_cancel_even_when_invoked_from_search() {
     let mut app = empty();
     let mut page = Page::new(
@@ -703,7 +1008,7 @@ fn guarded_actions_default_to_cancel_even_when_invoked_from_search() {
     assert!(app.overlay.is_none());
     type_text(&mut app, "/sprint pause");
     press(&mut app, KeyCode::Enter);
-    assert!(screen(&app, false).contains("› Cancel"));
+    assert!(screen(&app, false).contains("› Batal"));
     assert!(matches!(press(&mut app, KeyCode::Char('w')), Input::Stay));
     assert!(matches!(press(&mut app, KeyCode::Enter), Input::Redraw));
     assert!(app.overlay.is_none());
@@ -747,7 +1052,7 @@ fn resizing_keeps_unicode_input_and_selection_without_emitting_terminal_controls
     let mut app = empty();
     app.cwd = "/studio".into();
     let plain = screen(&app, true);
-    assert!(plain.is_ascii() && plain.contains("> Start discovery"));
+    assert!(plain.is_ascii() && plain.contains("> Cari atau uji ide"));
     assert!(plain.contains("BINER CLI") && !plain.contains('█'));
     let mut restored = Page::new(
         "Rules",
