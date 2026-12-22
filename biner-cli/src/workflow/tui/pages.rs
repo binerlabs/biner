@@ -4,7 +4,9 @@ use super::*;
 
 const PLATFORMS: &[&str] = &["web", "ios", "mixed"];
 const TARGETS: &[&str] = &["", "web", "ios"];
-const SURFACES: &[&str] = &[
+const SURFACES: &[&str] = VISUAL_CHOICES.split_first().unwrap().1;
+const VISUAL_CHOICES: &[&str] = &[
+    "",
     "app-ui",
     "app-icon",
     "app-store-screenshots",
@@ -91,111 +93,214 @@ impl App {
 
     fn home(&self) -> Page {
         let state = str_at(&self.state, "project_state");
-        let mut items = Vec::new();
-        let reason = entries(&self.state, "blockers")
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let reason = if reason.is_empty() {
-            format!(
-                "Project state is {state}. Only an eligible active or paused sprint can resume."
+        let next = str_at(&self.state, "action");
+        let id = self.state["sprint_id"].as_str();
+        let reason = ["blockers", "evidence_gaps"]
+            .into_iter()
+            .flat_map(|key| entries(&self.state, key))
+            .find_map(Value::as_str);
+        let inspect = || {
+            item(
+                "Inspect project files",
+                "Review the working directory, resolved root and required files.",
+                go(Route::Files),
             )
-        } else {
-            reason
         };
-        if self.state["can_resume"].as_bool() == Some(true)
-            && let Some(id) = self.state["sprint_id"].as_str()
-        {
-            items.push(item("Resume sprint", format!("Return to {id} at its recorded phase. This opens the sprint; it does not start coding."), go(Route::Sprint(id.into()))));
-        } else {
-            items.push(Item::disabled("Resume sprint", reason));
-        }
-        let recommended = if self.state["can_resume"].as_bool() == Some(true)
-            && !self.state["sprint_id"].is_null()
-        {
-            0
-        } else {
-            1
+        let discovery = || {
+            item(
+                "Start discovery",
+                "Explore an idea or a problem. Get a research prompt to use with OMP.",
+                go(Route::Discovery),
+            )
         };
+        let setup = || {
+            item(
+                if state == "legacy" {
+                    "Review existing project"
+                } else {
+                    "Start or adopt a project"
+                },
+                "Preview setup or adoption before changing files.",
+                go(Route::Setup),
+            )
+        };
+        let sprints = || {
+            item(
+                "Sprints & iterations",
+                "Break a goal into tasks, track checks or plan the next improvement.",
+                go(Route::Sprints),
+            )
+            .key('i')
+        };
+        let mut items = Vec::new();
+        let mut more = Vec::new();
         if matches!(state, "empty" | "legacy") {
-            if state == "legacy" {
-                items.push(item(
-                    "Adopt existing project",
-                    "Preview recognized documents, then apply deliberately. No silent migration.",
-                    go(Route::Setup),
-                ));
-            }
-            items.push(item(
-                "Discovery",
-                "Explore an opportunity without choosing an app or platform.",
-                go(Route::Discovery),
-            ));
-            if state == "empty" {
-                items.push(item(
-                    "Start or adopt a project",
-                    "Preview guided setup or initialize this exact folder.",
-                    go(Route::Setup),
-                ));
+            match self.state["decision"].as_str() {
+                Some("STOP") => {
+                    items.push(item(
+                        "Review project files",
+                        "STOP recorded. No build was selected.",
+                        go(Route::Files),
+                    ));
+                    items.push(discovery());
+                    more.push(setup());
+                }
+                Some("TEST") => {
+                    items.push(item(
+                        "Review validation prompts",
+                        "TEST recorded. Revisit the opportunity before building.",
+                        go(Route::Prompts),
+                    ));
+                    items.push(discovery());
+                    more.push(setup());
+                }
+                _ if state == "legacy"
+                    || self.state["task_kind"] == "setup"
+                    || self.state["invocation"] == "biner import --existing" =>
+                {
+                    items.extend([setup(), discovery()]);
+                }
+                _ => items.extend([discovery(), setup()]),
             }
         } else {
-            let label = match state {
-                "invalid" | "conflict" | "blocked" => "Inspect or recover a sprint",
-                "planned" => "Open the planned sprint",
-                "completed" => "Plan a new sprint or view history",
-                _ => "Plan a sprint",
+            let lead = match (state, id) {
+                ("invalid", _) => item(
+                    "Inspect and repair workspace",
+                    reason.unwrap_or(next),
+                    go(Route::Files),
+                ),
+                ("conflict" | "planned", None) => item(
+                    "Choose a sprint",
+                    reason.unwrap_or(next),
+                    go(Route::Sprints),
+                ),
+                (_, Some(id)) if self.state["blocked"] == true || reason.is_some() => item(
+                    "Review sprint blockers",
+                    reason.unwrap_or(next),
+                    go(Route::Sprint(id.into())),
+                ),
+                ("paused", Some(id)) if self.state["can_resume"] == true => item(
+                    "Review paused sprint",
+                    "Open the recorded phase, then resume explicitly.",
+                    go(Route::Sprint(id.into())),
+                ),
+                ("active", Some(id)) if self.state["can_resume"] == true => {
+                    let title = self.state["task_title"]
+                        .as_str()
+                        .filter(|_| self.state["phase"] == "development")
+                        .unwrap_or(next);
+                    item(
+                        format!("Continue · {title}"),
+                        if self.state["phase"] == "development" {
+                            format!("Open the sprint. Next: {next}.")
+                        } else {
+                            "Inspect this phase without advancing the sprint.".into()
+                        },
+                        go(Route::Sprint(id.into())),
+                    )
+                }
+                ("planned", Some(id)) => item(
+                    "Review planned sprint",
+                    "Check the plan before starting this sprint.",
+                    go(Route::Sprint(id.into())),
+                ),
+                ("completed", _) => item(
+                    "Plan the next iteration",
+                    "Choose a closed sprint to build on its outcome, or start a fresh plan.",
+                    go(Route::Sprints),
+                ),
+                _ => item(
+                    "Plan a sprint",
+                    "Define the goal and first brief before starting.",
+                    go(Route::Sprints),
+                ),
             };
-            items.push(item(label, "View the sprint list and start, pause, resume or close an eligible sprint explicitly.", go(Route::Sprints)));
-            items.push(item(
-                "Discovery",
-                "Revisit research, prompts and owner decisions.",
-                go(Route::Discovery),
+            if matches!(lead.action, Some(Action::Open(Route::Sprints))) {
+                items.extend([lead.key('i'), inspect()]);
+            } else {
+                items.push(lead);
+            }
+            more.push(discovery());
+        }
+        if !items
+            .iter()
+            .any(|i| matches!(i.action, Some(Action::Open(Route::Files))))
+        {
+            more.push(inspect());
+        }
+        if self.state["can_resume"] != true || id.is_none() {
+            more.push(Item::disabled(
+                "Resume sprint",
+                reason.unwrap_or("Only an eligible active or paused sprint can resume."),
             ));
+        }
+        items.push(
+            item(
+                "Workflow map",
+                "Follow the path from idea to release review and the next iteration.",
+                go(Route::Map),
+            )
+            .key('m'),
+        );
+        if !items.iter().any(|i| i.key == Some('i')) {
+            items.push(sprints());
         }
         items.extend([
             item(
-                "Inspect project files",
-                "See what is required, missing or already present without changing any files.",
-                go(Route::Files),
-            ),
-            item(
-                "Switch working directory",
-                "Resolve a different folder without switching your shell's current directory.",
+                "Switch folder",
+                "Preview another folder and its project root.",
                 self.directory_form(),
             )
             .key('w'),
             item(
+                "All actions",
+                "Find a command, library or workspace tool.",
+                Action::Palette,
+            )
+            .key('/'),
+        ]);
+        more.extend([
+            item(
                 "Reference Library",
-                "Browse images, choose storage and pin an intended direction by surface.",
+                "Browse images, storage and pinned versions.",
                 go(Route::References(Vec::new())),
             ),
             item(
                 "Rules Library",
-                "Browse scoped instructions and snapshots; review what OMP should read.",
+                "Review scoped instructions and presets.",
                 go(Route::Rules(Vec::new())),
             )
             .key('r'),
             item(
                 "OMP context",
-                "Review the exact reading order, rules, skipped items and the current handoff.",
+                "Inspect the reading list and handoff.",
                 go(Route::Omp),
             )
             .key('o'),
             item(
                 "Visual Standards",
-                "Review image studies and evidence for the seven visual surfaces.",
+                "Review studies, criteria and quality evidence.",
                 go(Route::Standards),
             )
             .key('q'),
             item(
-                "Workflow map",
-                "Read the delivery path and gate requirements without changing state.",
-                go(Route::Map),
+                "Reload workspace",
+                "Read the current project state again.",
+                Action::Refresh,
             )
-            .key('m'),
+            .key('\x12'),
         ]);
-        let text = self.summary();
-        let mut page = Page::new("Home", text, items);
-        page.selected = recommended;
+        let mut page = Page::new(
+            "Home",
+            format!(
+                "Working directory: {}\nResolved root: {}\n{}",
+                self.cwd.display(),
+                self.root.display(),
+                self.summary()
+            ),
+            items,
+        );
+        page.more = more;
         page
     }
 
@@ -210,50 +315,6 @@ impl App {
             text.push_str(&format!("\nNext safe command: {invocation}"));
         }
         text
-    }
-
-    fn map(&self) -> Page {
-        Page::new(
-            "Workflow map",
-            "Discovery → owner decision → setup → scope → sprint\nReferences → design and demanding state → prototype → audit\nDevelopment → QA → owner review → release plan → close\n\nOpen a destination to inspect it. A map link never performs a transition.",
-            vec![
-                item(
-                    "Discovery",
-                    "Collect dated evidence and decide STOP, TEST or BUILD.",
-                    go(Route::Discovery),
-                ),
-                item(
-                    "Project setup",
-                    "Inspect requirements and adopt or initialize deliberately.",
-                    go(Route::Setup),
-                ),
-                item(
-                    "Sprint planning and progress",
-                    "Open a recorded sprint to see its phase and allowed actions.",
-                    go(Route::Sprints),
-                ),
-                item(
-                    "References",
-                    "Inspect versioned reference selections and pins.",
-                    go(Route::References(Vec::new())),
-                ),
-                item(
-                    "Design direction",
-                    "Inspect the design handoff and review state.",
-                    go(Route::Design),
-                ),
-                item(
-                    "Visual Standards",
-                    "Inspect surface-specific checks without issuing an approval.",
-                    go(Route::Standards),
-                ),
-                item(
-                    "OMP context",
-                    "See read-only context and the authorized handoff.",
-                    go(Route::Omp),
-                ),
-            ],
-        )
     }
 
     fn files(&self) -> Page {
@@ -325,9 +386,9 @@ impl App {
                 description,
                 Form::command(
                     title,
-                    description,
+                    "Enter previews a research prompt. Leave optional fields blank to use saved preferences or Biner's defaults.",
                     vec![
-                        field("Who can you reach?", "--reach", ""),
+                        field("People and how you can reach them", "--reach", "").optional(),
                         field("Problem, idea or observed evidence", "--idea", "").optional(),
                         field("Market", "--market", "").optional(),
                         field("Founder", "--founder", "").optional(),
@@ -336,8 +397,8 @@ impl App {
                         choice(
                             "Platform preference",
                             "--platform",
-                            "open",
-                            &["open", "web", "ios", "mixed"],
+                            "",
+                            &["", "open", "web", "ios", "mixed"],
                         )
                         .optional(),
                     ],
@@ -346,19 +407,19 @@ impl App {
             ));
         }
         items.extend([
-            item("Edit discovery preferences", "Save explicit defaults for your research, not a project or sprint transition.", Form::command("Discovery preferences", "Empty entries leave existing defaults in place.", vec![
+            item("Edit discovery preferences", "Set defaults for future research prompts. This updates docs/discovery/PREFERENCES.json, not product decisions.", Form::command("Discovery preferences", "Blank fields keep the current defaults. Review the entered changes before confirming.", vec![
                 field("Who you can reach", "--reach", "").optional(), field("Market", "--market", "").optional(),
                 field("Founder", "--founder", "").optional(), field("Acquisition budget", "--budget", "").optional(),
                 field("Goal", "--goal", "").optional(), choice("Platform", "--platform", "", &["", "open", "web", "ios", "mixed"]).optional(),
             ], Invocation::write(&["discover", "--save-preferences"]).result(ResultView::Prompt))).key('e'),
             item("Prompt Library", "Preview, copy or save task-relevant prompts.", go(Route::Prompts)).key('l'),
             import_item(),
-            item("Record a STOP / TEST / BUILD decision", "Preview an explicit owner decision; a generated recommendation never counts as approval.", Form::command("Preview owner decision", "Enter prepares the preview; applying the decision is a separate action.", vec![choice("Owner decision", "--decision", "test", &["stop", "test", "build"])], Invocation::read(&["import"]).result(ResultView::Imported))),
+            item("Preview an owner decision", "Review STOP, TEST or BUILD before recording it. A generated recommendation is not approval.", Form::command("Preview owner decision", "Select the actual owner decision. Enter opens a read-only preview.", vec![choice("Owner decision", "--decision", "", &["", "stop", "test", "build"])], Invocation::read(&["import"]).result(ResultView::Imported))),
             item("Start or adopt a project", "Open guided setup or adopt recognized project documents.", go(Route::Setup)),
         ]);
         Page::new(
             "Discovery",
-            "Prompts help collect real evidence; they never approve work or advance a sprint.",
+            "Choose the starting point that matches what you know. Research prompts do not approve work or advance a sprint.",
             items,
         )
     }
@@ -370,11 +431,18 @@ impl App {
                 let id = entry["id"].as_str()?;
                 let title = entry["title"].as_str().unwrap_or(id);
                 let target = entry["target"].as_str().unwrap_or("agent");
-                let help = format!(
-                    "Target: {target}. Expected output: {}. Next: {}",
+                let mut detail = format!(
+                    "Target: {target}\nExpected output: {}\nNext: {}",
                     str_at(entry, "expected_output"),
                     str_at(entry, "next_step")
                 );
+                let required = entries(entry, "inputs")
+                    .filter(|input| input["required"] == true)
+                    .filter_map(|input| input["key"].as_str())
+                    .collect::<Vec<_>>();
+                if !required.is_empty() {
+                    detail.push_str(&format!("\nRequired context: {}", required.join(", ")));
+                }
                 let fields = entries(entry, "inputs")
                     .filter_map(|input| {
                         let key = input["key"].as_str()?;
@@ -384,7 +452,7 @@ impl App {
                             "",
                         );
                         field.input_key = Some(key.into());
-                        // Recorded decisions may already satisfy an input. The shared renderer checks required values.
+                        // The CLI can satisfy required inputs from recorded decisions or live context.
                         field.required = false;
                         Some(field)
                     })
@@ -394,40 +462,42 @@ impl App {
                 } else {
                     Form::command(
                         title,
-                        &help,
+                        "Blank fields reuse recorded context where available. Enter previews the prompt or lists any required inputs still missing.",
                         fields,
                         Invocation::read(&["prompts", id]).result(ResultView::Prompt),
                     )
                 };
-                Some(item(title, help, action))
+                Some(item(title, detail, action))
             })
             .collect::<Vec<_>>();
         let library = "docs/prompts/LIBRARY.json";
-        let (label, action) =
-            if super::super::safe(&self.root, library).is_ok_and(|path| path.is_file()) {
-                ("Edit project prompt library", Action::Edit(library.into()))
-            } else {
-                (
-                    "Export an editable prompt library",
-                    Action::Run(
-                        Invocation::write(&["prompts", "--export-library", library])
-                            .result(ResultView::PromptLibrary),
-                    ),
-                )
-            };
-        items.push(
+        let editor = if super::super::safe(&self.root, library).is_ok_and(|path| path.is_file()) {
             item(
-                label,
-                "Edit the versioned prompt library with $VISUAL or $EDITOR.",
-                action,
+                "Edit project prompt library",
+                format!("Open {library} with $VISUAL or $EDITOR."),
+                Action::Edit(library.into()),
             )
-            .key('e'),
-        );
-        Ok(Page::new(
+        } else {
+            item(
+                "Export an editable prompt library",
+                format!("Create {library} without replacing an existing file."),
+                Action::Run(
+                    Invocation::write(&["prompts", "--export-library", library])
+                        .result(ResultView::PromptLibrary),
+                ),
+            )
+        };
+        items.push(editor.key('e'));
+        let mut page = Page::new(
             "Prompt Library",
-            "Each prompt keeps owner decisions, missing inputs and its next safe step explicit.",
+            format!(
+                "Source: {}\nPreview a prompt before copying or saving it.",
+                str_at(&value, "source"),
+            ),
             items,
-        ))
+        );
+        page.json = Some(value);
+        Ok(page)
     }
 
     fn setup(&self) -> Page {
@@ -436,18 +506,19 @@ impl App {
             "Mixed" => "mixed",
             _ => "web",
         };
-        let mut init = Invocation::write(&["init", "--execute"]);
-        init.revision = false;
-        Page::new(
+        let mut page = Page::new(
             "Project setup",
-            "Preview setup without provisioning or accessing accounts. Initialization writes into the resolved root only.",
+            format!(
+                "Target: {}\nStart with requirements, initialize workflow files, or review documents already in this project.",
+                self.root.display()
+            ),
             vec![
                 item(
                     "Preview guided requirements",
                     "Choose Web, iOS or Mixed and inspect technology and tool requirements.",
                     Form::command(
                         "Guided setup",
-                        "The preview offers a separate apply action.",
+                        "Review requirement tables before writing them. Manual needs at least one override. This does not install tools or check provider access.",
                         vec![
                             choice("Platform", "--platform", platform, PLATFORMS),
                             choice(
@@ -463,25 +534,32 @@ impl App {
                     ),
                 ),
                 item(
-                    "Initialize here",
-                    "Create workflow files in this exact root while preserving existing project files.",
+                    "Preview project initialization",
+                    format!(
+                        "Review missing workflow files in {}. Existing documents are preserved.",
+                        self.root.display()
+                    ),
                     Form::command(
                         "Initialize this project",
-                        "Enter creates project workflow files. Esc cancels.",
+                        format!(
+                            "Target: {}. Leave the name blank to use the existing project or folder name. Enter previews the files.",
+                            self.root.display()
+                        ),
                         vec![
                             choice("Platform", "--platform", platform, PLATFORMS),
                             field(
                                 "Project name",
                                 "--name",
                                 str_at(&self.state, "project_name"),
-                            ),
+                            )
+                            .optional(),
                         ],
-                        init,
+                        Invocation::read(&["init", "--plan"]).result(confirm("--execute")),
                     ),
                 ),
                 item(
-                    "Preview adoption of approved documents",
-                    "Find recognized existing files; this does not infer owner approval.",
+                    "Preview adoption of existing documents",
+                    "Review the recognized project documents and their destinations without assuming a STOP, TEST or BUILD decision.",
                     Action::Run(
                         Invocation::read(&["import", "--existing"]).result(ResultView::Imported),
                     ),
@@ -492,7 +570,7 @@ impl App {
                     "Inspect the file plan and approval digest before applying a migration.",
                     Form::command(
                         "Preview legacy migration",
-                        "Defaults are used for empty fields. Execution requires a separate confirmation with the preview digest.",
+                        "Leave the source blank only if it can be detected. Biner infers an ID and target when possible. Review all proposed files before applying.",
                         vec![
                             field("Legacy source", "--source", "").optional(),
                             field("Sprint ID", "--id", "").optional(),
@@ -507,38 +585,187 @@ impl App {
                     ),
                 ),
             ],
-        )
+        );
+        if self.state["project_state"] == "legacy"
+            || self.state["invocation"] == "biner import --existing"
+        {
+            page.selected = 2;
+        }
+        page
+    }
+
+    fn plan_sprint(&self, previous: Option<&Value>, suggested_id: &str) -> Result<Item> {
+        let mut cmd = Invocation::write(&["sprint", "new"]);
+        let (title, kind, help, key) = if let Some(sprint) = previous {
+            let id = str_at(sprint, "id");
+            cmd.args.extend(["--after".into(), id.into()]);
+            (
+                "Plan next iteration",
+                "improvement",
+                format!(
+                    "After {id}: {}. Set a new goal and first task. No checks carry over.",
+                    str_at(sprint, "outcome")
+                ),
+                'n',
+            )
+        } else {
+            (
+                "Plan a new sprint",
+                "feature",
+                "Choose a small outcome and one task to start. Example: make signup faster / remove the extra step. Add a visual surface for design work.".into(),
+                'a',
+            )
+        };
+        let mut fields = vec![
+            field("Goal", "--goal", ""),
+            field("First task", "--task", ""),
+            field("Sprint ID", "", suggested_id),
+        ];
+        if super::super::project(&self.root)?
+            .is_some_and(|p| p.platform == super::super::Platform::Mixed)
+        {
+            fields.push(choice("Target", "--platform", "", TARGETS));
+        }
+        fields.extend([
+            choice(
+                "Sprint kind",
+                "--kind",
+                kind,
+                &[
+                    "mvp",
+                    "feature",
+                    "bug-fix",
+                    "improvement",
+                    "redesign",
+                    "refactor",
+                    "custom",
+                ],
+            ),
+            choice("Visual surface", "--surface", "", VISUAL_CHOICES).optional(),
+            choice("Task kind", "--task-kind", "", TASK_KINDS).optional(),
+            field("Second task", "--task", "").optional(),
+            field("Third task", "--task", "").optional(),
+            field("How to tell it worked", "--acceptance", "").optional(),
+        ]);
+        Ok(item(
+            title,
+            if let Some(sprint) = previous {
+                format!("Outcome: {}\n\nCreate a separate plan linked to this sprint. Its tasks and evidence stay intact.", str_at(sprint, "outcome"))
+            } else {
+                "A sprint is one goal split into small tasks. Save a plan now and start it separately.".into()
+            },
+            Form::command(title, help, fields, cmd),
+        ).key(key))
     }
 
     fn sprints(&self) -> Result<Page> {
+        match str_at(&self.state, "project_state") {
+            "empty" | "legacy" => {
+                return Ok(Page::new(
+                    "Sprints & iterations",
+                    "One goal → small tasks → verify → review → iterate.\n\nAfter setup, return here with I. A new plan never starts work automatically.",
+                    vec![
+                        item(
+                            "Set up a project",
+                            "A sprint groups tasks around one goal. Preview project initialization or adopt this folder first.",
+                            go(Route::Setup),
+                        ),
+                        item(
+                            "Explore an idea first",
+                            "Research the problem before choosing a project.",
+                            go(Route::Discovery),
+                        ),
+                        item(
+                            "See the full workflow",
+                            "Explore each phase without starting work.",
+                            go(Route::Map),
+                        ),
+                    ],
+                ));
+            }
+            "invalid" => {
+                return Ok(Page::new(
+                    "Sprints & iterations",
+                    self.summary(),
+                    vec![item(
+                        "Inspect project files",
+                        "Resolve the workspace issue before planning a sprint.",
+                        go(Route::Files),
+                    )],
+                ));
+            }
+            _ => {}
+        }
         let value = self.query(&["sprint", "list"])?;
-        let mut items = entries(&value, "sprints").filter_map(|sprint| {
-            let id = sprint["id"].as_str()?;
-            let status = str_at(sprint, "status");
-            let phase = str_at(sprint, "phase");
-            Some(item(format!("{id} · {status}"), format!("Phase: {phase}. Open this specific sprint to review its state and available actions."), go(Route::Sprint(id.into()))))
-        }).collect::<Vec<_>>();
+        let picking = self.state["action"] == "select sprint";
+        let mut items = entries(&value, "sprints")
+            .filter_map(|sprint| {
+                let id = sprint["id"].as_str()?;
+                let (mut detail, done, total) = sprint_summary(sprint);
+                let status = str_at(sprint, "status");
+                if status == "completed" {
+                    detail.insert_str(0, "Open to plan the next iteration.\n\n");
+                }
+                Some(item(
+                    format!("{done}/{total}  {status} · {id}"),
+                    detail,
+                    go(Route::Sprint(id.into())),
+                ))
+            })
+            .collect::<Vec<_>>();
         let body = if items.is_empty() {
-            "No sprints recorded. Plan a sprint to define this delivery increment.".into()
+            "No sprints yet. Plan the next delivery increment.".into()
+        } else if picking {
+            let mut body = "Several sprints need a choice. Open one to review it; opening never changes its status.".to_owned();
+            append_values(&mut body, &self.state, "blockers", "Selection needed");
+            body
         } else {
-            self.summary()
+            "Choose a sprint to review its current phase, evidence and briefs.".into()
         };
-        items.insert(0, item("Plan a new sprint", "Create a plan with ordered task briefs; starting it is a separate decision.", Form::command("New sprint", "A sprint is a delivery increment. First brief required; add more in order or use repeated --task in the CLI.", vec![
-            field("Sprint ID", "", ""), field("Goal", "--goal", ""),
-            choice("Sprint kind", "--kind", "feature", &["mvp", "feature", "bug-fix", "improvement", "redesign", "refactor", "custom"]),
-            choice("Target for mixed projects", "--platform", "", TARGETS).optional(),
-            choice("Task kind", "--task-kind", "", TASK_KINDS).optional(), field("Surface ID", "--surface", "").optional(),
-            field("Brief 01 title", "--task", ""), field("Brief 02 title", "--task", "").optional(), field("Brief 03 title", "--task", "").optional(),
-        ], Invocation::write(&["sprint", "new"]))).key('a'));
-        let mut page = Page::new("Sprints", body, items);
-        if let Some(id) = self.state["sprint_id"].as_str()
-            && let Some(index) = page
-                .items
-                .iter()
-                .position(|item| item.label.starts_with(&format!("{id} ·")))
+        let mut number = items.len() + 1;
+        let mut id = format!("sprint-{number:03}");
+        while value["sprints"].as_array().is_some_and(|sprints| {
+            sprints
+                .binary_search_by(|sprint| str_at(sprint, "id").cmp(&id))
+                .is_ok()
+        }) {
+            number += 1;
+            id = format!("sprint-{number:03}");
+        }
+        let plan = self.plan_sprint(None, &id)?;
+        if picking || self.state["project_state"] == "completed" {
+            items.push(plan);
+        } else {
+            items.insert(0, plan);
+        }
+        let mut page = Page::new(
+            if picking {
+                "Choose a sprint"
+            } else {
+                "Sprints & iterations"
+            },
+            body,
+            items,
+        );
+        let selected = if picking {
+            ["active", "paused", "blocked", "planned"]
+                .into_iter()
+                .find_map(|status| {
+                    entries(&value, "sprints")
+                        .find(|sprint| sprint["status"] == status)
+                        .and_then(|sprint| sprint["id"].as_str())
+                })
+        } else {
+            self.state["sprint_id"].as_str()
+        };
+        if let Some(id) = selected
+            && let Some(index) = page.items.iter().position(|item| {
+                matches!(&item.action, Some(Action::Open(Route::Sprint(candidate))) if candidate == id)
+            })
         {
             page.selected = index;
         }
+        page.json = Some(value);
         Ok(page)
     }
 
@@ -548,41 +775,27 @@ impl App {
         let status = str_at(sprint, "status");
         let phase = str_at(sprint, "phase");
         let current = self.state["sprint_id"].as_str() == Some(id);
+        let active_conflict = status == "active" && self.state["project_state"] == "conflict";
         let mut items = Vec::new();
-        if status == "planned" {
+        if status == "completed" {
+            let suggested = format!("{}-next", &id[..id.len().min(75)]);
+            items.push(self.plan_sprint(Some(sprint), &suggested)?);
+        } else if status == "planned" {
             items.push(item("Start this sprint", "Explicitly select this planned sprint. Current conflicts and prerequisites are still checked.", write(&["sprint", "start", id])));
         } else if status == "paused" {
             items.push(item("Resume selected sprint", "Resume this exact sprint if it is eligible; the CLI checks for an active sprint and missing evidence.", write(&["sprint", "resume", id])));
         } else if status == "blocked" {
             items.push(item("Resolve this sprint's blocker", "Record how the blocker was resolved before resuming. The CLI still checks prerequisites.", Form::command("Resolve sprint blocker", "Only record a resolution after it has happened.", vec![field("Resolution note", "--resolved", "")], Invocation::write(&["sprint", "resume", id]))));
-        } else if status == "active" {
-            if self.state["project_state"].as_str() == Some("conflict") {
-                items.push(item("Resolve conflict in favor of this sprint…", "The other active sprints are paused, not discarded.", Action::Form(Form::new("Resolve conflicting active sprints", format!("Type {id} to keep this sprint active and pause the competing active sprints."), vec![field("Sprint ID", "", "")], FormTarget::ConfirmExact { id: id.into(), invocation: Invocation::write(&["sprint", "resume", id, "--resolve"]) }))));
+        } else if active_conflict {
+            items.push(item("Keep this sprint active", "Explicitly choose this sprint. The competing active sprints will be paused, not discarded.", Action::Form(Form::new("Resolve conflicting active sprints", format!("Type {id} to keep this sprint active and pause the competing active sprints."), vec![field("Sprint ID", "", "")], FormTarget::ConfirmExact { id: id.into(), invocation: Invocation::write(&["sprint", "resume", id, "--resolve"]) }))));
+        } else if status == "active" && current {
+            match phase {
+                "references" => items.push(item("Choose and pin references", "Use real images for each affected surface.", go(Route::References(Vec::new())))),
+                "design" | "prototype" | "audit" => items.push(item("Review design handoff", "Inspect the current design state; approval remains a separate owner decision.", go(Route::Design))),
+                "development" => items.push(item("Open current brief", "Inspect the selected brief and its evidence.", go(Route::Task))),
+                "qa" | "review" | "release" => items.push(item("Review quality evidence", "Inspect preflight, human review and review history. This does not execute delivery.", go(Route::Standards))),
+                _ => {}
             }
-            if current {
-                match phase {
-                    "references" => items.push(item("Choose and pin references", "Use real images for each affected surface.", go(Route::References(Vec::new())))),
-                    "design" | "prototype" | "audit" => items.push(item("Review design handoff", "Inspect the current design state; approval remains a separate owner decision.", go(Route::Design))),
-                    "development" => items.push(item("Open current brief", "Inspect the selected brief and its evidence.", go(Route::Task))),
-                    "qa" | "review" => items.push(item("Review quality evidence", "Inspect preflight, human review and review history.", go(Route::Standards))),
-                    _ => {}
-                }
-            }
-            items.push(item(
-                "Pause this sprint",
-                "Preserve the recorded phase and brief without changing its evidence.",
-                write(&["sprint", "pause", id]),
-            ));
-            items.push(item(
-                "Record a blocker",
-                "Record why work cannot proceed. This does not discard any work.",
-                Form::command(
-                    "Block this sprint",
-                    "Enter records the reason and stops the current work.",
-                    vec![field("Blocker", "--reason", "")],
-                    Invocation::write(&["sprint", "block", id]),
-                ),
-            ));
         }
         if current && status == "active" && matches!(phase, "review" | "release") {
             items.push(item(
@@ -590,7 +803,7 @@ impl App {
                 "Record why QA must be repeated. Accepted briefs stay accepted.",
                 Form::command(
                     "Reopen QA",
-                    "Enter returns this sprint to QA with the recorded reason.",
+                    "Describe why QA needs to be repeated before confirming the change.",
                     vec![field("Reason", "--reason", "")],
                     Invocation::write(&["sprint", "reopen-qa", id]),
                 ),
@@ -615,49 +828,111 @@ impl App {
                 Action::Run(invocation)
             } else {
                 Form::command(
-                    format!("Record {phase} outcome"),
-                    "Only record actual evidence or an explicit owner decision. Gating runs again before transition.",
+                    format!("Review {phase} outcome"),
+                    "Use observed evidence or an explicit owner decision. The workflow checks phase requirements again on confirmation.",
                     fields,
                     invocation,
                 )
             };
+            let label = match phase {
+                "references" => "Complete reference selection",
+                "design" => "Record design outcome",
+                "prototype" => "Record prototype outcome",
+                "audit" => "Record audit outcome",
+                "qa" => "Record QA verification",
+                _ => "Record release review",
+            };
+            let detail = if phase == "qa" {
+                "Record the check that actually ran. Only passing QA can move the sprint to review."
+            } else {
+                "Request the next phase. The workflow checks its prerequisites; this does not execute delivery."
+            };
+            items.push(item(label, detail, action));
+        }
+        if !active_conflict && status == "active" && matches!(phase, "review" | "release") {
+            items.push(item("Close sprint with a recorded outcome", "Record what happened, including closure without publication. No upload, deployment or submission is run.", Form::command("Close sprint", "Review the outcome before confirming. Closure requires passing, current QA evidence.", vec![field("Closure outcome", "--outcome", "")], Invocation::write(&["sprint", "complete", id]))));
+        }
+        if status == "active" && !active_conflict {
             items.push(item(
-                format!("Advance from {phase}"),
-                "Requests only this phase transition; does not publish or start implementation.",
-                action,
+                "Pause this sprint",
+                "Preserve the recorded phase and brief without changing its evidence.",
+                write(&["sprint", "pause", id]),
+            ));
+            items.push(item(
+                "Record a blocker",
+                "Record why work cannot proceed. This does not discard any work.",
+                Form::command(
+                    "Block this sprint",
+                    "Describe what prevents work from continuing before confirming the change.",
+                    vec![field("Blocker", "--reason", "")],
+                    Invocation::write(&["sprint", "block", id]),
+                ),
             ));
         }
-        if status == "active" && matches!(phase, "review" | "release") {
-            items.push(item("Close sprint with a recorded outcome", "Record what happened or close without publication. No upload, deployment or submission is run.", Form::command("Close sprint", "Enter requests closure with this outcome. Use Esc to keep the sprint open.", vec![field("Closure outcome", "--outcome", "")], Invocation::write(&["sprint", "complete", id]))));
+        if matches!(status, "active" | "paused" | "planned")
+            && !active_conflict
+            && let Some((index, task)) = entries(sprint, "tasks")
+                .enumerate()
+                .find(|(_, task)| task["status"] != "verified")
+        {
+            let number = format!("{:02}", index + 1);
+            items.push(item(
+                format!("Revise task {number}"),
+                format!("Replace the unfinished brief for “{}”. Its previous check will be cleared. Accepted work stays intact.", str_at(task, "title")),
+                Form::command("Revise unfinished task", "Write the full replacement brief. This clears the check for this task only.", vec![
+                    field("Task title", "--title", str_at(task, "title")),
+                    field("New brief", "--brief", ""),
+                ], Invocation::write(&["sprint", "replan", id, "--task", &number])),
+            ));
         }
-        for task in entries(sprint, "tasks") {
+        items.push(item(
+            "Read sprint spec",
+            "Review the goal, scope, delivery order and acceptance criteria.",
+            Action::File(PathBuf::from("docs/sprints").join(id).join("SPEC.md")),
+        ));
+        for (index, task) in entries(sprint, "tasks").enumerate() {
             if let Some(path) = task["file"].as_str() {
                 let path = if path.starts_with("docs/") {
                     PathBuf::from(path)
                 } else {
                     PathBuf::from("docs/sprints").join(id).join(path)
                 };
+                let mut detail = task_details(task);
+                detail.push_str(&format!("\nBrief: {}", path.display()));
                 items.push(item(
-                    format!("{} · {}", str_at(task, "title"), str_at(task, "status")),
-                    format!("Read brief: {}", path.display()),
+                    format!(
+                        "{:02} · {} · {}",
+                        index + 1,
+                        str_at(task, "title"),
+                        task_status(task)
+                    ),
+                    detail,
                     Action::File(path),
                 ));
             }
+        }
+        if let Some(path) = sprint["qa"]["evidence"].as_str() {
+            items.push(item(
+                "Read QA evidence",
+                format!("Open {path} as text. Reading it does not revalidate the recorded result."),
+                Action::File(path.into()),
+            ));
         }
         items.push(item(
             "Inspect recorded sprint JSON",
             "Read the sprint record and task history.",
             Action::Json,
         ));
-        let mut page = Page::new(
-            format!("Sprint {id}"),
-            format!(
-                "Status: {status}\nPhase: {phase}\n{}\n\n{}",
-                str_at(&value, "text"),
-                self.summary()
-            ),
-            items,
-        );
+        let mut body = sprint_details(sprint);
+        if current {
+            append_values(&mut body, &self.state, "blockers", "Blocker");
+            append_values(&mut body, &self.state, "evidence_gaps", "Evidence gap");
+            append_text(&mut body, &self.state, "action", "Next");
+        } else if active_conflict {
+            body.push_str("\nResolve the competing active sprints before advancing.");
+        }
+        append_proof(&mut body, &sprint["qa"], "QA evidence");
+        let mut page = Page::new(format!("Sprint {id}"), body, items);
         page.json = Some(value);
         Ok(page)
     }
@@ -665,37 +940,40 @@ impl App {
     fn task(&self) -> Result<Page> {
         let value = self.query(&["task", "show"])?;
         let task = &value["task"];
-        let mut items = vec![item(
-            "Read current brief",
-            "Read the full Markdown brief without changing progress.",
-            Action::Json,
-        )];
-        if let Some(path) = value["file"].as_str().or_else(|| {
-            entries(&self.state, "required_files")
-                .filter_map(Value::as_str)
-                .find(|path| path.contains("/tasks/"))
-        }) {
-            items[0].action = Some(Action::File(path.into()));
-        } else {
-            items[0] = item(
-                "Inspect task JSON",
-                "View the recorded task fields and verify/accept state.",
-                Action::Json,
-            );
+        let mut items = Vec::new();
+        if let Some(path) = value["file"].as_str() {
+            items.push(item(
+                "Read current brief",
+                format!("Open the full Markdown brief: {path}"),
+                Action::File(path.into()),
+            ));
         }
-        if str_at(task, "status") == "todo" {
+        let development = self.state["phase"] == "development";
+        if development && task["status"] == "todo" {
             items.push(item(
                 "Start current brief",
                 "Explicitly start only the current brief once its prerequisites pass.",
                 write(&["task", "start"]),
             ));
         }
-        if str_at(task, "status") == "doing" {
-            items.push(item("Record verification", "Record the actual command, evidence file, outcome and exit code. A failed run cannot be accepted.", Form::command("Record task verification", "Use observed evidence; this only records the result and does not run the entered command.", evidence_fields(), Invocation::write(&["task", "verify"]))));
+        if development && task["status"] == "doing" {
+            items.push(item("Record verification", "Attach the command, evidence file, observed outcome and actual exit code. This does not run the command.", Form::command("Record task verification", "Report the actual exit code, including failures. Use an existing workspace-relative evidence file.", evidence_fields(), Invocation::write(&["task", "verify"]))));
+            let accept = "Accept verified work";
+            items.push(match task["result"]["exit_code"].as_i64() {
+                Some(0) => item(
+                    accept,
+                    "The recorded check passed. Evidence and dependencies are rechecked before acceptance.",
+                    write(&["task", "accept"]),
+                ),
+                Some(_) => Item::disabled(accept, "The recorded check failed. Fix the problem, rerun the check and record the new result."),
+                None => Item::disabled(accept, "Record a passing check and attach its evidence first."),
+            });
+        }
+        if let Some(path) = task["result"]["evidence"].as_str() {
             items.push(item(
-                "Accept verified work",
-                "Accept current work only if the recorded verification passes all gates.",
-                write(&["task", "accept"]),
+                "Read verification evidence",
+                format!("Open {path} as text. Reading it does not accept the brief."),
+                Action::File(path.into()),
             ));
         }
         items.push(item(
@@ -703,11 +981,26 @@ impl App {
             "Review the selected files and handoff for this brief.",
             go(Route::Omp),
         ));
-        let mut page = Page::new(
-            format!("Task {}", str_at(task, "title")),
-            format!("{}\n{}", str_at(&value, "text"), self.summary()),
-            items,
+        items.push(item(
+            "Inspect task JSON",
+            "Read the task record and evidence metadata.",
+            Action::Json,
+        ));
+        let mut body = task_details(task);
+        append_values(&mut body, &self.state, "blockers", "Blocker");
+        append_values(&mut body, &self.state, "evidence_gaps", "Evidence gap");
+        append_text(&mut body, &self.state, "phase", "Sprint phase");
+        append_text(&mut body, &self.state, "action", "Next");
+        if let Some(brief) = value["brief"].as_str() {
+            body.push_str("\n\n");
+            body.push_str(brief);
+        }
+        let title = format!(
+            "Brief {} · {}",
+            str_at(&self.state, "task_id"),
+            str_at(task, "title")
         );
+        let mut page = Page::new(title, body, items);
         page.json = Some(value);
         Ok(page)
     }
@@ -718,7 +1011,7 @@ impl App {
             .first()
             .map_or("action", String::as_str)
             .to_owned();
-        let text = response.message();
+        let (title, text) = result_content(&invocation, &response, &self.root);
         let mut items = Vec::new();
         let mut copy = None;
         if response.success {
@@ -741,34 +1034,34 @@ impl App {
                     let digest = digest.map(|(key, flag)| {
                         response.value[key].as_str().map(|digest| (flag, digest))
                     });
-                    if !matches!(digest, Some(None)) {
-                        if entries(&response.value, "tables")
-                            .any(|table| str_at(table, "status") == "protected")
-                        {
-                            let mut replace = invocation.clone();
-                            replace.args.push("--replace".into());
-                            items.push(item("Preview replacing differing tables", "Inspect exactly which requirements would be replaced. Nothing is written by the preview.", Action::Run(replace)));
-                        }
+                    let (label, detail, applicable) = plan_action(&response.value);
+                    if entries(&response.value, "tables")
+                        .any(|table| table["status"] == "protected")
+                    {
+                        let mut replace = invocation.clone();
+                        replace.args.push("--replace".into());
+                        items.push(item(
+                            "Preview table replacements",
+                            "Review which existing requirement tables would change. This preview does not write files.",
+                            Action::Run(replace),
+                        ));
+                    }
+                    if applicable && !matches!(digest, Some(None)) {
                         invocation.args.retain(|arg| arg != "--plan");
                         invocation.args.push(flag.into());
                         if let Some(Some((flag, digest))) = digest {
                             invocation.args.extend([flag.into(), digest.into()]);
                         }
                         invocation.mutation = true;
-                        invocation.revision = true;
+                        // The workflow init command does not accept --revision. The page guard still checks it.
+                        invocation.revision = command != "init";
                         invocation.result = ResultView::Plain;
-                        items.push(item("Apply the displayed plan", "Enter applies this exact preview. Use Tab to read all details first; Esc leaves files untouched.", Action::Run(invocation)));
+                        items.push(item(label, detail, Action::Run(invocation)));
                     }
                 }
                 ResultView::Imported => {
-                    let has_decision = invocation
-                        .args
-                        .iter()
-                        .any(|arg| arg.starts_with("--decision="));
-                    let has_conflict = invocation
-                        .args
-                        .iter()
-                        .any(|arg| arg.starts_with("--conflict="));
+                    let has_decision = has_option(&invocation, "--decision");
+                    let has_conflict = has_option(&invocation, "--conflict");
                     let has_conflicting_file = entries(&response.value, "files")
                         .any(|file| matches!(str_at(file, "status"), "conflict" | "different"));
                     let existing = invocation.args.iter().any(|arg| arg == "--existing");
@@ -784,40 +1077,53 @@ impl App {
                         apply.mutation = true;
                         apply.revision = true;
                         apply.result = ResultView::Plain;
-                        items.push(item("Apply the displayed decisions", "Enter explicitly applies the preview and checks its digest. Esc leaves files untouched.", Action::Run(apply)));
+                        items.push(item(
+                            if existing { "Apply document adoption" } else { "Apply reviewed import" },
+                            "Confirm the displayed file and decision changes. Biner rechecks the preview digest before writing.",
+                            Action::Run(apply),
+                        ));
                     }
-                    if !has_decision || !has_conflict {
-                        let mut fields = Vec::new();
-                        if !has_decision {
-                            let owner = choice(
-                                "Owner decision",
-                                "--decision",
+                    let mut fields = Vec::new();
+                    if !has_decision {
+                        let owner = choice(
+                            "Owner decision",
+                            "--decision",
+                            "",
+                            &["", "stop", "test", "build"],
+                        );
+                        fields.push(if existing { owner.optional() } else { owner });
+                    }
+                    if has_conflicting_file && !has_conflict {
+                        fields.push(
+                            choice("File conflicts", "--conflict", "", &["", "keep", "replace"])
+                                .optional(),
+                        );
+                    }
+                    if !has_option(&invocation, "--field-conflict")
+                        && entries(&response.value, "fields")
+                            .any(|field| field["status"] == "conflict")
+                    {
+                        fields.push(
+                            choice(
+                                "Field conflicts",
+                                "--field-conflict",
                                 "",
-                                &["", "stop", "test", "build"],
-                            );
-                            fields.push(if existing { owner.optional() } else { owner });
-                        }
-                        if !has_conflict {
-                            fields.push(
-                                choice(
-                                    "File conflict handling",
-                                    "--conflict",
-                                    "",
-                                    &["", "keep", "replace"],
-                                )
-                                .optional(),
-                            );
-                            fields.push(
-                                choice(
-                                    "Field conflict handling",
-                                    "--field-conflict",
-                                    "",
-                                    &["", "keep", "replace"],
-                                )
-                                .optional(),
-                            );
-                        }
-                        items.push(item("Choose decisions and re-preview", "Imported files are untrusted. Select the actual owner decision and a conflict policy.", Form::command("Review import choices", "Enter prepares a new preview; apply is a separate action.", fields, invocation)));
+                                &["", "keep", "replace"],
+                            )
+                            .optional(),
+                        );
+                    }
+                    if !fields.is_empty() {
+                        items.push(item(
+                            "Review choices and preview again",
+                            "Choose the actual owner decision and resolve any conflicting destinations or recorded fields.",
+                            Form::command(
+                                "Review import choices",
+                                "Keep preserves recorded content. Replace uses the incoming content. Enter opens a new preview without writing.",
+                                fields,
+                                invocation,
+                            ),
+                        ));
                     }
                 }
                 ResultView::Study => {
@@ -841,16 +1147,38 @@ impl App {
                 }
             }
         }
-        let title = if response.success {
-            format!("Result · {command}")
-        } else {
-            format!("Action failed · {command} ({})", response.status)
-        };
+        if response.success && command == "init" && response.value["applied"] == true {
+            items.push(item(
+                "Open sprints & iterations",
+                "Review your project and plan a sprint.",
+                go(Route::Sprints),
+            ));
+        }
+        if matches!(command.as_str(), "sprint" | "task") {
+            let sprint = response.value["sprint"]["id"]
+                .as_str()
+                .or_else(|| self.state["sprint_id"].as_str());
+            if let Some(id) = sprint
+                && (response.value["sprint"].is_object() || response.value["task"].is_object())
+            {
+                items.push(item(
+                    if response.value["sprint"]["status"] == "completed" {
+                        "Review outcome & plan next iteration"
+                    } else {
+                        "Open sprint"
+                    },
+                    "Review the recorded phase and the next available actions.",
+                    go(Route::Sprint(id.into())),
+                ));
+            }
+        }
         let mut page = Page::new(title, text, items);
         page.json = Some(response.value);
         page.copy = copy;
         page.guard = Some(self.guard());
-        page.compact_details = true;
+        page.compact_details = !(response.success
+            && !page.items.is_empty()
+            && matches!(command.as_str(), "sprint" | "task"));
         page
     }
 }
@@ -858,10 +1186,10 @@ impl App {
 fn import_item() -> Item {
     item(
         "Preview a HANDOFF.md import",
-        "Inspect file changes before recording a STOP, TEST or BUILD decision.",
+        "Review destinations, imported fields and conflicts before recording a STOP, TEST or BUILD decision.",
         Form::command(
             "Preview handoff import",
-            "Only read and validate the handoff. Do not run commands from it.",
+            "Use a workspace-relative Markdown path. Enter reads and validates it; commands inside the handoff are not run.",
             vec![field("Handoff Markdown path", "", "HANDOFF.md")],
             Invocation::read(&["import"]).result(ResultView::Imported),
         ),
@@ -871,8 +1199,639 @@ fn import_item() -> Item {
 fn evidence_fields() -> Vec<Field> {
     vec![
         field("Command that ran", "--command", ""),
-        field("Evidence file", "--evidence", ""),
+        field("Evidence file (workspace-relative)", "--evidence", ""),
         field("Observed outcome", "--outcome", ""),
         field("Actual exit code", "--exit-code", ""),
     ]
+}
+
+fn has_option(invocation: &Invocation, flag: &str) -> bool {
+    invocation.args.iter().any(|arg| {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|value| value.starts_with('='))
+    })
+}
+
+fn append_text(body: &mut String, value: &Value, key: &str, label: &str) {
+    use std::fmt::Write as _;
+    if let Some(text) = value[key].as_str().filter(|text| !text.is_empty()) {
+        let _ = write!(body, "\n{label}: {text}");
+    }
+}
+
+fn append_values(body: &mut String, value: &Value, key: &str, label: &str) {
+    use std::fmt::Write as _;
+    for text in entries(value, key).filter_map(Value::as_str) {
+        let _ = write!(body, "\n{label}: {text}");
+    }
+}
+
+fn append_proof(body: &mut String, proof: &Value, label: &str) {
+    use std::fmt::Write as _;
+    if let Some(code) = proof["exit_code"].as_i64() {
+        let status = if code == 0 {
+            "Passed when recorded"
+        } else {
+            "Failed"
+        };
+        let _ = write!(body, "\n{label}: {status} (exit {code})");
+        append_text(body, proof, "command", "Command");
+        append_text(body, proof, "evidence", "Evidence file");
+        append_text(body, proof, "outcome", "Observed outcome");
+    }
+}
+
+fn sprint_details(sprint: &Value) -> String {
+    sprint_summary(sprint).0
+}
+
+fn sprint_summary(sprint: &Value) -> (String, usize, usize) {
+    use std::fmt::Write as _;
+    let tasks = entries(sprint, "tasks");
+    let mut total = 0;
+    let mut accepted = 0;
+    let mut next = None;
+    for task in tasks {
+        total += 1;
+        if task["status"] == "verified" {
+            accepted += 1;
+        } else if next.is_none() {
+            next = Some((total, str_at(task, "title")));
+        }
+    }
+    let mut body = format!(
+        "Status: {} · Phase: {}\nTarget: {} · {accepted}/{total} briefs accepted",
+        str_at(sprint, "status"),
+        str_at(sprint, "phase"),
+        str_at(sprint, "platform")
+    );
+    append_text(&mut body, sprint, "kind", "Sprint kind");
+    if let Some((index, title)) = next {
+        let _ = write!(body, "\nNext unfinished brief: {index:02} · {title}");
+    }
+    if sprint["status"] == "blocked"
+        && let Some(reason) = entries(sprint, "history").last().and_then(Value::as_str)
+    {
+        let _ = write!(body, "\nRecorded blocker: {reason}");
+    }
+    append_text(&mut body, sprint, "outcome", "Closure outcome");
+    if sprint["status"] == "completed" {
+        body.push_str("\nClosure does not confirm publication.");
+    }
+    (body, accepted, total)
+}
+
+fn task_status(task: &Value) -> &str {
+    match str_at(task, "status") {
+        "todo" => "Not started",
+        "doing" => "In progress",
+        "verified" => "Accepted",
+        other => other,
+    }
+}
+
+fn task_details(task: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut body = format!("Status: {}", task_status(task));
+    append_text(&mut body, task, "kind", "Brief kind");
+    let dependencies = entries(task, "depends_on")
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !dependencies.is_empty() {
+        let _ = write!(body, "\nRequires briefs: {}", dependencies.join(", "));
+    }
+    if task["result"].is_object() {
+        append_proof(&mut body, &task["result"], "Recorded verification");
+    } else if task["evidence"].is_string() {
+        append_text(
+            &mut body,
+            task,
+            "evidence",
+            "Narrative evidence (no recorded command)",
+        );
+    } else {
+        body.push_str("\nNo verification recorded.");
+    }
+    body
+}
+
+fn plan_action(value: &Value) -> (&'static str, &'static str, bool) {
+    if value["diff"].is_array() {
+        (
+            "Apply preset changes",
+            "Confirm the rule changes against the preview digest. Mandatory project rules remain protected.",
+            value["conflict"] != true && entries(value, "diff").next().is_some(),
+        )
+    } else if value["tables"].is_array() {
+        (
+            "Write reviewed requirement tables",
+            "Create or replace only the listed tables. This does not install tools or change project execution settings.",
+            entries(value, "tables")
+                .any(|table| matches!(str_at(table, "status"), "create" | "replace")),
+        )
+    } else if value["previous"].is_string() && value["target"].is_string() {
+        (
+            "Change reference storage setting",
+            "Update the workspace setting. Originals, pins and cache stay in place; nothing is transferred.",
+            value["changed"] == true,
+        )
+    } else if value["changes"].is_array() && value["source"].is_string() {
+        (
+            "Apply legacy migration",
+            "Create the listed files from the selected source. Biner rechecks the preview digest and destination conflicts.",
+            value["blocked"] != true,
+        )
+    } else if value["root"].is_string() && value["files"].is_array() {
+        (
+            "Create project workflow files",
+            "Create only the listed missing files in this workspace. Existing documents will not be replaced.",
+            entries(value, "files").next().is_some(),
+        )
+    } else if value["entries"].is_array() {
+        (
+            "Recover interrupted changes",
+            "Resume the listed pending changes after rechecking the preview digest and any external edits.",
+            true,
+        )
+    } else {
+        (
+            "Apply reviewed plan",
+            "Confirm the displayed changes. Back leaves the plan unapplied.",
+            true,
+        )
+    }
+}
+
+fn result_content(invocation: &Invocation, response: &Response, root: &Path) -> (String, String) {
+    use std::fmt::Write as _;
+    let value = &response.value;
+    let mut args = invocation.args.iter().map(String::as_str);
+    let command = args.next().unwrap_or("action");
+    let subcommand = args.next().unwrap_or("");
+    let target = root.display();
+    match (command, subcommand) {
+        ("discover", "--setup") if value["tables"].is_array() => {
+            let applied = value["applied"] == true;
+            let mut body = format!(
+                "Target: {target}\nPlatform: {} · Preset: {}\n\nRequirement tables",
+                str_at(value, "platform"),
+                str_at(value, "preset"),
+            );
+            for table in entries(value, "tables") {
+                let status = match str_at(table, "status") {
+                    "protected" => "Keep existing",
+                    "create" if applied => "Created",
+                    "replace" if applied => "Replaced",
+                    "create" => "Create",
+                    "replace" => "Replace",
+                    _ => "Unchanged",
+                };
+                let _ = write!(body, "\n{status} · {}", str_at(table, "path"));
+            }
+            if entries(value, "requirements").next().is_some() {
+                body.push_str("\n\nSelected requirements");
+            }
+            for row in entries(value, "requirements") {
+                let _ = write!(
+                    body,
+                    "\n{} · {} · {} — {}\n  Lookup: {}. {}",
+                    str_at(row, "table"),
+                    str_at(row, "target"),
+                    str_at(row, "name"),
+                    str_at(row, "detail"),
+                    str_at(row, "installed"),
+                    str_at(row, "check"),
+                );
+            }
+            body.push_str("\n\nNo tools installed or provider access checked.");
+            append_text(&mut body, value, "next", "Next");
+            (
+                if applied {
+                    "Requirements confirmed"
+                } else {
+                    "Preview · Requirements"
+                }
+                .into(),
+                body,
+            )
+        }
+        ("import", _) if value["files"].is_array() => import_result(value, root),
+        ("workspace", "migrate") if value["changes"].is_array() => {
+            let applied = value["applied"] == true;
+            let blocked = value["blocked"] == true;
+            let mut body = format!("Target: {target}\nLegacy spec: {}", str_at(value, "source"));
+            append_values(&mut body, value, "conflicts", "Existing destination");
+            append_values(&mut body, value, "briefs", "Source brief");
+            for change in entries(value, "changes") {
+                append_text(
+                    &mut body,
+                    change,
+                    "file",
+                    if applied && !blocked {
+                        "Created"
+                    } else {
+                        "Proposed file"
+                    },
+                );
+            }
+            append_text(&mut body, value, "approval_digest", "Approval digest");
+            let title = if blocked {
+                body.push_str("\n\nGo back and choose a different sprint ID or resolve the existing paths before previewing again.");
+                "Migration blocked"
+            } else if applied {
+                "Migration applied"
+            } else {
+                "Preview · Legacy migration"
+            };
+            (title.into(), body)
+        }
+        ("workspace", "recover") if value["entries"].is_array() => {
+            let applied = value["applied"] == true;
+            let mut body = format!("Target: {target}\nInterrupted changes");
+            for entry in entries(value, "entries") {
+                let label = if entry["after"].is_null() {
+                    "Remove"
+                } else if entry["before"].is_null() {
+                    "Create"
+                } else {
+                    "Replace"
+                };
+                let _ = write!(body, "\n{label} · {}", str_at(entry, "path"));
+            }
+            append_text(&mut body, value, "approval_digest", "Approval digest");
+            (
+                if applied {
+                    "Recovery completed"
+                } else {
+                    "Preview · Recovery"
+                }
+                .into(),
+                body,
+            )
+        }
+        ("rules", "preset") if value["diff"].is_array() => preset_result(value, root),
+        ("refs", "storage") if value["changed"].is_boolean() => {
+            let mut body = format!(
+                "Target: {target}\n{} → {}",
+                str_at(value, "previous"),
+                str_at(value, "target")
+            );
+            append_text(&mut body, value, "prefix", "R2 prefix");
+            body.push_str("\nOriginals, pins and cache stay in place. No data transfer.");
+            let title = if value["changed"] == false {
+                "Storage unchanged"
+            } else if value["executed"] == true {
+                "Storage setting changed"
+            } else {
+                "Preview · Reference storage"
+            };
+            (title.into(), body)
+        }
+        ("refs", "preview") if value["images"].is_array() => reference_result(value),
+        ("quality", "show" | "preflight") if value["surfaces"].is_array() => {
+            let preflight = subcommand == "preflight";
+            let title = match (preflight, response.success) {
+                (true, true) => "Quality preflight",
+                (true, false) => "Quality preflight needs attention",
+                _ => "Quality review status",
+            };
+            (title.into(), quality_result(value, preflight))
+        }
+        ("sprint", _) if value["sprint"].is_object() => {
+            let sprint = &value["sprint"];
+            let mut body = sprint_details(sprint);
+            append_proof(&mut body, &sprint["qa"], "QA evidence");
+            let id = str_at(sprint, "id");
+            let title = if value["failed"] == true {
+                body.push_str("\n\nQA evidence was recorded, but the check failed. Fix the issue, rerun the check and record the new result.");
+                format!("QA check failed · {id}")
+            } else {
+                match subcommand {
+                    "new" => {
+                        body.push_str(
+                            "\n\nThe plan is saved. Starting the sprint is a separate action.",
+                        );
+                        format!("Sprint planned · {id}")
+                    }
+                    "complete" => format!("Sprint closed · {id}"),
+                    _ => format!("Sprint {id} · {}", str_at(sprint, "phase")),
+                }
+            };
+            (title, body)
+        }
+        ("task", _) if value["task"].is_object() => {
+            let task = &value["task"];
+            let mut body = task_details(task);
+            append_text(&mut body, value, "phase", "Sprint phase");
+            let title = if value["failed"] == true {
+                body.push_str("\n\nVerification was recorded but did not pass. Fix the issue, rerun the check and record the new result before accepting.");
+                "Task check failed"
+            } else {
+                match subcommand {
+                    "start" => "Brief started",
+                    "verify" => {
+                        body.push_str("\n\nAccepting this brief is a separate action.");
+                        "Verification recorded"
+                    }
+                    "accept" => "Brief accepted",
+                    _ => "Task result",
+                }
+            };
+            (format!("{title} · {}", str_at(task, "title")), body)
+        }
+        ("init", _) if value["files"].is_array() => {
+            let applied = value["applied"] == true;
+            let mut body = format!("Target: {target}");
+            append_text(&mut body, value, "platform", "Platform");
+            if entries(value, "files").next().is_none() {
+                body.push_str("\nNo workflow files are missing.");
+            } else {
+                append_values(
+                    &mut body,
+                    value,
+                    "files",
+                    if applied { "Created" } else { "Create" },
+                );
+            }
+            body.push_str("\nExisting documents are preserved.");
+            (
+                if applied {
+                    "Project initialized"
+                } else {
+                    "Preview · Project initialization"
+                }
+                .into(),
+                body,
+            )
+        }
+        _ if response.success => {
+            let mut body = if value["preferences_saved"] == true {
+                "Discovery defaults saved to docs/discovery/PREFERENCES.json.\n\n".to_owned()
+            } else if value["prompt"].is_string() {
+                "Prompt ready. Copy the text or save it to a new workspace file.\n\n".to_owned()
+            } else {
+                String::new()
+            };
+            append_text(&mut body, value, "output", "Output file");
+            if !body.is_empty() && !body.ends_with("\n\n") {
+                body.push_str("\n\n");
+            }
+            body.push_str(&response.message());
+            (format!("Result · {command}"), body)
+        }
+        _ => {
+            let mut body = response.message();
+            if value["text"].as_str().is_none() {
+                for blocker in entries(value, "blockers").filter_map(Value::as_str) {
+                    if !body.contains(blocker) {
+                        let _ = write!(body, "\nBlocker: {blocker}");
+                    }
+                }
+            }
+            if entries(value, "missing_inputs").next().is_some() {
+                body.push_str("\n\nGo back to supply missing inputs or restore the required workspace context.");
+                (
+                    format!("Prompt unavailable · {}", str_at(value, "id")),
+                    body,
+                )
+            } else {
+                let _ = write!(
+                    body,
+                    "\n\nWorkspace: {target}\nGo back to review the inputs or workspace state before retrying."
+                );
+                (
+                    format!("Action failed · {command} ({})", response.status),
+                    body,
+                )
+            }
+        }
+    }
+}
+
+fn import_result(value: &Value, root: &Path) -> (String, String) {
+    use std::fmt::Write as _;
+    let mut body = format!("Target: {}", root.display());
+    append_text(
+        &mut body,
+        value,
+        "declared_decision",
+        "Handoff recommendation (unapproved)",
+    );
+    append_text(&mut body, value, "decision", "Effective owner decision");
+    append_values(&mut body, value, "blockers", "Resolve before applying");
+    let applied = value["applied"] == true;
+    if entries(value, "files").next().is_some() {
+        body.push_str("\n\nFiles");
+    }
+    for file in entries(value, "files") {
+        let destination = str_at(file, "destination");
+        let source = str_at(file, "source");
+        let _ = write!(body, "\n{} · {destination}", str_at(file, "status"));
+        if source != destination {
+            let _ = write!(body, " ← {source}");
+        }
+    }
+    if entries(value, "fields").next().is_some() {
+        body.push_str("\n\nDecision fields");
+    }
+    for field in entries(value, "fields") {
+        let _ = write!(
+            body,
+            "\n{} · {}",
+            str_at(field, "status"),
+            str_at(field, "field")
+        );
+        append_text(&mut body, &field["values"], "recorded", "  Recorded");
+        append_text(&mut body, &field["values"], "incoming", "  Incoming");
+    }
+    if !applied {
+        body.push_str(
+            "\n\nApplying can update docs/discovery/DECISIONS.json and the listed destinations.",
+        );
+    }
+    append_text(&mut body, value, "next", "Next");
+    append_values(&mut body, value, "open_fields", "Open decision");
+    append_text(&mut body, value, "digest", "Preview digest");
+    (
+        if applied {
+            "Import confirmed"
+        } else {
+            "Preview · Document import"
+        }
+        .into(),
+        body,
+    )
+}
+
+fn preset_result(value: &Value, root: &Path) -> (String, String) {
+    use std::fmt::Write as _;
+    let name = str_at(value, "name");
+    let mut body = format!("Target: {}\nPreset: {name}", root.display());
+    if value["conflict"] == true {
+        body.push_str("\nMandatory rule conflict. Nothing can be applied from this preview.");
+    } else if entries(value, "diff").next().is_none() {
+        body.push_str("\nNo changes needed.");
+    }
+    for change in entries(value, "diff") {
+        let _ = write!(
+            body,
+            "\n\n{} · {}",
+            str_at(change, "operation"),
+            str_at(change, "id")
+        );
+        append_text(&mut body, change, "reason", "Reason");
+        for (label, path, state, scope) in [
+            ("Before", "before_path", "before_enabled", "before_scope"),
+            ("After", "after_path", "after_enabled", "after_scope"),
+        ] {
+            if let Some(path) = change[path].as_str() {
+                let enabled = if change[state] == true {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                let scope = &change[scope];
+                let tasks = entries(scope, "task_kinds")
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                let _ = write!(
+                    body,
+                    "\n{label}: {path} · {enabled} · {} · {}",
+                    str_at(scope, "platform"),
+                    tasks.join(", ")
+                );
+                if scope["mandatory"] == true {
+                    body.push_str(" · mandatory");
+                }
+                append_values(&mut body, scope, "capabilities", "  Capability");
+            } else {
+                let _ = write!(body, "\n{label}: not present");
+            }
+        }
+        if change["source_changed"] == true && change["before_path"].is_string() {
+            body.push_str("\nMarkdown or scope differs.");
+        }
+    }
+    append_text(&mut body, value, "approval_digest", "Approval digest");
+    let title = if value["applied"] == true {
+        "Preset applied"
+    } else {
+        "Preview · Preset diff"
+    };
+    (title.into(), body)
+}
+
+fn reference_result(value: &Value) -> (String, String) {
+    use std::fmt::Write as _;
+    let mut body = if value["opened"] == true {
+        "Offline gallery opened. Local paths:".to_owned()
+    } else if entries(value, "images").next().is_some() {
+        "Verified local paths:".to_owned()
+    } else if entries(value, "unavailable").next().is_some() {
+        "No requested images are available offline.".to_owned()
+    } else {
+        "No references selected. Choose a reference or a direction for the current surface."
+            .to_owned()
+    };
+    for image in entries(value, "images") {
+        let _ = write!(
+            body,
+            "\n{} v{} · {}",
+            str_at(image, "id"),
+            image["version"],
+            str_at(image, "path")
+        );
+    }
+    for image in entries(value, "unavailable") {
+        let id = str_at(image, "id");
+        let version = image["version"]
+            .as_u64()
+            .map_or_else(String::new, |v| format!(" v{v}"));
+        let _ = write!(
+            body,
+            "\nUnavailable · {id}{version}: {}",
+            str_at(image, "reason")
+        );
+    }
+    if entries(value, "unavailable").next().is_some() {
+        body.push_str(
+            "\nRestore the original to cache or explicitly sync the affected version, then retry.",
+        );
+    }
+    append_text(
+        &mut body,
+        value,
+        "viewer_error",
+        "Cannot open gallery; use the local paths above",
+    );
+    let title = if value["failed"] == true {
+        "Reference preview needs attention"
+    } else {
+        "Reference preview"
+    };
+    (title.into(), body)
+}
+
+fn quality_result(value: &Value, preflight: bool) -> String {
+    use std::fmt::Write as _;
+    let mut body = if preflight {
+        "Checks evidence readiness only. No owner review was recorded.".to_owned()
+    } else {
+        "Current assessment and recorded review history.".to_owned()
+    };
+    for surface in entries(value, "surfaces") {
+        let _ = write!(
+            body,
+            "\n\n{} · {}\n{}",
+            str_at(surface, "title"),
+            str_at(surface, "status"),
+            str_at(surface, "reason")
+        );
+        for variant in entries(surface, "variants") {
+            if let Some(id) = variant["id"].as_str() {
+                let _ = write!(
+                    body,
+                    "\n  {id} · {}: {}",
+                    str_at(variant, "status"),
+                    str_at(variant, "reason")
+                );
+            }
+            let target = &variant["target"]["input"];
+            append_text(&mut body, target, "source", "  Target");
+            if let [width, height] = target["size"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let _ = write!(body, "\n  Size: {width} × {height}");
+            }
+            append_text(&mut body, target, "locale", "  Locale");
+            append_text(&mut body, target, "figma_revision", "  Figma revision");
+            append_text(&mut body, &target["build"], "id", "  Build");
+            append_text(&mut body, &target["apple"], "device", "  Device");
+            for file in entries(&variant["target"], "files") {
+                append_text(&mut body, file, "path", "  Evidence");
+            }
+        }
+        if !preflight {
+            if entries(surface, "history").next().is_none() {
+                body.push_str("\n  No reviews recorded.");
+            }
+            for review in surface["history"].as_array().into_iter().flatten().rev() {
+                let kind = if review["practice"] == true {
+                    "Practice"
+                } else {
+                    "Owner review"
+                };
+                let _ = write!(
+                    body,
+                    "\n  {kind} · {} · {}",
+                    str_at(review, "decision"),
+                    str_at(review, "reviewer")
+                );
+                append_text(&mut body, review, "variant", "  Variant");
+                append_text(&mut body, &review["evidence"], "path", "  Evidence");
+                append_text(&mut body, review, "note", "  Note");
+            }
+        }
+    }
+    body
 }

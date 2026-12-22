@@ -53,7 +53,7 @@ impl Platform {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
-    /// Open the interactive workflow (terminal only).
+    /// Open the terminal guide. Press M for the workflow map or I for sprints and iterations.
     Tui {
         #[arg(long)]
         project: Option<PathBuf>,

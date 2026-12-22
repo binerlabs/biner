@@ -1,4 +1,4 @@
-# Local workspace quickstart · Biner 0.23.0 / revision 9
+# Local workspace quickstart · Biner 0.25.0 / revision 9
 
 Build from `biner-cli/` with `cargo build --release --locked`. Use that exact binary, not an older PATH installation. No background service, cloud account, Xcode or simulator is required for the workspace engine. `biner capabilities --json` describes compiled support, not tool readiness.
 
@@ -67,6 +67,18 @@ biner task accept
 `docs/sprints/<id>/STATE.json` schema 1 is authoritative. IDs use 1–80 ASCII letters, digits, `_` or `-`. A sprint has `schema`, `id` matching its directory, `platform` (`Web` or `iOS`), `status` (`planned`, `active`, `paused`, `blocked`, `completed`), `phase` and an ordered `tasks` array. The sample shows the minimum active record. Supply a nonempty `SPEC.md` and 1–99 nonempty `tasks/NN-slug.md` briefs numbered from 01. Each task has `file`, `title`, `status` (`todo`, `doing`, `verified`), optional `kind` (`ui`, `logic`, `export`, `bug-fix`), `depends_on` (earlier two-digit IDs), narrative `evidence` for verified work and a `result` for new checks. Legacy narrative-only evidence is reported as a gap and cannot satisfy QA. Only a contiguous prefix may be verified. Optional sprint fields: `kind`, `surfaces`, `capabilities`, `qa`, `history`, `outcome`. Milestones may span many sprints; use `docs/ROADMAP.md` for later scope. Kinds: `mvp`, `feature`, `bug-fix`, `improvement`, `redesign`, `refactor`, `custom`. Repeat `--capability ID` for explicitly selected rule scopes, not a claim of installation.
 
 Visual work (`--surface app-ui`, for example) starts in `references`. Pin the selected images, then `sprint advance`. Record `--outcome` at design, prototype and audit. A current reviewed handoff is required to leave audit. Approval alone never starts development. Nonvisual tasks start directly in development. All briefs verified means QA, never delivery. Record QA with `sprint advance` and the same four verification flags. Only a passing result reaches review. Review scoped real visual checks before `sprint advance --outcome 'Reviewed the candidate'` to enter release planning. `sprint reopen-qa --reason 'Build changed'` invalidates the QA decision. `sprint hold` pauses; `sprint complete --outcome 'Closed locally without publication'` closes after passed QA without any external action. Use separate provider plans, specific approvals, read-back and status checks. An upload is not processing, submission, review or availability.
+
+## Plan a follow-up
+
+In 0.25.0, press **I**, open a completed sprint and press **N**. Or, after `001-import` is closed:
+
+```sh
+biner sprint new 002-import --after 001-import --kind improvement \
+  --goal 'Make large imports faster' --task 'Batch the reads' \
+  --acceptance 'Import 1000 lines without changing their order'
+```
+
+`--after` requires a completed sprint with a readable, nonempty spec in this project. It adds a relative link to the new `SPEC.md`. It does not copy tasks, scope, approvals or evidence. The new sprint stays planned and does not interrupt active work. Choose visual surfaces and the target for a mixed project explicitly. On builds without `--after`, create a separate plan with `sprint new` and mention the prior ID in the goal.
 
 ## Migration and recovery
 

@@ -192,17 +192,31 @@ fn local_modes(slave: &File) -> libc::tcflag_t {
 fn bare_tui_keeps_resume_disabled_and_handles_resize_escape_and_ctrl_c() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Session::start(root.path(), false, None);
-    tui.see("BINER  /  Home");
-    tui.see("Resume sprint (unavailable)");
-    tui.key(b"\x1b[A");
-    tui.key(ENTER);
+    tui.see("Start discovery");
+    tui.key(b"/resume");
+    tui.see("/ resume");
     tui.see("Only an eligible active or paused sprint can resume");
+    tui.key(ENTER);
     tui.resize(112, 28);
-    tui.see("Details");
+    tui.see("/ resume");
+    tui.see("\x1b[28;1H");
+    tui.key(ESC);
+    tui.see("Start discovery");
     tui.key(b"m");
     tui.see("BINER  /  Workflow map");
+    tui.see("Plan the next iteration");
     tui.key(ESC);
-    tui.see("BINER  /  Home");
+    tui.see("Start discovery");
+    tui.key(b"i");
+    tui.see("BINER  /  Sprints & iterations");
+    tui.see("Set up a project");
+    tui.key(ESC);
+    tui.see("Start discovery");
+    tui.key(b"o");
+    tui.see("BINER  /  OMP context");
+    tui.see("Proposed reading order");
+    tui.key(ESC);
+    tui.see("Start discovery");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     tui.restores_and_exits(b"\x03");
 }
@@ -217,7 +231,7 @@ fn explicit_tui_recovers_from_clipboard_failure_and_preserves_editor_changes() {
     fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut tui = Session::start(&root, true, Some(&editor));
-    tui.see("BINER  /  Home");
+    tui.see("Start discovery");
     tui.key(ENTER);
     tui.see("BINER  /  Discovery");
     tui.key(ENTER);
@@ -232,17 +246,22 @@ fn explicit_tui_recovers_from_clipboard_failure_and_preserves_editor_changes() {
     tui.see("BINER  /  Save prompt");
     tui.key(b"fallback.md");
     tui.key(ENTER);
+    tui.see("Confirm  /  Save prompt");
+    assert!(!root.join("fallback.md").exists());
+    tui.key(b"\x1b[C\r");
     tui.see("BINER  /  Result · discover");
     let fallback = fs::read_to_string(root.join("fallback.md")).unwrap();
     assert!(fallback.contains("Local indie makers"));
 
     tui.key(b"h");
-    tui.see("BINER  /  Home");
+    tui.see("Start discovery");
     tui.key(ENTER);
     tui.see("BINER  /  Discovery");
     tui.key(b"l");
     tui.see("BINER  /  Prompt Library");
     tui.key(b"e");
+    tui.see("Confirm  /  Export");
+    tui.key(b"\x1b[C\r");
     tui.see("BINER  /  Result · prompts");
     tui.key(b"e");
     tui.see(LEAVE);
@@ -251,6 +270,120 @@ fn explicit_tui_recovers_from_clipboard_failure_and_preserves_editor_changes() {
     assert!(library.ends_with("\n \n"));
     assert!(serde_json::from_str::<serde_json::Value>(&library).is_ok());
     tui.key(b"h");
-    tui.see("BINER  /  Home");
+    tui.see("Start discovery");
+    tui.restores_and_exits(ESC);
+}
+
+#[test]
+fn iteration_from_history_is_reviewable_and_never_starts_itself() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(BINER)
+            .current_dir(root.path())
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    run(&[
+        "init",
+        "--platform",
+        "web",
+        "--name",
+        "Reading",
+        "--execute",
+    ]);
+    run(&[
+        "sprint",
+        "new",
+        "first",
+        "--goal",
+        "Import",
+        "--task",
+        "Read a list",
+    ]);
+    run(&["sprint", "start", "first"]);
+    run(&["task", "start"]);
+    fs::write(root.path().join("check.log"), "fixture result").unwrap();
+    for (command, action) in [("task", "verify"), ("sprint", "advance")] {
+        run(&[
+            command,
+            action,
+            "--command",
+            "fixture",
+            "--exit-code",
+            "0",
+            "--evidence",
+            "check.log",
+            "--outcome",
+            "passed",
+        ]);
+        if command == "task" {
+            run(&["task", "accept"]);
+        }
+    }
+    run(&["sprint", "complete", "--outcome", "Imported locally"]);
+    let mut tui = Session::start(root.path(), true, None);
+    tui.see("Plan the next iteration");
+    tui.key(b"i");
+    tui.see("1/1  completed");
+    tui.key(ENTER);
+    tui.see("Plan next iteration");
+    tui.key(b"n");
+    tui.see("After first: Imported locally");
+    tui.key(b"Faster imports\tBatch reads\r");
+    tui.see("Iteration of: first");
+    tui.key(ENTER);
+    tui.see("Faster imports");
+    assert!(!root.path().join("docs/sprints/first-next").exists());
+    tui.key(ENTER);
+    tui.see("Confirm  /  Plan next iteration");
+    tui.key(b"\x1b[C\r");
+    tui.see("Sprint planned · first-next");
+    tui.key(ENTER);
+    tui.see("Start this sprint");
+    tui.restores_and_exits(b"\x03");
+    let next = run(&["next"]);
+    assert_eq!(next["project_state"], "planned");
+    assert_eq!(next["progress"]["verified"], 0);
+    let plan = run(&["sprint", "show", "first-next"]);
+    assert_eq!(plan["sprint"]["kind"], "improvement");
+    assert!(plan["spec"].as_str().unwrap().contains("../first/SPEC.md"));
+}
+
+#[test]
+fn folder_preview_can_be_cancelled_and_a_switch_reloads_the_project() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("東京");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("package.json"), "{}").unwrap();
+    let mut tui = Session::start(root.path(), true, None);
+    tui.see("Start discovery");
+    tui.key(b"w");
+    tui.see("Switch working directory");
+    tui.key(b"/missing\r");
+    tui.see("Cannot open");
+    tui.key(ESC);
+    tui.see("Start discovery");
+    tui.key(b"w");
+    tui.see("Switch working directory");
+    tui.key("/東京".as_bytes());
+    tui.see("東京");
+    tui.key(ENTER);
+    tui.see("Candidate:");
+    tui.key(b"q");
+    tui.key(ENTER);
+    tui.see("Switch working directory");
+    tui.key(ENTER);
+    tui.see("Resolved root:");
+    tui.key(b"\x1b[C\r");
+    tui.see("Review existing project");
+    assert_eq!(fs::read_dir(project).unwrap().count(), 1);
     tui.restores_and_exits(ESC);
 }

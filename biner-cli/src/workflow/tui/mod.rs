@@ -1,5 +1,7 @@
 //! Terminal workflow navigator. Project changes go through the same CLI as scripts.
 
+mod journey;
+mod navigation;
 mod pages;
 mod render;
 
@@ -8,6 +10,10 @@ use std::{
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,6 +25,7 @@ use crossterm::{
 };
 use serde_json::Value;
 
+use navigation::Overlay;
 use render::Terminal;
 
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -50,6 +57,10 @@ fn session(project: Option<&Path>) -> Result<()> {
         physical
     };
     let mut app = App::new(cwd, root, project.is_some())?;
+    #[cfg(unix)]
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        signal_hook::flag::register(signal, app.cancelled.clone()).map_err(|e| e.to_string())?;
+    }
     let mut terminal = Terminal::new();
     terminal.enter().map_err(|error| error.to_string())?;
     let mut last_branch_check = Instant::now();
@@ -58,6 +69,9 @@ fn session(project: Option<&Path>) -> Result<()> {
             .draw(&app, None)
             .map_err(|error| error.to_string())?;
         loop {
+            if app.cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if event::poll(Duration::from_millis(250)).map_err(|error| error.to_string())? {
                 let input = event::read().map_err(|error| error.to_string())?;
                 match app.input(input) {
@@ -66,12 +80,20 @@ fn session(project: Option<&Path>) -> Result<()> {
                     Input::Quit => return Ok(()),
                     Input::Act(action) => {
                         app.perform(action, &mut terminal);
-                        if app.cancelled {
+                        if app.cancelled.load(Ordering::Relaxed) {
                             return Ok(());
                         }
                         break;
                     }
                 }
+            }
+            // Some PTY controllers update TIOCGWINSZ without delivering SIGWINCH
+            // to the foreground process. Reconcile on idle, never rebuild the page.
+            if let Ok(size) = terminal::size()
+                && size != app.size
+            {
+                app.size = size;
+                break;
             }
             if last_branch_check.elapsed() >= Duration::from_millis(750) {
                 last_branch_check = Instant::now();
@@ -109,6 +131,8 @@ fn branch_head(cwd: &Path) -> Option<(PathBuf, String)> {
 
 #[derive(Clone)]
 enum Action {
+    Palette,
+    Switch { cwd: PathBuf, root: PathBuf },
     Open(Route),
     Form(Box<Form>),
     Run(Invocation),
@@ -121,7 +145,7 @@ enum Action {
     Refresh,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Route {
     Home,
     Map,
@@ -216,6 +240,7 @@ struct Item {
     label: String,
     detail: String,
     key: Option<char>,
+    badge: Option<&'static str>,
     action: Option<Action>,
 }
 
@@ -225,6 +250,7 @@ impl Item {
             label: label.into(),
             detail: detail.into(),
             key: None,
+            badge: None,
             action: Some(action),
         }
     }
@@ -234,6 +260,7 @@ impl Item {
             label: label.into(),
             detail: detail.into(),
             key: None,
+            badge: None,
             action: None,
         }
     }
@@ -284,12 +311,14 @@ struct Form {
     fields: Vec<Field>,
     selected: usize,
     cursor: usize,
+    edited: bool,
     target: FormTarget,
     expected: Option<Guard>,
 }
 
 #[derive(Clone)]
 enum FormTarget {
+    Search,
     Run(Invocation),
     Directory,
     RulesFilter,
@@ -311,6 +340,7 @@ impl Form {
             fields,
             selected: 0,
             cursor,
+            edited: false,
             target,
             expected: None,
         })
@@ -376,6 +406,7 @@ impl Form {
             FormTarget::RulesFilter => Ok(Action::Open(Route::Rules(args))),
             FormTarget::ReferenceFilter => Ok(Action::Open(Route::References(args))),
             FormTarget::ConfirmExact { .. } => unreachable!("handled before parsing fields"),
+            FormTarget::Search => unreachable!("palette handles search selection"),
         }
     }
 
@@ -399,6 +430,7 @@ impl Form {
                         _ => return false,
                     };
                     field.value = field.choices[next].into();
+                    self.edited = true;
                     self.cursor = field.value.len();
                     return true;
                 }
@@ -423,11 +455,13 @@ impl Form {
                     KeyCode::End => self.cursor = value.len(),
                     KeyCode::Backspace => {
                         let prev = before();
+                        self.edited |= prev != self.cursor;
                         value.drain(prev..self.cursor);
                         self.cursor = prev;
                     }
                     KeyCode::Delete => {
                         let next = after();
+                        self.edited |= self.cursor != next;
                         value.drain(self.cursor..next);
                     }
                     KeyCode::Char(ch)
@@ -437,6 +471,7 @@ impl Form {
                                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
                         value.insert(self.cursor, ch);
+                        self.edited = true;
                         self.cursor += ch.len_utf8();
                     }
                     _ => return false,
@@ -451,6 +486,7 @@ struct Page {
     title: String,
     body: String,
     items: Vec<Item>,
+    more: Vec<Item>,
     selected: usize,
     scroll: usize,
     compact_details: bool,
@@ -467,6 +503,7 @@ impl Page {
             title: title.into(),
             body: body.into(),
             items,
+            more: Vec::new(),
             selected: 0,
             scroll: 0,
             compact_details: false,
@@ -478,18 +515,35 @@ impl Page {
         }
     }
 
-    fn details(&self) -> String {
-        if let Some(item) = self.items.get(self.selected) {
-            if self.body.is_empty() {
-                item.detail.clone()
-            } else if item.detail.is_empty() {
-                self.body.clone()
-            } else {
-                format!("{}\n\n{}", item.detail, self.body)
+    fn restore(&mut self, previous: &Page) {
+        let Some(old) = previous.items.get(previous.selected) else {
+            self.scroll = previous.scroll;
+            return;
+        };
+        let same = |item: &Item| match (&old.action, &item.action) {
+            _ if self.route == Some(Route::Map) => old.label == item.label,
+            (Some(Action::Open(Route::Rule(a, _))), Some(Action::Open(Route::Rule(b, _)))) => {
+                a == b
             }
-        } else {
-            self.body.clone()
+            (Some(Action::Open(a)), Some(Action::Open(b))) => a == b,
+            _ => old.label == item.label && old.action.is_some() == item.action.is_some(),
+        };
+        if let Some(index) = self.items.iter().position(same) {
+            self.selected = index;
+            self.scroll = previous.scroll;
+            self.compact_details = previous.compact_details;
+        } else if let Some(index) = self.items.iter().position(|item| item.action.is_some()) {
+            self.selected = index;
         }
+    }
+
+    // A document is the destination itself, not a preview opened with Tab.
+    fn reading_document(&self) -> bool {
+        self.compact_details
+            && matches!(
+                self.route,
+                None | Some(Route::Omp | Route::Standard(_) | Route::Rule(_, _))
+            )
     }
 }
 
@@ -501,9 +555,10 @@ struct App {
     state: Value,
     branch: Option<(PathBuf, String)>,
     pages: Vec<Page>,
+    overlay: Option<Overlay>,
     message: String,
     size: (u16, u16),
-    cancelled: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -533,9 +588,10 @@ impl App {
             state,
             branch,
             pages: Vec::new(),
+            overlay: None,
             message: String::new(),
             size: terminal::size().unwrap_or((80, 24)),
-            cancelled: false,
+            cancelled: Arc::default(),
         };
         app.pages.push(app.page(Route::Home));
         Ok(app)
@@ -566,10 +622,20 @@ impl App {
         } else {
             super::locate(&self.cwd)?
         };
-        self.state = super::next(&root);
+        let state = super::next(&root);
+        let branch = branch_head(&self.cwd);
+        let changed = self.root != root || self.branch != branch || self.state != state;
+        if changed {
+            self.overlay = None;
+        }
+        self.state = state;
         self.root = root;
-        self.branch = branch_head(&self.cwd);
-        self.pages[0] = self.page(Route::Home);
+        self.branch = branch;
+        let mut home = self.page(Route::Home);
+        if !changed {
+            home.restore(&self.pages[0]);
+        }
+        self.pages[0] = home;
         Ok(())
     }
 
@@ -578,13 +644,16 @@ impl App {
             return Input::Quit;
         }
         self.message.clear();
+        let from_map = self.current().route == Some(Route::Map);
         match direction {
             Direction::Back => {
                 self.pages.pop();
             }
             Direction::Home => self.pages.truncate(1),
         }
-        self.refresh();
+        if !from_map {
+            self.refresh();
+        }
         Input::Redraw
     }
 
@@ -596,9 +665,8 @@ impl App {
         if self.pages.len() > 1
             && let Some(route) = self.current().route.clone()
         {
-            let index = self.current().selected;
             let mut page = self.page(route);
-            page.selected = index.min(page.items.len().saturating_sub(1));
+            page.restore(self.current());
             *self.current_mut() = page;
         }
     }
@@ -623,15 +691,35 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return Input::Quit;
         }
+        if (self.size.0 < 24 || self.size.1 < 8) && key.code != KeyCode::Esc {
+            return Input::Stay;
+        }
+        if self.overlay.is_some() {
+            return self.overlay_key(key);
+        }
         if key.code == KeyCode::Esc {
+            if self.current().compact_details
+                && !self.current().reading_document()
+                && !self.current().items.is_empty()
+            {
+                self.current_mut().compact_details = false;
+                return Input::Redraw;
+            }
             return self.navigate(Direction::Back);
         }
         self.message.clear();
         if let Some(form) = self.current_mut().form.as_mut() {
             return if key.code == KeyCode::Enter {
                 match form.enter() {
-                    Ok(action) => Input::Act(action),
+                    Ok(action) => self.invoke(action, self.current().title.clone()),
                     Err(error) => {
+                        if let Some(index) = form
+                            .fields
+                            .iter()
+                            .position(|f| f.required && f.value.trim().is_empty())
+                        {
+                            form.select(index);
+                        }
                         self.message = error;
                         Input::Redraw
                     }
@@ -642,8 +730,11 @@ impl App {
                 Input::Stay
             };
         }
-        if ctrl && key.code == KeyCode::Char('r') {
-            return Input::Act(Action::Refresh);
+        if let KeyCode::Char(ch) = key.code
+            && ch != ' '
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            return self.shortcut(ch, ctrl);
         }
         let size = self.size;
         let scroll_by = usize::from(size.1.saturating_sub(8)).max(1);
@@ -662,7 +753,7 @@ impl App {
             KeyCode::Down if is_detail => {
                 page.scroll = (page.scroll + 1).min(render::detail_limit(page, size))
             }
-            KeyCode::PageUp | KeyCode::PageDown if !is_detail && size.0 < render::SPLIT_WIDTH => {
+            KeyCode::PageUp | KeyCode::PageDown if !is_detail && !render::split(page, size) => {
                 page.selected = if key.code == KeyCode::PageUp {
                     page.selected.saturating_sub(scroll_by)
                 } else {
@@ -674,7 +765,9 @@ impl App {
                 page.scroll = (page.scroll + scroll_by).min(render::detail_limit(page, size))
             }
             KeyCode::Home => {
-                page.selected = 0;
+                if !is_detail {
+                    page.selected = 0;
+                }
                 page.scroll = 0;
             }
             KeyCode::End => {
@@ -693,38 +786,14 @@ impl App {
                 page.compact_details = false;
                 page.scroll = 0;
             }
-            KeyCode::Enter | KeyCode::Char(' ') if !page.compact_details => {
+            KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(item) = page.items.get(page.selected) {
                     if key.code == KeyCode::Char(' ') && item.key != Some(' ') {
                         return Input::Stay;
                     }
-                    if let Some(action) = &item.action {
-                        return Input::Act(action.clone());
-                    }
-                    self.message = item.detail.clone();
+                    let item = item.clone();
+                    return self.select_item(item);
                 }
-            }
-            KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                let ch = ch.to_ascii_lowercase();
-                if let Some(action) = page
-                    .items
-                    .iter()
-                    .find(|item| item.key == Some(ch))
-                    .and_then(|item| item.action.clone())
-                {
-                    return Input::Act(action);
-                }
-                return match ch {
-                    'h' => self.navigate(Direction::Home),
-                    'm' => Input::Act(Action::Open(Route::Map)),
-                    'r' => Input::Act(Action::Open(Route::Rules(Vec::new()))),
-                    'o' => Input::Act(Action::Open(Route::Omp)),
-                    'q' => Input::Act(Action::Open(Route::Standards)),
-                    'w' => Input::Act(self.directory_form()),
-                    'c' if self.current().copy.is_some() => Input::Act(Action::Copy),
-                    'j' if self.current().json.is_some() => Input::Act(Action::Json),
-                    _ => Input::Stay,
-                };
             }
             _ => return Input::Stay,
         }
@@ -734,7 +803,7 @@ impl App {
     fn directory_form(&self) -> Action {
         Action::Form(Form::new(
             "Switch working directory",
-            "Relative paths are resolved from this session's working directory. Only this Biner process switches.",
+            "Enter previews the candidate and its root. Relative paths start in the current folder.",
             vec![Field::text("Directory", "", self.cwd.to_string_lossy())],
             FormTarget::Directory,
         ))
@@ -744,10 +813,20 @@ impl App {
         if let Err(error) = self.apply(action, terminal) {
             self.message = error;
         }
+        if let Ok(size) = terminal::size() {
+            self.size = size;
+        }
     }
 
     fn apply(&mut self, action: Action, terminal: &mut Terminal) -> Result<()> {
         match action {
+            Action::Palette => self.open_palette(),
+            Action::Open(Route::Home) => {
+                self.navigate(Direction::Home);
+            }
+            Action::Open(Route::Map) if self.current().route == Some(Route::Map) => {
+                self.navigate(Direction::Back);
+            }
             Action::Refresh => {
                 self.refresh();
                 if self.message.is_empty() {
@@ -774,20 +853,36 @@ impl App {
                 self.pages.push(page);
             }
             Action::ChangeDirectory(path) => {
-                let cwd = self
-                    .cwd
-                    .join(path)
-                    .canonicalize()
-                    .map_err(|error| format!("Cannot switch directory: {error}"))?;
+                let candidate = self.cwd.join(path);
+                let cwd = candidate.canonicalize().map_err(|error| {
+                    format!(
+                        "Cannot open folder. Check the path and permissions. {error}: {}",
+                        candidate.display()
+                    )
+                })?;
                 if !cwd.is_dir() {
-                    return Err(format!("Not a directory: {}", cwd.display()));
+                    return Err(format!("Choose a directory, not a file: {}", cwd.display()));
                 }
                 let root = super::locate(&cwd)?;
-                self.cwd = cwd;
-                self.root = root;
-                self.explicit = false;
-                self.pages.truncate(1);
-                self.reload()?;
+                self.overlay = Some(Overlay::confirm(
+                    "Switch folder",
+                    format!(
+                        "Current: {}\nCandidate: {}\nResolved root: {}\n\nOnly this session will switch.",
+                        self.cwd.display(),
+                        cwd.display(),
+                        root.display()
+                    ),
+                    Action::Switch { cwd, root },
+                ));
+            }
+            Action::Switch { cwd, root } => {
+                if super::locate(&cwd)? != root || cwd.canonicalize().as_ref().ok() != Some(&cwd) {
+                    return Err("Folder changed. Preview the path again.".into());
+                }
+                let mut next = Self::new(cwd, root, false)?;
+                next.size = self.size;
+                next.cancelled = self.cancelled.clone();
+                *self = next;
             }
             Action::File(relative) => {
                 let file = relative.to_str().ok_or("The file path is not UTF-8.")?;
@@ -902,9 +997,10 @@ impl App {
                 }
                 let result = match invocation.external {
                     External::None => {
-                        let Some(response) = capture_interactive(&mut command, &mut self.size)?
+                        let Some(response) =
+                            capture_interactive(&mut command, &mut self.size, &self.cancelled)?
                         else {
-                            self.cancelled = true;
+                            self.cancelled.store(true, Ordering::Relaxed);
                             return Ok(());
                         };
                         Ok(response)
@@ -1010,7 +1106,11 @@ fn capture(command: &mut Command) -> Result<Response> {
     )
 }
 
-fn capture_interactive(command: &mut Command, size: &mut (u16, u16)) -> Result<Option<Response>> {
+fn capture_interactive(
+    command: &mut Command,
+    size: &mut (u16, u16),
+    cancelled: &AtomicBool,
+) -> Result<Option<Response>> {
     use std::io::{Read, Seek};
     use std::process::Output;
 
@@ -1046,6 +1146,9 @@ fn capture_interactive(command: &mut Command, size: &mut (u16, u16)) -> Result<O
         .map_err(|error| format!("Cannot run Biner: {error}"))?;
     let waiting = (|| -> io::Result<_> {
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }

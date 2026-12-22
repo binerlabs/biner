@@ -12,6 +12,9 @@ struct New {
     id: String,
     #[arg(long)]
     goal: String,
+    /// Link this iteration's spec to a completed sprint without copying work or evidence.
+    #[arg(long, value_name = "SPRINT_ID")]
+    after: Option<String>,
     /// Repeat in delivery order, once per brief.
     #[arg(long, required = true)]
     task: Vec<String>,
@@ -268,10 +271,14 @@ fn new(root: &Path, platform: Platform, n: New) -> Result<Value, String> {
         let i = index(&s, to)?;
         s.tasks[i].depends_on.push(from.into())
     }
-    let mut spec = format!(
-        "# {} · {}\n\n## Goal\n{}\n\n## Exclusions\nOnly the listed briefs are in scope.\n",
-        s.id, n.kind, n.goal
-    );
+    let mut spec = format!("# {} · {}\n\n", s.id, n.kind);
+    if let Some(id) = n.after {
+        spec.push_str(&format!("Iteration of [{id}](../{id}/SPEC.md)\n\n"));
+    }
+    spec.push_str(&format!(
+        "## Goal\n{}\n\n## Exclusions\nOnly the listed briefs are in scope.\n",
+        n.goal
+    ));
     for exclusion in n.exclude {
         spec.push_str(&format!("- {exclusion}\n"))
     }
@@ -337,6 +344,11 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<Value, String> {
     let i = match &a {
         Action::New(_) => {
             let Action::New(n) = a else { unreachable!() };
+            if let Some(id) = n.after.as_deref() {
+                choose(&items, Some(id), &["completed"])
+                    .map_err(|_| "Choose a completed sprint from sprint list for --after")?;
+                require(root, &format!("docs/sprints/{id}/SPEC.md"))?;
+            }
             return new(root, platform, *n);
         }
         Action::List => {

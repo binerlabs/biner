@@ -1,4 +1,6 @@
-# Biner Labs CLI 0.23.0
+# Biner Labs CLI 0.25.0
+
+Run `biner` in your project folder. Press **Enter** for the recommended next step, **M** to explore the [workflow map](docs/tui.md) or **I** to plan a sprint and follow up on a completed one. Opening a page never starts work.
 
 Start with the [workspace quickstart](docs/workspace.md) for Web, iOS and mixed sprint projects. Bare `biner` opens the terminal workflow only with terminal input and output. Non-interactive bare calls still print help and exit 2. `biner next --json` is read-only. The [acceptance matrix](docs/acceptance.md) distinguishes fixture evidence from live checks.
 
@@ -10,7 +12,7 @@ Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-i
 
 ## Capability revision 9
 
-`--version` identifies the package, not a published release. This checkout targets 0.23.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. This checkout targets 0.25.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
