@@ -19,7 +19,10 @@ use std::{
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -64,6 +67,7 @@ fn session(project: Option<&Path>) -> Result<()> {
     let mut terminal = Terminal::new();
     terminal.enter().map_err(|error| error.to_string())?;
     let mut last_branch_check = Instant::now();
+    let mut focused = true;
     loop {
         terminal
             .draw(&app, None)
@@ -74,7 +78,16 @@ fn session(project: Option<&Path>) -> Result<()> {
             }
             if event::poll(Duration::from_millis(250)).map_err(|error| error.to_string())? {
                 let input = event::read().map_err(|error| error.to_string())?;
-                match app.input(input) {
+                match input {
+                    Event::FocusLost => focused = false,
+                    Event::FocusGained => focused = true,
+                    _ => {}
+                }
+                let response = match input {
+                    Event::Mouse(mouse) => app.mouse(mouse, &terminal),
+                    _ => app.input(input),
+                };
+                match response {
                     Input::Stay => continue,
                     Input::Redraw => break,
                     Input::Quit => return Ok(()),
@@ -86,6 +99,9 @@ fn session(project: Option<&Path>) -> Result<()> {
                         break;
                     }
                 }
+            }
+            if app.cancelled.load(Ordering::Relaxed) {
+                return Ok(());
             }
             // Some PTY controllers update TIOCGWINSZ without delivering SIGWINCH
             // to the foreground process. Reconcile on idle, never rebuild the page.
@@ -107,6 +123,9 @@ fn session(project: Option<&Path>) -> Result<()> {
                     }
                     break;
                 }
+            }
+            if focused {
+                terminal.tick().map_err(|error| error.to_string())?;
             }
         }
     }
@@ -148,6 +167,7 @@ enum Action {
 #[derive(Clone, PartialEq)]
 enum Route {
     Home,
+    Learn,
     Map,
     Files,
     Discovery,
@@ -521,7 +541,7 @@ impl Page {
             return;
         };
         let same = |item: &Item| match (&old.action, &item.action) {
-            _ if self.route == Some(Route::Map) => old.label == item.label,
+            _ if matches!(self.route, Some(Route::Map | Route::Learn)) => old.label == item.label,
             (Some(Action::Open(Route::Rule(a, _))), Some(Action::Open(Route::Rule(b, _)))) => {
                 a == b
             }
@@ -547,12 +567,38 @@ impl Page {
     }
 }
 
+fn sprint_title(root: &Path, state: &Value) -> Option<String> {
+    if state["project_state"] == "invalid" {
+        return None;
+    }
+    let id = state["sprint_id"].as_str()?;
+    let spec = super::read(root, &format!("docs/sprints/{id}/SPEC.md")).ok()?;
+    let mut lines = spec.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut heading = None;
+    while let Some(line) = lines.next() {
+        if line.eq_ignore_ascii_case("## Goal") {
+            if let Some(goal) = lines.next().filter(|line| !line.starts_with("## ")) {
+                return Some(goal.to_owned());
+            }
+            break;
+        }
+        if heading.is_none() {
+            heading = line.strip_prefix("# ").map(str::trim);
+        }
+    }
+    // Migrated specs can carry a title instead of Biner's generated goal section.
+    heading
+        .filter(|title| *title != id && !title.starts_with(&format!("{id} · ")))
+        .map(str::to_owned)
+}
+
 struct App {
     cwd: PathBuf,
     root: PathBuf,
     explicit: bool,
     binary: PathBuf,
     state: Value,
+    sprint_title: Option<String>,
     branch: Option<(PathBuf, String)>,
     pages: Vec<Page>,
     overlay: Option<Overlay>,
@@ -579,6 +625,7 @@ impl App {
         let binary = std::env::current_exe()
             .map_err(|error| format!("Cannot locate the running Biner executable: {error}"))?;
         let state = super::next(&root);
+        let sprint_title = sprint_title(&root, &state);
         let branch = branch_head(&cwd);
         let mut app = Self {
             cwd,
@@ -586,6 +633,7 @@ impl App {
             explicit,
             binary,
             state,
+            sprint_title,
             branch,
             pages: Vec::new(),
             overlay: None,
@@ -627,6 +675,7 @@ impl App {
         let changed = self.root != root || self.branch != branch || self.state != state;
         if changed {
             self.overlay = None;
+            self.sprint_title = sprint_title(&root, &state);
         }
         self.state = state;
         self.root = root;
@@ -644,14 +693,14 @@ impl App {
             return Input::Quit;
         }
         self.message.clear();
-        let from_map = self.current().route == Some(Route::Map);
+        let from_guide = matches!(self.current().route, Some(Route::Map | Route::Learn));
         match direction {
             Direction::Back => {
                 self.pages.pop();
             }
             Direction::Home => self.pages.truncate(1),
         }
-        if !from_map {
+        if !from_guide {
             self.refresh();
         }
         Input::Redraw
@@ -669,6 +718,28 @@ impl App {
             page.restore(self.current());
             *self.current_mut() = page;
         }
+    }
+
+    fn mouse(&mut self, event: MouseEvent, terminal: &Terminal) -> Input {
+        let key = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(index) = terminal.hit(event.column, event.row) else {
+                    return Input::Stay;
+                };
+                if let Some(Overlay::Palette(p)) = &mut self.overlay {
+                    p.selected = index;
+                } else {
+                    let page = self.current_mut();
+                    page.selected = index;
+                    page.scroll = 0;
+                }
+                KeyCode::Enter
+            }
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            _ => return Input::Stay,
+        };
+        self.key(KeyEvent::new(key, KeyModifiers::NONE))
     }
 
     fn input(&mut self, event: Event) -> Input {
@@ -824,7 +895,9 @@ impl App {
             Action::Open(Route::Home) => {
                 self.navigate(Direction::Home);
             }
-            Action::Open(Route::Map) if self.current().route == Some(Route::Map) => {
+            Action::Open(route @ (Route::Map | Route::Learn))
+                if self.current().route.as_ref() == Some(&route) =>
+            {
                 self.navigate(Direction::Back);
             }
             Action::Refresh => {
@@ -836,7 +909,12 @@ impl App {
             Action::Open(route) => {
                 if !matches!(
                     &route,
-                    Route::Home | Route::Map | Route::Discovery | Route::Setup | Route::Files
+                    Route::Home
+                        | Route::Learn
+                        | Route::Map
+                        | Route::Discovery
+                        | Route::Setup
+                        | Route::Files
                 ) {
                     self.reload()?;
                     terminal

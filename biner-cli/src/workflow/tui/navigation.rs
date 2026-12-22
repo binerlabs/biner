@@ -112,6 +112,7 @@ impl Item {
                 Route::Omp => "rules resolve handoff prompt",
                 Route::Standards | Route::Standard(_) => "quality review qa standards",
                 Route::Design => "design brief figma",
+                Route::Learn => "tutorial guide beginner basics getting started walkthrough",
                 Route::Map => "phases workflow map guide roadmap stages steps",
                 Route::Home => "home",
             },
@@ -208,7 +209,7 @@ impl App {
             (true, _) => return Input::Stay,
             (false, '?') => {
                 let mut body = String::from(
-                    "Navigation\n↑↓        Move or scroll\nEnter     Open selected action\nTab       Toggle details / list\nPgUp/Dn   Scroll a page\nHome/End  First / last\nEsc       Back or exit Home\nCtrl+C    Exit\nCtrl+K    All actions\n\nAvailable here\n",
+                    "Navigation\n↑↓        Move or scroll\nEnter     Open selected action\nTab       Toggle details / list\nPgUp/Dn   Scroll a page      Home/End  First / last\nEsc       Back or exit Home  Ctrl+C    Exit\nCtrl+K    All actions\n\nAvailable here\n",
                 );
                 for item in self.menu().iter().filter(|i| i.key.is_some()) {
                     body.push_str(&format!("{:<10}{}\n", item.shortcut(), item.label));
@@ -285,7 +286,7 @@ impl App {
             self.overlay = None;
             return Input::Redraw;
         }
-        let jump = usize::from(self.size.1.saturating_sub(12)).max(1);
+        let jump = usize::from(self.size.1.saturating_sub(12)).clamp(1, 18);
         let overlay = self.overlay.as_mut().unwrap();
         match overlay {
             Overlay::Palette(p) => match key.code {

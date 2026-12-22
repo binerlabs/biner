@@ -57,6 +57,7 @@ impl App {
     pub(super) fn page(&self, route: Route) -> Page {
         let result = match &route {
             Route::Home => Ok(self.home()),
+            Route::Learn => Ok(self.learn()),
             Route::Map => Ok(self.map()),
             Route::Files => Ok(self.files()),
             Route::Discovery => Ok(self.discovery()),
@@ -234,6 +235,14 @@ impl App {
                 reason.unwrap_or("Only an eligible active or paused sprint can resume."),
             ));
         }
+        items.push(
+            item(
+                "Learn · New to Biner?",
+                "Choose a goal, see an example and open the right screen. No files change.",
+                go(Route::Learn),
+            )
+            .key('l'),
+        );
         items.push(
             item(
                 "Workflow map",

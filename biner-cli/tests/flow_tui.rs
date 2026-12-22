@@ -28,6 +28,20 @@ struct Session {
 
 impl Session {
     fn start(root: &Path, explicit: bool, editor: Option<&Path>) -> Self {
+        Self::start_with_env(
+            root,
+            explicit,
+            editor,
+            &[("TERM", "xterm-256color"), ("NO_COLOR", "1")],
+        )
+    }
+
+    fn start_with_env(
+        root: &Path,
+        explicit: bool,
+        editor: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Self {
         let mut master = 0;
         let mut slave = 0;
         let mut size = Self::bounds(80, 24);
@@ -57,8 +71,8 @@ impl Session {
             BINER,
         ]);
         cmd.current_dir(root)
-            .env("TERM", "xterm-256color")
-            .env("NO_COLOR", "1")
+            .env_remove("NO_COLOR")
+            .envs(env.iter().copied())
             .env("BINER_CLIPBOARD", "/usr/bin/false")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -189,13 +203,65 @@ fn local_modes(slave: &File) -> libc::tcflag_t {
 }
 
 #[test]
+fn color_home_paints_over_light_defaults_and_resumes_after_navigation() {
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("package.json");
+    fs::write(&package, "{}").unwrap();
+    let mut tui = Session::start_with_env(
+        root.path(),
+        true,
+        None,
+        &[
+            ("TERM", "xterm-ghostty"),
+            ("COLORTERM", "truecolor"),
+            ("COLORFGBG", "0;15"),
+            ("LC_ALL", "en_US.UTF-8"),
+        ],
+    );
+    tui.see("\x1b[48;2;24;28;37m");
+    tui.see("\x1b[48;2;213;249;106m› Review existing project");
+    tui.see("\x1b[24;1H");
+    tui.see("\x1b[?2026l");
+    // The next idle tick repaints the entire row with the digit in its left margin.
+    tui.see("\x1b[?2026h");
+    tui.see("\x1b[3;1H");
+    tui.see("\x1b[38;2;71;125;115m0");
+    tui.see("\x1b[?2026l");
+    tui.key(b"\x1b[<0;33;5M\x1b[<0;33;5m");
+    tui.see("BINER  /  Project setup");
+    tui.see("WORKFLOW");
+    tui.see("Preview adoption of existing documents");
+    tui.key(ESC);
+    tui.see("› Review existing project");
+    tui.key(b"/");
+    tui.see("All actions  /  ");
+    tui.key(ESC);
+    tui.see("› Review existing project");
+    tui.resize(60, 18);
+    tui.see("BINER CLI");
+    tui.see("\x1b[18;1H");
+    tui.resize(120, 36);
+    tui.see("WORKSPACE");
+    tui.see("\x1b[36;1H");
+    tui.key(b"l");
+    tui.see("What should I do now?");
+    tui.key(ESC);
+    tui.see("› Review existing project");
+    tui.see("\x1b[38;2;71;125;115m");
+    tui.restores_and_exits(b"\x03");
+    assert_eq!(fs::read_to_string(package).unwrap(), "{}");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn bare_tui_keeps_resume_disabled_and_handles_resize_escape_and_ctrl_c() {
     let root = tempfile::tempdir().unwrap();
     let mut tui = Session::start(root.path(), false, None);
     tui.see("Start discovery");
     tui.key(b"/resume");
     tui.see("/ resume");
-    tui.see("Only an eligible active or paused sprint can resume");
+    tui.see("Only an eligible active or paused sprint can");
+    tui.see("resume.");
     tui.key(ENTER);
     tui.resize(112, 28);
     tui.see("/ resume");
@@ -219,6 +285,38 @@ fn bare_tui_keeps_resume_disabled_and_handles_resize_escape_and_ctrl_c() {
     tui.see("Start discovery");
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     tui.restores_and_exits(b"\x03");
+}
+
+#[test]
+fn learn_opens_real_tools_and_returns_to_the_question_without_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = Session::start(root.path(), false, None);
+    tui.see("L Learn");
+    tui.key(b"l");
+    tui.see("What should I do now?");
+    tui.see("Enter: Start discovery");
+    tui.key(b"\x1b[B");
+    tui.see("Choose Known problem");
+    tui.key(ENTER);
+    tui.see("BINER  /  Discovery");
+    tui.key(b"\x1b[B\r");
+    tui.see("BINER  /  Known problem");
+    tui.key(b"Local shops\tDuplicate orders\r");
+    tui.see("BINER  /  Result · discover");
+    tui.key(ESC);
+    tui.see("BINER  /  Known problem");
+    tui.key(ESC);
+    tui.see("BINER  /  Discovery");
+    tui.key(ESC);
+    tui.see("› How do I test an idea?");
+    tui.key(b"\x1b[B\r");
+    tui.see("BINER  /  Project setup");
+    tui.key(ESC);
+    tui.see("› How do I set up this folder?");
+    tui.key(ESC);
+    tui.see("Start discovery");
+    tui.restores_and_exits(ESC);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -355,6 +453,52 @@ fn iteration_from_history_is_reviewable_and_never_starts_itself() {
     let plan = run(&["sprint", "show", "first-next"]);
     assert_eq!(plan["sprint"]["kind"], "improvement");
     assert!(plan["spec"].as_str().unwrap().contains("../first/SPEC.md"));
+}
+
+#[test]
+fn sidebar_reads_the_resolved_goal_not_a_task_or_another_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(BINER)
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    run(&["init", "--platform", "web", "--name", "Shop", "--execute"]);
+    run(&[
+        "sprint",
+        "new",
+        "sprint-007",
+        "--goal",
+        "Import orders",
+        "--task",
+        "Read rows",
+    ]);
+    run(&["sprint", "start", "sprint-007"]);
+    run(&[
+        "sprint",
+        "new",
+        "sprint-008",
+        "--goal",
+        "Ship orders",
+        "--task",
+        "Print labels",
+    ]);
+    let mut tui = Session::start(root.path(), true, None);
+    tui.see("SPRINT 007");
+    tui.see("Import orders");
+    tui.key(b"m");
+    tui.see("SPRINT 007");
+    tui.see("Import orders");
+    tui.see("Build & verify");
+    let spec = root.path().join("docs/sprints/sprint-007/SPEC.md");
+    fs::write(&spec, "# Order history\n\nImported plan.\n").unwrap();
+    tui.key(b"\x12");
+    tui.see("SPRINT 007");
+    tui.see("Order history");
+    tui.restores_and_exits(b"\x03");
 }
 
 #[test]

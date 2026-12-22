@@ -53,7 +53,7 @@ impl Platform {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
-    /// Open the terminal guide. Press M for the workflow map or I for sprints and iterations.
+    /// Open the terminal guide. Click a menu row or press Enter. On Home, L opens Learn, M the map and I sprints.
     Tui {
         #[arg(long)]
         project: Option<PathBuf>,

@@ -1,4 +1,4 @@
-# Local workspace quickstart · Biner 0.25.0 / revision 9
+# Local workspace quickstart · Biner 0.28.0 / revision 9
 
 Build from `biner-cli/` with `cargo build --release --locked`. Use that exact binary, not an older PATH installation. No background service, cloud account, Xcode or simulator is required for the workspace engine. `biner capabilities --json` describes compiled support, not tool readiness.
 

@@ -125,6 +125,84 @@ impl App {
         }
     }
 
+    pub(super) fn learn(&self) -> Page {
+        let lead = &self.pages[0].items[0];
+        let Some(Action::Open(route)) = &lead.action else {
+            unreachable!("Home recommends a page, never a command");
+        };
+        let tip = match route {
+            Route::Discovery => {
+                "Choose No idea yet if you know who to talk to, or Existing idea if you already have a solution in mind."
+            }
+            Route::Setup => {
+                "For a new project, preview initialization. If you already have project documents, preview adoption instead."
+            }
+            Route::Sprints if self.state["project_state"] == "configured" => {
+                "Press A to plan your first sprint. Saving the plan does not start it."
+            }
+            Route::Sprints if self.state["project_state"] == "completed" => {
+                "Open a completed sprint, read its outcome and press N to plan a follow-up."
+            }
+            Route::Sprints => {
+                "Check the sprint ID and status before choosing one. Opening it does not start or resume work."
+            }
+            Route::Sprint(_) => {
+                "Press Tab in the sprint to read the goal, current phase and any missing evidence before acting."
+            }
+            Route::Files => {
+                "Check the folder and inspect the files. Press Ctrl+R after fixing a problem to refresh the recommendation."
+            }
+            Route::Prompts => {
+                "Choose a research prompt to test the idea. The decision to build is still separate."
+            }
+            _ => "Press Tab to read the details before choosing an action.",
+        };
+        let mut topics = vec![
+            Item::new(
+                "What should I do now?",
+                format!(
+                    "Enter: {}\n{}\n\n{tip}\n\nBiner tracks your project from an idea to tested work. It reads this folder to suggest your next step. Use the arrow keys to explore other questions.",
+                    lead.label, lead.detail
+                ),
+                Action::Open(route.clone()),
+            ),
+            Item::new(
+                "How do I test an idea?",
+                "Enter: Discovery\n\nChoose Known problem. In the first field, describe who you can reach, for example: five shop owners I know.\n\nPress Tab and describe the problem: importing the same order twice. Press Enter to preview a research prompt.\n\nPress C to copy it, then paste it into OMP. You still need to talk to those people.",
+                Action::Open(Route::Discovery),
+            ),
+        ];
+        if matches!(
+            self.state["project_state"].as_str(),
+            Some("empty" | "legacy")
+        ) && !matches!(self.state["decision"].as_str(), Some("STOP" | "TEST"))
+        {
+            topics.push(Item::new(
+                "How do I set up this folder?",
+                "Enter: Project setup\n\nNew project: choose Preview project initialization. Use Space to choose a platform, Tab to name the project and Enter to see the file plan.\n\nExisting documents: choose Preview adoption of existing documents. Check the target and conflicts. Only apply a plan you want to keep.",
+                Action::Open(Route::Setup),
+            ));
+        }
+        topics.extend([
+            Item::new(
+                "How do I plan a sprint?",
+                "Enter: Sprints & iterations\n\nA sprint is one goal split into tasks. Resolve any blockers first. If setup is needed, return with I after the project is ready.\n\nWhen Plan a new sprint is available, press A. Try Goal: Prevent duplicate orders. Press Tab. First task: Reject an order ID that already exists.\n\nEnter reviews the plan. Esc cancels. Saving a plan does not start it.",
+                Action::Open(Route::Sprints),
+            ),
+            Item::new(
+                "What do I give OMP?",
+                "Enter: OMP context\n\nA brief describes one task. OMP is the coding agent that can work on it. Check the reading order and whether implementation is authorized.\n\nFor an authorized brief, preview the implementation prompt. Press C on the result and paste it into OMP. Copying does not start the agent.",
+                Action::Open(Route::Omp),
+            ),
+            Item::new(
+                "How do I finish the work?",
+                "Enter: Workflow map\n\nFind Build & verify. In development, open the current brief and start it before working. Run the check outside Biner. For example, import the same order twice and check that only one was saved.\n\nRecord the real command, exit code, evidence file and outcome. Accept passing work separately. After all tasks, run QA for the whole sprint and review the result. Closing does not publish.",
+                Action::Open(Route::Map),
+            ),
+        ]);
+        Page::new("Learn · Choose a question", "", topics)
+    }
+
     pub(super) fn map(&self) -> Page {
         let state = &self.state;
         let current = self.stage();
