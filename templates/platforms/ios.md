@@ -1,4 +1,4 @@
-# iOS and attached website · Biner Universal Workflow v1.0
+# iOS and attached website · Biner Universal Workflow v1.1
 
 Native policy for the [shared sprint loop](../indiehacker.md), guide index v23.64. Apply with the [root rules](../AGENTS.md). Web-only work uses [Web](web.md) instead.
 

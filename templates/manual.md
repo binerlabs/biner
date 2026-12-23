@@ -1,4 +1,4 @@
-# Checklist pemilik · Biner Universal Workflow v1.0
+# Checklist pemilik · Biner Universal Workflow v1.1
 
 ## Mulai dari sini
 
@@ -13,6 +13,7 @@ Cukup ceritakan tujuanmu ke OMP. Tidak perlu memilih folder template atau mengha
 
 - Tinjau tujuan, batas pekerjaan dan hasil yang harus bisa dibuktikan. OMP menangani satu tugas per sesi. Untuk melanjutkan, cukup minta OMP meneruskan pekerjaan; tidak perlu menyalin perintah terminal.
 - Kalau ada perubahan visual, pilih referensi yang benar-benar ditampilkan, arah baru dari brief, atau file Figma yang sudah ada. Tinjau contoh layar dan kondisi sulit, lalu desain lengkap dan interaksinya. Pilihan arah belum berarti desain disetujui. Perbaikan nonvisual tidak perlu desain baru.
+- Untuk desain baru atau desain ulang di Web dan iOS, OMP memakai Mobbin MCP jika terhubung dan relevan. Kalau riset terhambat, cukup bantu pulihkan akses atau setujui cara riset lain saat diminta. Desain yang sudah disetujui tidak perlu diriset ulang.
 - Berikan hanya akses atau keputusan yang memang kurang. Login dan MFA dilakukan sendiri. Jangan kirim kata sandi, kode MFA, token, atau kunci lewat chat.
 - Setelah QA dan peninjauan, sprint boleh ditutup tanpa publikasi. Persetujuan desain, pengeluaran, pengajuan dan rilis tetap terpisah.
 

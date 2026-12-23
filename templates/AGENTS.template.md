@@ -1,4 +1,4 @@
-# Biner Universal Workflow v1.0 — project policy
+# Biner Universal Workflow v1.1 — project policy
 
 _Studio policy v23.64 · Native guide index; use with the matching playbook._
 

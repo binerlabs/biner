@@ -1,5 +1,9 @@
 # Biner Universal Workflow revisions
 
+## v1.1
+
+- Use Mobbin MCP when connected and relevant for new Web designs and intentional redesigns, including Web sprints in Mixed. Pair shipped usability patterns with independent visual references. Reuse approved designs and pause only decisions that depend on missing research. The native guide index stays at v23.64.
+
 ## v1.0
 
 - Use one shared sprint loop for iOS, Web and Mixed. Each sprint selects one target and each implementation session handles one brief. A sprint may close without publishing.
