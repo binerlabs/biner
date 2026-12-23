@@ -1,14 +1,14 @@
-# Using Biner from the iOS workflow
+# Using Biner with project workflows
 
-## Optional single-brief mode (0.23.0+, revision 9+)
+## Sprint workspaces (0.23.0+, revision 9+)
 
-Only in an explicitly adopted workspace from Step 07, use the [sprint contract](workspace.md) for a requested single brief. `next` and `rules resolve` describe context, not proof. Keep the local workflow, required checks, approved product/design versions, account-free simulator QA, and all delivery gates. Do not infer a completed step from one accepted brief. Earlier installations use the existing step contracts below; no automatic migration or upgrade. Mixed projects select `--target ios` for native commands, including an existing attached-site deployment, or `--target web` for the separately configured Web adapter.
+Use the [sprint contract](workspace.md) for Web, iOS and Mixed. In the universal workflow, sprint delivery is the default after approved workspace setup. Select one target per sprint and work one implementation brief per session. For Web use the [Web adapter](web.md), not the native steps below. For iOS, keep pre-project product and design checks independent of workspace setup; start the delivery loop at native setup (07). Existing non-sprint projects keep their local contracts; never auto-adopt, migrate or upgrade. `next` and `rules resolve` describe context, not proof. Keep the local workflow, required checks, approved product/design versions, account-free simulator QA, and all delivery gates. Do not infer a completed step from one accepted brief. Earlier installations use the existing step contracts below; no automatic migration or upgrade. Mixed projects select `--target ios` for native commands, including an existing attached-site deployment, or `--target web` for the separately configured Web adapter.
 
 ## Consolidated workflows (Biner 0.22.0+)
 
 Use `biner guide --project "$APP" --command release --compact --json` to locate the release gates, or `biner guide --project "$APP" --step 10 --text --with-contracts` for the complete local prompt and its cited rules. On earlier binaries read the matching local files directly. Do not change headers to fit the CLI.
 
-iOS v23.57+ retains discovery and design at 01–06. iOS Vibing v2.x starts at 05 with an idea, without discovery or PDF brief commands. Both use this mapping to the operation details below:
+The universal playbook retains the consolidated 01–11 native index. Discovery uses 01–04 before design; Direct starts at 05 with the owner’s idea and uses Product Decisions in Figma instead of a research PDF. `guide` indexes local native sections, not sprint progress or Web. Check the entry before using a suggested command. Earlier iOS v23.57+ and standalone iOS Vibing v2.x copies keep their own entry rules. The native checkpoints map to earlier operation details as follows:
 
 | Current step | Operations in the earlier numbering |
 | --- | --- |
@@ -28,7 +28,7 @@ This command mapping describes dependency-ordered workflow v23.11–v23.56, incl
 | --- | --- |
 | Discovery (01 from v23.35, previously 00) | Use direct OpenASO MCP in an unconfigured research folder. Do not create an app just to run Biner. For later scoped research on an approved app use `aso --keywords "$TERMS" --storefront us`. Keep estimates separate from commercial evidence. |
 | 01, 03 (v23.35+) | Optionally pipe dated evidence to [research evaluate](research.md). Retain gaps, assumptions and manual source verification. Product, naming and pricing decisions stay outside Biner. |
-| 04–06 | Optionally [render or validate the PDF](brief-pdf.md), inspect every page, then [check coverage](brief-coverage.md) using actual design observations. Keep visual review, version selection and owner approvals separate. |
+| 04–06 | Only for an entry that uses a PDF, optionally [render or validate the PDF](brief-pdf.md), inspect every page, then [check coverage](brief-coverage.md) using actual design observations. Keep visual review, version selection and owner approvals separate. |
 | 07 | `init --name "$NAME" --slug "$SLUG" --plan`, then `--execute` for missing local paths. Implement the app and add the studio workflow before `doctor`. Declare verified IDs separately. `setup --plan`, then approved scoped discovery and changes. With 0.21.0+ add [`--readiness --json`](setup-readiness.md) to the same discovery, not a second run. `aso --track --plan --auth` is a different approval. |
 | 07 (new app) | Alternatively, review `scaffold --plan` with explicit identity, template, versions and integrations; repeat with `--execute`. With 0.13.0+ declare each research/brief document already at the app root with `--workflow-input NAME` in both calls; a studio-identical `manual.md` and `.git` need no flag. Use trusted `--generate` in both calls when supported or generate Xcode output separately. Template 2 SDK/website inputs require independent approval. Never overwrite existing staging work. Implement the product and verify bindings. |
 | 07 (configuration) | `config validate` and `config show` inspect without initializing. Review `config migrate --plan` for legacy integration declarations; preserve legacy pins until reconciled. |

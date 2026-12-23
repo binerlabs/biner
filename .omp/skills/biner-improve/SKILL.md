@@ -1,13 +1,13 @@
 ---
 name: biner-improve
-description: Audit actual OMP app-development session history and implement evidence-driven improvements to Biner CLI, canonical iOS agent rules and workflow templates, including justified commands, performance fixes, instruction corrections, regression tests and benchmarks. Use only when the owner requests a Biner improvement audit from the Biner repository.
+description: Audit actual OMP app-development session history and implement evidence-driven improvements to Biner CLI, shared and platform agent rules and workflow templates, including justified commands, performance fixes, instruction corrections, regression tests and benchmarks. Use only when the owner requests a Biner improvement audit from the Biner repository.
 ---
 
 # Biner CLI & Application Workflow Continuous Improvement
 
 ## Objective
 
-Work in the **Biner CLI repository**, not in the application repository being audited. Inspect real local OMP execution history, identify avoidable friction in any stage of the Biner Labs development workflow, and implement the smallest high-impact reusable improvements in Biner CLI, the canonical iOS agent rules, or the canonical iOS workflow, according to the actual root cause.
+Work in the **Biner CLI repository**, not in the application repository being audited. Inspect real local OMP execution history, identify avoidable friction in any stage of the Biner Labs development workflow, and implement the smallest high-impact reusable improvements in Biner CLI, the shared and platform agent rules, or the universal sprint workflow, according to the actual root cause.
 
 This is an execution task: discover, investigate, prioritize, implement, test, benchmark, and report in this session. Do not stop at a proposal unless there is no defensible implementation or an actual blocker prevents safe execution.
 
@@ -23,12 +23,13 @@ Read and follow the Biner repository root `AGENTS.md`, especially its CLI and ap
 | --- | --- |
 | `AGENTS.md` | Governs this Biner repository and this audit. |
 | `biner-cli/` | CLI implementation, tests, and technical documentation. |
-| `templates/ios/AGENTS.template.md` | Master reusable iOS application policy; becomes `AGENTS.md` when intentionally adopted by an app. |
-| `templates/ios/indiehacker.md` | Master iOS workflow, Step 00–15 requirements and standalone prompts. |
-| `templates/ios/manual.md` | Master owner checklist for recurring hands-on actions; read when the audit affects owner handoffs. |
+| `templates/AGENTS.template.md` | Master reusable project policy; becomes `AGENTS.md` when intentionally adopted by an app. |
+| `templates/indiehacker.md` | Shared sprint workflow, native checkpoint library and standalone prompts. |
+| `templates/platforms/ios.md` and `templates/platforms/web.md` | Target-specific constraints. Check the selected target in Mixed. |
+| `templates/manual.md` | Master owner checklist for recurring hands-on actions; read when the audit affects owner handoffs. |
 | `.omp/skills/biner-improve/SKILL.md` | This explicitly invoked improvement procedure. |
 
-The iOS master documents are editable targets for evidence-backed, policy-preserving improvements within this audit. They are not a second set of repository instructions for Biner CLI development. The audited app's actual files and historical instructions are read-only evidence. Do not confuse the app template with the root `AGENTS.md`, automatically modify another repository, or rewrite this skill or the root repository policy as a side effect of an audit. A change to either governing file requires separately authorized scope.
+The application master documents are editable targets for evidence-backed, policy-preserving improvements within this audit. They are not a second set of repository instructions for Biner CLI development. The audited app's actual files and historical instructions are read-only evidence. Do not confuse the app template with the root `AGENTS.md`, automatically modify another repository, or rewrite this skill or the root repository policy as a side effect of an audit. A change to either governing file requires separately authorized scope.
 
 Verify that the masters exist, are nonempty and are the intended approved baseline. If missing, empty or materially inconsistent, report the specific template blocker and continue independent safe CLI work; do not reconstruct a canonical workflow from guessed content or silently copy an arbitrary app version. Treat internal templates as non-public unless publication is explicitly approved; inspect repository visibility and tracking/ignore status, follow the root privacy rules, and never expose private workflow content or raw session evidence in Git, public packages, or release assets.
 
@@ -54,7 +55,7 @@ Apply this selection logic:
 4. Prefer active, recent, failed, retried, unusually expensive, or slow executions that contain actionable evidence. Do not mistake a long legitimate build, user idle time, or a difficult design task for a CLI defect.
 5. Exclude this audit session itself, unrelated personal work, and unrelated repositories. If multiple candidates are equally plausible, select the most relevant recent candidate, state the selection and why, and proceed. Do not require the owner to provide a session ID if it can be discovered safely.
 
-Prerequisites: invoke this skill from the local Biner CLI repository root, with read access to local OMP session history and relevant application repositories where available. Inspect the actual installed OMP version, the Biner repository's current `AGENTS.md`, both canonical iOS master templates (relevant sections and version markers), configuration, and contribution conventions before execution. Never invent a session storage path, a CLI command, a workflow step definition, or a configuration field.
+Prerequisites: invoke this skill from the local Biner CLI repository root, with read access to local OMP session history and relevant application repositories where available. Inspect the actual installed OMP version, the Biner repository's current `AGENTS.md`, the shared masters and applicable platform rules (relevant sections and version markers), configuration, and contribution conventions before execution. Never invent a session storage path, a CLI command, a workflow step definition, or a configuration field.
 
 The target may be a completed or still-running session. For active sessions, use a read-only snapshot of available history. Never interrupt, resume, inject into, modify, or take ownership of the audited session, and do not wait for it to finish.
 
@@ -64,7 +65,7 @@ Discover the installed OMP version, supported history/export mechanisms, and act
 
 Read the applicable evidence:
 
-- Original task instructions and the actual app `AGENTS.md`, `indiehacker.md` and any relevant `manual.md` used in the audited session. Distinguish a recovered historical snapshot from the app's current files; do not assume older sessions had a checklist.
+- Original task instructions and the actual app `AGENTS.md`, `indiehacker.md`, applicable `platforms/` rules and any relevant `manual.md` used in the audited session. Distinguish a recovered historical snapshot from the app's current files; do not assume older sessions had a checklist.
 - Current master documents: compare affected rules, step requirements, embedded prompts and applicable owner checklist entries against historical instructions and actual CLI capabilities. Read task-relevant sections first; expand only to affected dependencies and repeated instructions.
 - Agent messages, commands, tool calls, outputs, errors, retry patterns, timestamps, and recorded usage or cost where available.
 - Relevant file edits, configuration, Git changes, build/test results, simulator activity, dashboard interaction, and owner handoffs.
@@ -98,8 +99,8 @@ Classify each material finding as primarily one of:
 | Missing reusable CLI capability | Extend an existing command or add a justified command. |
 | Existing CLI capability is inefficient or unreliable | Fix performance, correctness, composability, or error handling. |
 | Existing capability is hard to discover or use | Improve help, examples, diagnostics, or machine-readable output. |
-| Reusable agent policy or instruction defect | Correct the smallest evidence-backed, policy-preserving rule in `templates/ios/AGENTS.template.md`; align affected prompts where needed. |
-| Workflow step, dependency, handoff, or instruction defect | Correct the affected section and prompts in `templates/ios/indiehacker.md` while preserving approved phase outcomes and gates. |
+| Reusable agent policy or instruction defect | Correct the smallest evidence-backed, policy-preserving rule in `templates/AGENTS.template.md` or the applicable platform policy; align affected prompts where needed. |
+| Workflow step, dependency, handoff, or instruction defect | Correct the affected section and prompts in `templates/indiehacker.md` while preserving approved phase outcomes and gates. |
 | CLI/workflow mismatch | Align the affected CLI documentation and master instructions with actual verified capability and version. |
 | Fundamental policy or mandatory gate change | Present a precise proposal for explicit owner approval; do not change the policy or gate by default. |
 | Legitimate external latency or unsupported provider operation | Improve bounded handling, reporting, resumability, or safe overlap when appropriate; do not claim it can be eliminated. |
@@ -146,9 +147,9 @@ Keep the application repository and its active sessions untouched. Do not change
 
 Follow the root `AGENTS.md` alignment and authorization contract. A requested `biner-improve` audit authorizes targeted, evidence-backed operational corrections in the affected master documents without requiring a separate approval for each wording or compatibility fix. Keep the existing approved workflow (initial baseline v23.6) and its established policies intact except for explicitly approved policy changes; discover the actual current versions instead of assuming the initial baseline is still current.
 
-- **Agent rules:** Edit `templates/ios/AGENTS.template.md` when friction originates in ambiguous instructions, stale command guidance, redundant discovery, unnecessary owner handoffs, repeated verification or inefficient execution behavior. Preserve required outcomes, minimum sufficient evidence, target isolation, approvals and all mandatory checks. Prefer concise replacement of the offending instructions to another overlapping rule block.
-- **Workflow:** Edit `templates/ios/indiehacker.md` when friction originates in stale phase instructions, duplicated work, misleading prerequisites, ordering or dependency handling, or handoff guidance. Preserve approved phase outcomes and mandatory gates. Make timing explicit using the actual earliest consuming gate and the existing Completion-First policy; do not move a true current prerequisite to a later step merely to report completion. Keep the affected workflow map, detailed step, owner handoff, short entry prompts and standalone prompts consistent where they repeat that contract.
-- **Owner checklist:** Update `templates/ios/manual.md` only when a recurring hands-on action or its timing changes. Keep app-specific targets, approvals and execution evidence in the existing handoff or checkpoint, not the checklist. Keep applicable links and phase instructions consistent.
+- **Agent rules:** Edit `templates/AGENTS.template.md` or the applicable `templates/platforms/` policy when friction originates in ambiguous instructions, stale command guidance, redundant discovery, unnecessary owner handoffs, repeated verification or inefficient execution behavior. Preserve required outcomes, minimum sufficient evidence, target isolation, approvals and all mandatory checks. Prefer concise replacement of the offending instructions to another overlapping rule block.
+- **Workflow:** Edit `templates/indiehacker.md` when friction originates in stale phase instructions, duplicated work, misleading prerequisites, ordering or dependency handling, or handoff guidance. Preserve approved phase outcomes and mandatory gates. Make timing explicit using the actual earliest consuming gate and the existing Completion-First policy; do not move a true current prerequisite to a later step merely to report completion. Keep the affected workflow map, detailed step, owner handoff, short entry prompts and standalone prompts consistent where they repeat that contract.
+- **Owner checklist:** Update `templates/manual.md` only when a recurring hands-on action or its timing changes. Keep app-specific targets, approvals and execution evidence in the existing handoff or checkpoint, not the checklist. Keep applicable links and phase instructions consistent.
 - **CLI alignment:** For an implemented and verified CLI change, update affected CLI help/docs and relevant portions of the master documents in the same task. Prefer the actual command and supported version, state prerequisite/approval/evidence requirements and precise fallback behavior. Distinguish a tested local or unreleased binary from a currently installed or publicly released one; new instructions must be version/capability-aware and must not require an automatic upgrade or an unavailable command. If the current instructions are still correct, do not edit them merely for the sake of alignment.
 - **Policy boundary:** Changes to fundamental studio rules, monetization, product/design scope, agent responsibilities, step structure, mandatory phase outcomes, security/privacy, authorization, QA, or release requirements are not automatically authorized. Record the exact proposed before/after rule, evidence, affected steps, trade-offs and required approval. Do not implement the policy change before explicit owner authorization. Continue safe independent fixes. Removing redundant work or clarifying a documented later dependency is allowed only when the approved requirements and evidence are preserved.
 - **Version and scope:** Use the current masters' versioning conventions; keep their workflow revision markers and affected cross-references coherent when a workflow revision is actually needed. Report before/after versions and affected paths. Do not force a new workflow or CLI version for a no-change audit, invent a release, create a parallel policy source, or expand scope to new sync tooling or platform support. Preserve unrelated edits, approved design and commercial decisions, and other existing workflow contracts.
@@ -191,7 +192,7 @@ Provide a concise final report in Bahasa Indonesia with:
 
 1. **Audit scope:** project(s), workflow step(s), session reference(s), CLI version, and history completeness.
 2. **Evidence and root causes:** the highest-impact bottlenecks, how they were identified, and whether they are CLI, workflow, agent, or external-provider issues.
-3. **Implemented improvements:** distinguish CLI and affected master document changes (`AGENTS.template.md`, `indiehacker.md`, `manual.md`); give exact files/commands/sections and evidence-based rationale, or why a layer did not need changes. Include before/after workflow revision when applicable.
+3. **Implemented improvements:** distinguish CLI and affected master document changes (`AGENTS.template.md`, `indiehacker.md`, `manual.md`, `platforms/`); give exact files/commands/sections and evidence-based rationale, or why a layer did not need changes. Include before/after workflow revision when applicable.
 4. **Before versus after:** measured results, clearly labeled benchmark methods, limitations, and unmeasured metrics.
 5. **Verification:** applicable build/lint/test results, regression coverage, cross-layer consistency checks, unchanged mandatory policies, and any remaining blockers, provider limitations or policy proposals awaiting approval.
 6. **Next application execution:** exact compatible commands and any CLI installation/version prerequisite or optional master-template adoption delta for the next equivalent task. Distinguish what is available now from unreleased code and not-yet-adopted template revisions; confirm that the audited app and its active session remain untouched.
