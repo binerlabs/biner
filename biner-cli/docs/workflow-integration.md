@@ -1,5 +1,11 @@
 # Using Biner with project workflows
 
+## OMP shortcut
+
+With the Biner command and skill enabled in the active OMP profile, open OMP in the intended project directory. `/biner` inspects progress without writing. `/biner create a Web app for tracking invoices here` selects the Web entry; `/biner create an iOS subscription tracker here` starts with the design proposal. `/biner continue` resumes the authorized work, one brief at a time. A native app's marketing site alone does not require Mixed.
+
+The shortcut is separate from the Rust binary. For the default OMP profile, link `.omp/commands/biner.md` to `~/.omp/agent/commands/biner.md` and the `.omp/skills/biner` directory to `~/.omp/agent/skills/biner` from a trusted checkout, without replacing existing entries. Keep the checkout in place and reload OMP. A project's own command can take precedence. For a new project, the skill previews the workflow files from that checkout before staging them in the selected empty folder. It does not migrate existing projects or grant permission to publish.
+
 ## Sprint workspaces (0.23.0+, revision 9+)
 
 Use the [sprint contract](workspace.md) for Web, iOS and Mixed. In the universal workflow, sprint delivery is the default after approved workspace setup. Select one target per sprint and work one implementation brief per session. For Web use the [Web adapter](web.md), not the native steps below. For iOS, keep pre-project product and design checks independent of workspace setup; start the delivery loop at native setup (07). Existing non-sprint projects keep their local contracts; never auto-adopt, migrate or upgrade. `next` and `rules resolve` describe context, not proof. Keep the local workflow, required checks, approved product/design versions, account-free simulator QA, and all delivery gates. Do not infer a completed step from one accepted brief. Earlier installations use the existing step contracts below; no automatic migration or upgrade. Mixed projects select `--target ios` for native commands, including an existing attached-site deployment, or `--target web` for the separately configured Web adapter.
