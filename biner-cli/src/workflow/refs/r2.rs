@@ -17,19 +17,19 @@ use std::{
 
 const REMOTE_CATALOG: &str = "catalog.json";
 
-struct Client {
+pub(super) struct Client {
     base: String,
-    credentials: String,
+    credentials: Option<String>,
     loopback: bool,
 }
 
-struct Response {
-    status: u16,
-    etag: Option<String>,
-    body: Vec<u8>,
+pub(super) struct Response {
+    pub status: u16,
+    pub etag: Option<String>,
+    pub body: Vec<u8>,
 }
 
-enum Request<'a> {
+pub(super) enum Request<'a> {
     Get,
     Put {
         body: &'a [u8],
@@ -39,7 +39,7 @@ enum Request<'a> {
 }
 
 impl Client {
-    fn from_env(prefix: &str) -> Result<Self, String> {
+    pub(super) fn from_env(prefix: &str) -> Result<Self, String> {
         let env = |name| {
             env::var(name)
                 .map_err(|_| format!("Set {name} outside the project before running R2 sync."))
@@ -85,12 +85,40 @@ impl Client {
         require_bounded_curl()?;
         Ok(Self {
             base: format!("{endpoint}/{bucket}/{prefix}"),
-            credentials,
+            credentials: Some(credentials),
             loopback,
         })
     }
 
-    fn request(&self, key: &str, request: Request<'_>, limit: usize) -> Result<Response, String> {
+    pub(super) fn public_gallery(base: &str) -> Result<Self, String> {
+        let base = base.trim_end_matches('/');
+        let invalid = || {
+            "Invalid BINER_GALLERY_URL; use a public HTTPS URL without credentials, query or fragment (HTTP is allowed only on loopback for isolated tests).".to_owned()
+        };
+        let (scheme, location) = base.split_once("://").ok_or_else(invalid)?;
+        let (authority, prefix) = location
+            .split_once('/')
+            .map_or((location, None), |(host, prefix)| (host, Some(prefix)));
+        let loopback = loopback_authority(authority);
+        if !(scheme == "https" && valid_authority(authority) || scheme == "http" && loopback)
+            || prefix.is_some_and(|prefix| !super::model::valid_prefix(prefix))
+        {
+            return Err(invalid());
+        }
+        require_bounded_curl()?;
+        Ok(Self {
+            base: base.into(),
+            credentials: None,
+            loopback,
+        })
+    }
+
+    pub(super) fn request(
+        &self,
+        key: &str,
+        request: Request<'_>,
+        limit: usize,
+    ) -> Result<Response, String> {
         // curl owns TLS and SigV4. The signing configuration goes through stdin, never argv.
         let work =
             tempfile::tempdir().map_err(|_| "Cannot create private R2 transfer directory.")?;
@@ -99,13 +127,9 @@ impl Client {
         let mut curl = Command::new("curl");
         curl.args([
             "--disable",
-            "--config",
-            "-",
             "--silent",
             "--globoff",
             "--path-as-is",
-            "--aws-sigv4",
-            "aws:amz:auto:s3",
             "--connect-timeout",
             "5",
             "--max-time",
@@ -125,6 +149,10 @@ impl Client {
         .arg(&response_path)
         .arg("--url")
         .arg(format!("{}/{key}", self.base));
+        let signed = self.credentials.is_some();
+        if signed {
+            curl.args(["--config", "-", "--aws-sigv4", "aws:amz:auto:s3"]);
+        }
         if self.loopback {
             curl.args(["--noproxy", "*"]);
         }
@@ -148,18 +176,26 @@ impl Client {
                 });
         }
         let mut child = clean_environment(&mut curl)
-            .stdin(Stdio::piped())
+            .stdin(if signed {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(
                 |_| "Cannot start curl; R2 sync requires curl 8.4 or newer with AWS SigV4 support.",
             )?;
-        let written = child
-            .stdin
-            .take()
-            .ok_or("Cannot open curl input.")?
-            .write_all(self.credentials.as_bytes());
+        let written = if let Some(credentials) = &self.credentials {
+            child
+                .stdin
+                .take()
+                .ok_or("Cannot open curl input.")?
+                .write_all(credentials.as_bytes())
+        } else {
+            Ok(())
+        };
         let output = child
             .wait_with_output()
             .map_err(|_| "Could not receive the R2 response.")?;
@@ -167,7 +203,8 @@ impl Client {
             return Err(match output.status.code() {
                 Some(2) => "R2 sync requires curl 8.4 or newer with AWS SigV4 support.".into(),
                 Some(63) => "R2 response exceeded the transfer size limit.".into(),
-                Some(6 | 7 | 28) => "Cannot reach the private R2 endpoint; verified local files remain usable offline.".into(),
+                Some(6 | 7 | 28) if signed => "Cannot reach the private R2 endpoint; verified local files remain usable offline.".into(),
+                Some(6 | 7 | 28) => "Cannot reach the configured public gallery endpoint.".into(),
                 Some(code) => format!("R2 transfer failed (curl exit {code}). Check endpoint, TLS and access locally."),
                 None => "R2 transfer was interrupted.".into(),
             });
@@ -345,7 +382,7 @@ fn stable_etag(etag: &str) -> Option<&str> {
     .then_some(etag)
 }
 
-fn no_bucket(response: &Response) -> bool {
+pub(super) fn no_bucket(response: &Response) -> bool {
     response
         .body
         .windows(b"<Code>NoSuchBucket</Code>".len())
@@ -381,6 +418,7 @@ pub(super) fn sync(
         if state.storage != Storage::R2 {
             return Err("The project uses local-only references. Preview `biner refs storage r2`, then explicitly apply it before R2 sync.".into());
         }
+        super::gallery::validate_private_prefix(&state.prefix)?;
         let client = Client::from_env(&state.prefix)?;
         let (remote_catalog, etag) = client.catalog()?;
         if catalog.merge(&remote_catalog)? {

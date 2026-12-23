@@ -6,16 +6,18 @@ mod refs;
 mod rules;
 mod sprint;
 mod store;
-mod tui;
 mod web;
 mod workspace;
+
+// Anonymous reads only. This public bucket is dedicated to redistributable artwork.
+const DEFAULT_GALLERY_URL: &str = "https://biner.binerlabs.com/biner-gallery/v1";
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     fs,
-    io::{IsTerminal, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 use store::{read, safe, save, transaction, transaction_with_removals};
@@ -53,16 +55,11 @@ impl Platform {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
-    /// Open the interactive workflow (terminal only).
-    Tui {
-        #[arg(long)]
-        project: Option<PathBuf>,
-    },
     /// Inspect the next safe action without starting it.
     Next(Common),
     /// Inspect, map historical briefs or recover interrupted writes.
     Workspace(workspace::Args),
-    /// Plan, interrupt, resume or close one increment.
+    /// Plan a sprint, manage its tasks and design direction, resume or close it.
     Sprint(sprint::Args),
     /// Read a brief, begin it, record a result or accept verified work.
     Task(sprint::TaskArgs),
@@ -74,7 +71,7 @@ pub(crate) enum Commands {
     Import(discovery::ImportArgs),
     /// Manage scoped Markdown rules and personal preset snapshots.
     Rules(rules::Args),
-    /// Browse, import, pin or explicitly sync visual references.
+    /// Browse the shared gallery, collect inspiration or manage private references.
     Refs(refs::Args),
     /// Prepare a Figma handoff or review a specific design revision.
     Design(design::Args),
@@ -204,7 +201,6 @@ pub(crate) fn init(
 pub(crate) fn run(command: Commands) -> u8 {
     use Commands::*;
     match command {
-        Tui { project } => tui::run(project),
         Next(c) => execute(c, true, true, |r| Ok(next(r))),
         Workspace(a) => execute(a.common.clone(), true, true, |r| workspace::run(r, a)),
         Sprint(a) => execute(a.common.clone(), true, false, |r| sprint::run(r, a)),
@@ -245,9 +241,6 @@ fn delivery_ready(root: &Path) -> Result<(), String> {
 // when no workflow extension exists, including legacy Xcode bundle targets.
 pub(crate) fn route() -> Result<Vec<OsString>, u8> {
     let mut argv: Vec<_> = std::env::args_os().collect();
-    if argv.len() == 1 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        argv.push("tui".into())
-    }
     let mut i = 1;
     while let Some(arg) = argv.get(i) {
         match arg.to_str() {

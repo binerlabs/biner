@@ -30,6 +30,26 @@ fn call(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn next_suggests_previews_without_adopting_files_or_overriding_a_decision() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for (file, expected) in [
+        ("PRODUCT_BLUEPRINT.md", "biner import --existing"),
+        ("SPEC.md", "biner workspace inspect"),
+        ("HANDOFF.md", "biner import HANDOFF.md"),
+    ] {
+        fs::write(root.join(file), "# Research\n").unwrap();
+        let next = call(root, &["next"]);
+        assert_eq!(next["invocation"], expected);
+        assert_eq!(next["implementation_authorized"], false);
+        assert!(next["decision"].is_null());
+        assert!(!root.join("docs").exists());
+    }
+    call(root, &["import", "--decision", "stop", "--execute"]);
+    assert!(call(root, &["next"])["invocation"].is_null());
+}
+
+#[test]
 fn empty_discovery_and_owner_decisions_in_fresh_processes() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

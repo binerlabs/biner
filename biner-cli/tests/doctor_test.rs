@@ -406,7 +406,7 @@ fn command_line_and_environment_schema() {
         assert!(help.contains("doctor"));
     }
     let help = f.call(&["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Biner Labs local development CLI"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("biner capabilities --json"));
     assert_eq!(
         f.call(&["--version"]).stdout,
         concat!("biner ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()

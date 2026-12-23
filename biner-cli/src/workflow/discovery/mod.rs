@@ -287,7 +287,7 @@ fn with_prompt(mut result: Value, prompt: String, copy: bool) -> Value {
     result
 }
 
-pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let program = std::env::var_os("BINER_CLIPBOARD");
     let providers: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
         &[("/usr/bin/pbcopy", &[])]

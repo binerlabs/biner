@@ -279,6 +279,35 @@ fn a04_a13_interrupt_fix_recover_hold_close_without_delivery() {
     );
     make(r, "later");
     assert_eq!(next(r)["sprint_id"], "001");
+    let previous = ok(r, &["sprint", "show", "urgent"]);
+    let mut iteration = [
+        "sprint",
+        "new",
+        "follow-up",
+        "--after",
+        "001",
+        "--goal",
+        "Improve bounds",
+        "--task",
+        "Check rounding",
+    ];
+    for invalid in ["001", "later", "missing"] {
+        iteration[4] = invalid;
+        invoke(r, &iteration, 3);
+        assert!(!r.join("docs/sprints/follow-up").exists());
+    }
+    iteration[4] = "urgent";
+    ok(r, &iteration);
+    let plan = ok(r, &["sprint", "show", "follow-up"]);
+    assert!(plan["spec"].as_str().unwrap().contains("../urgent/SPEC.md"));
+    assert_eq!(plan["sprint"]["status"], "planned");
+    assert_eq!(plan["sprint"]["tasks"][0]["status"], "todo");
+    assert!(plan["sprint"]["qa"].is_null() && plan["sprint"]["tasks"][0]["result"].is_null());
+    assert_eq!(
+        ok(r, &["sprint", "show", "urgent"])["sprint"],
+        previous["sprint"]
+    );
+    assert_eq!(next(r)["sprint_id"], "001");
 }
 #[test]
 fn a05_a16_conflict_branch_stale_writer_and_interrupted_journal() {
@@ -494,4 +523,14 @@ fn a15_noninteractive_help_usage_and_contract() {
     let caps: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(caps["identity"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(caps["schemas"]["next"], 1);
+    assert!(
+        !caps["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd["name"] == "tui")
+    );
+    let removed = Command::new(BIN).arg("tui").output().unwrap();
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(removed.stdout.is_empty());
 }

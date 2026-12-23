@@ -12,7 +12,7 @@ pub(crate) fn value() -> Value {
     };
     json!({"version": env!("CARGO_PKG_VERSION"), "revision":revision, "dirty":dirty,
         "build_type":build_type,"verified_release":false,"target":env!("BINER_TARGET"),
-        "schema_version":1,"capability_revision":9})
+        "schema_version":1,"capability_revision":10})
 }
 
 #[derive(clap::Args)]

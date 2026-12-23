@@ -241,8 +241,33 @@ pub(super) fn surfaces(context: &Value) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+pub(super) fn valid_source(source: Option<&str>, file: Option<&str>) -> bool {
+    match (source, file) {
+        (None | Some("references" | "scratch"), None) => true,
+        (Some("existing"), Some(link)) => {
+            link.len() <= 2048 && !link.chars().any(char::is_control) && figma_key(link).is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn scoped_pins(
+    root: &Path,
+    context: &Value,
+    surfaces: &[String],
+) -> Result<Value, String> {
+    if matches!(
+        context["design_source"].as_str(),
+        Some("scratch" | "existing")
+    ) {
+        return Ok(json!([]));
+    }
+    refs::pinned(root, surfaces)
+}
+
 struct Scope<'a> {
     sprint: &'a str,
+    existing: Option<&'a str>,
     spec: String,
     surfaces: Vec<String>,
     pins: Value,
@@ -260,11 +285,27 @@ fn scope<'a>(root: &Path, context: &'a Value) -> Result<Scope<'a>, String> {
     }
     let spec = format!("docs/sprints/{sprint}/SPEC.md");
     let spec_digest = crate::plan::hash(read(root, &spec)?.as_bytes());
-    let pins = refs::pinned(root, &surfaces)?;
-    let data = json!([sprint, context["platform"], surfaces, spec_digest, pins]);
+    let pins = scoped_pins(root, context, &surfaces)?;
+    if context["design_source"] == "references" && pins.as_array().is_none_or(Vec::is_empty) {
+        return Err(
+            "Restore or replace the sprint's selected reference pins before design review".into(),
+        );
+    }
+    let existing = context["existing_design"].as_str();
+    let mut data = json!([sprint, context["platform"], surfaces, spec_digest, pins]);
+    // Keep existing reference-based handoff fingerprints valid.
+    if matches!(
+        context["design_source"].as_str(),
+        Some("scratch" | "existing")
+    ) {
+        data.as_array_mut()
+            .unwrap()
+            .push(json!([context["design_source"], existing]));
+    }
     let binding = crate::plan::hash(&serde_json::to_vec(&data).map_err(|e| e.to_string())?);
     Ok(Scope {
         sprint,
+        existing,
         spec,
         surfaces,
         pins,
@@ -348,6 +389,12 @@ fn validate(handoff: &Handoff, scope: &Scope<'_>) -> Result<(), String> {
         return Err("Unsupported design handoff schema".into());
     }
     let key = figma_key(&handoff.file).ok_or("A real HTTPS Figma design file link is required")?;
+    if scope
+        .existing
+        .is_some_and(|link| figma_key(link) != Some(key))
+    {
+        return Err("Use the existing Figma file selected for this sprint".into());
+    }
     if !node(&handoff.representative, key)
         || !node(&handoff.demanding_state, key)
         || handoff.representative == handoff.demanding_state
@@ -630,6 +677,11 @@ pub(crate) fn brief(root: &Path, context: &Value) -> Result<String, String> {
         scope.spec,
         scope.surfaces.join(", ")
     );
+    if let Some(link) = scope.existing {
+        text.push_str(&format!("Continue in the existing Figma file: {link}. Inspect its current components and approved screens before editing. Preserve unrelated work.\n"));
+    } else if context["design_source"] == "scratch" {
+        text.push_str("Design from scratch using the sprint brief. Propose an original visual direction without using previous project pins.\n");
+    }
     for pin in scope.pins.as_array().ok_or("Invalid pin list")? {
         text.push_str(&format!("- Inspect `{}` ({} v{}, {}) for {}; record observed patterns, adaptation and exclusions.\n", pin["path"].as_str().ok_or("Missing pinned path")?, pin["id"].as_str().unwrap_or("pin"), pin["version"], pin["role"].as_str().unwrap_or("reference"), pin["surface"].as_str().unwrap_or("surface")));
     }

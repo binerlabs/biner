@@ -56,8 +56,8 @@ use std::{io, path::PathBuf, process::ExitCode};
 #[command(
     name = "biner",
     version,
-    about = "Biner Labs local development CLI",
-    after_help = "In a terminal, bare biner opens the workspace. For mixed roots use --target web or --target ios after doctor, build, run, test, qa, screenshot, logs or deploy. Use biner web <COMMAND> --help for Web options.",
+    about = "Biner Labs agent-first development CLI",
+    after_help = "Start with biner capabilities --json for command contracts and biner next --project DIR --json for read-only workspace guidance. Recommendations do not grant approval.\n\nFor mixed roots use --target web or --target ios after doctor, build, run, test, qa, screenshot, logs or deploy. Use biner web <COMMAND> --help for Web options.",
     arg_required_else_help = true
 )]
 struct Cli {

@@ -18,7 +18,14 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     // Cargo's default package scan does not see branch changes or an index-only commit.
-    for input in ["src", "tests", "build.rs", "Cargo.toml", "Cargo.lock"] {
+    for input in [
+        "src",
+        "assets/gallery",
+        "tests",
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+    ] {
         println!("cargo:rerun-if-changed={input}");
     }
     let mut revision = None;
@@ -44,6 +51,7 @@ fn main() {
             "--untracked-files=normal",
             "--",
             "src",
+            "assets/gallery",
             "tests",
             "build.rs",
             "Cargo.toml",

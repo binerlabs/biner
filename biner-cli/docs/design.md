@@ -2,9 +2,19 @@
 
 Use `biner design brief` in a sprint with affected visual surfaces. It names the current spec and verified local reference pins. Copy it to OMP, which operates Figma and produces original artwork; the CLI does not open Figma, create links, spend credits or do the design. If Figma is unavailable, leave the handoff pending and import a real result later. Skip this workflow for a nonvisual fix.
 
+## Choose a direction
+
+In 0.31.0+, visual sprints start with a choice, including existing sprints waiting at `references`. Before design or the first development task starts, adjust scope with `biner sprint surfaces --surface app-ui --surface app-icon`. Use `--none` only to correct an accidentally visual non-design sprint.
+
+- **References:** use the [gallery](refs.md#shared-gallery) or select and pin local images, then `biner sprint advance`. At least one verified in-scope pin is required.
+- **From scratch:** `biner sprint advance --design-source scratch`. Propose a direction from the brief.
+- **Existing design:** `biner sprint advance --design-source existing --figma "$FIGMA_FILE_URL"`. Inspect that file in OMP. Handoffs must use the selected file.
+
+The latter two paths ignore earlier inspiration pins without deleting them. Use an empty `observations` object. None of these choices approves design or proves access to Figma.
+
 ## Review in two stages
 
-1. Pin relevant inspiration and inspect the pinned visuals. Create one editable representative screen and a demanding state. Import a sample from a project-relative JSON file.
+1. Inspect the chosen inputs. Create one editable representative screen and a demanding state. Import a sample from a project-relative JSON file.
 2. Open those exact Figma nodes and record the owner's decision. A revision request retains its evidence and notes. Keep unchanged nodes and import the revision under a **new named Figma version**. `--replace` is required to supersede an undecided import or final approval.
 3. Once the sample is approved, create the system, connect the prototype and audit it. Import a final version, then review it separately. A changed sample or direction must be reviewed again before a final import.
 

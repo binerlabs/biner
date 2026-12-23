@@ -1,6 +1,6 @@
 use super::{Common, json_bytes, optional, validate_text};
 use crate::plan::hash;
-use crate::workflow::{read, transaction};
+use crate::workflow::{read, safe, transaction};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -115,6 +115,14 @@ pub(crate) fn recommendation(root: &Path, context: &mut Value) -> Result<(), Str
         }
         None if !decisions.documents.is_empty() => {
             context["action"] = json!("review adopted documents and unresolved decisions");
+            context["invocation"] = json!("biner import --existing");
+        }
+        None if safe(root, "HANDOFF.md")?.is_file() => {
+            context["action"] = json!("review research handoff");
+            context["invocation"] = json!("biner import HANDOFF.md");
+        }
+        None if context["project_state"] == "empty" && has_documents(root) => {
+            context["action"] = json!("review existing documents");
             context["invocation"] = json!("biner import --existing");
         }
         None => {}
@@ -297,6 +305,14 @@ fn split_frontmatter(content: &str) -> Result<(Frontmatter, &str), String> {
         offset += line.len();
     }
     Err("Handoff frontmatter is missing its closing ---".into())
+}
+
+// Only suggest a preview. Parsing and conflict checks belong to import.
+fn has_documents(root: &Path) -> bool {
+    DOCUMENTS
+        .into_iter()
+        .flat_map(Document::candidates)
+        .any(|path| safe(root, &path).is_ok_and(|file| file.is_file()))
 }
 
 fn existing(root: &Path) -> Result<Vec<Candidate>, String> {

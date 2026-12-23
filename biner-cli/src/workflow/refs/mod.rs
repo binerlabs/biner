@@ -1,4 +1,5 @@
-//! Project-owned reference catalog, immutable pins and selective R2 cache.
+//! Project-owned reference catalog, immutable pins and the shared gallery.
+mod gallery;
 mod model;
 mod r2;
 
@@ -29,6 +30,12 @@ pub(crate) struct Args {
 enum Action {
     /// Browse local metadata and the last synchronized catalog, without network access.
     List(ListArgs),
+    /// Browse the shared gallery or inspect a verified thumbnail or original without importing it.
+    Gallery(gallery::GalleryArgs),
+    /// Import, select and pin exact shared gallery references in one batch.
+    Collect(gallery::CollectArgs),
+    /// Explicitly publish exact originals and their thumbnails to the shared gallery.
+    PublishGallery(gallery::PublishArgs),
     /// Import an image or directory without uploading it.
     Add(AddArgs),
     /// Choose one primary direction and optional alternatives for a surface.
@@ -140,6 +147,9 @@ struct StorageArgs {
 pub(crate) fn run(root: &Path, args: Args) -> Result<Value, String> {
     match args.command {
         Action::List(args) => list(root, args),
+        Action::Gallery(args) => gallery::browse(root, args),
+        Action::Collect(args) => gallery::collect(root, args),
+        Action::PublishGallery(args) => gallery::publish(root, args),
         Action::Add(args) => add(root, &args),
         Action::Select(args) => select(root, args),
         Action::Preview(args) => preview(root, args),
@@ -286,6 +296,9 @@ fn storage(root: &Path, args: StorageArgs) -> Result<Value, String> {
     let prefix = args.prefix.unwrap_or_else(|| state.prefix.clone());
     if !valid_prefix(&prefix) {
         return Err("R2 prefix must be slash-separated IDs, at most 128 bytes in total.".into());
+    }
+    if target == Storage::R2 {
+        gallery::validate_private_prefix(&prefix)?;
     }
     if target == Storage::Local && state.prefix != prefix {
         return Err("Set a different R2 prefix only when targeting R2 storage.".into());
