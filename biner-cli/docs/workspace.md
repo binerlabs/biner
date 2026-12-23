@@ -1,4 +1,4 @@
-# Local workspace quickstart · Biner 0.32.0 / revision 9
+# Local workspace quickstart · Biner 1.0.0 / revision 10
 
 Build from `biner-cli/` with `cargo build --release --locked`. Use that exact binary, not an older PATH installation. No background service, cloud account, Xcode or simulator is required for the workspace engine. `biner capabilities --json` describes compiled support, not tool readiness.
 
@@ -6,8 +6,7 @@ Build from `biner-cli/` with `cargo build --release --locked`. Use that exact bi
 BIN="$PWD/target/release/biner"
 EMPTY=$(mktemp -d)
 "$BIN" next --project "$EMPTY" --json
-"$BIN" tui --project "$EMPTY"          # terminal only; Esc backs out
-"$BIN" discover --project "$EMPTY" --reach 'Local reading groups'
+"$BIN" discover --project "$EMPTY" --reach 'Local reading groups' --json
 ```
 
 To try an active, unverified brief, copy the [sample](../examples/workspace) to a disposable workspace. Its build and unit test require npm and Node, with no package installation. Inspect the project scripts before running them. No credential or provider target is included.
@@ -17,17 +16,19 @@ APP=$(mktemp -d)
 cp -R examples/workspace/. "$APP/"
 cd "$APP"
 "$BIN" next --json
-"$BIN" task show
+"$BIN" task show --json
 "$BIN" init --platform web --execute   # add missing entry, rule and requirement files
 "$BIN" rules resolve --json
 "$BIN" build --json
 "$BIN" test --json
-"$BIN" tui
+"$BIN" next --json
 ```
 
-Open `dist/index.html` in a browser. Follow the brief; a passing unit test is not runtime or release evidence. Read the [keyboard guide](tui.md), [discovery and import guide](discovery.md), [scoped rules and preset schema](rules.md), [references and R2 guide](refs.md), [Figma handoff](design.md), [visual standards](quality.md) and [Web adapter](web.md).
+Open `dist/index.html` in a browser. Follow the brief; a passing unit test is not runtime or release evidence. Read the [discovery and import guide](discovery.md), [scoped rules and preset schema](rules.md), [references and R2 guide](refs.md), [Figma handoff](design.md), [visual standards](quality.md) and [Web adapter](web.md).
 
 ## Start or adopt a workspace
+
+In an unconfigured folder, `next --json` respects recorded decisions first. With no decision or adopted documents, a root `HANDOFF.md` suggests `import HANDOFF.md`, legacy inputs suggest `workspace inspect`, and other supported Markdown suggests `import --existing`. These are previews. Review conflicts and ask the owner before adopting anything. On older builds, inspect the selected folder for these inputs directly.
 
 Run `biner workspace inspect --json` before editing. `--project DIR` selects that exact existing canonical root. Without it, the nearest app `biner.toml` wins, up to and including the current Git/worktree boundary; studio/local declarations stop the search. No sibling selection, last-session pointer, automatic doctor, credential probe or migration. An unmarked folder stays selected. Existing native commands keep their command-specific targeting and reports.
 
@@ -87,7 +88,7 @@ Visual work starts in `references`. [Choose a design direction](design.md), then
 
 ## Plan a follow-up
 
-In 0.25.0, press **I**, open a completed sprint and press **N**. Or, after `001-import` is closed:
+Use `biner sprint list --json` to find a completed sprint. For example, after `001-import` is closed:
 
 ```sh
 biner sprint new 002-import --after 001-import --kind improvement \

@@ -4,14 +4,15 @@ The library keeps design inspiration separate from production assets. The projec
 
 ## Shared gallery
 
-In 0.31.0+, press **G** in the terminal guide or browse the public R2 catalog with curl 8.4+. Readers need no account or storage setup. `refs gallery` fetches metadata; `--thumbnail` fetches a verified thumbnail into temporary storage outside the project. No project files are uploaded.
+In 0.31.0+, `refs gallery` browses the public R2 catalog with curl 8.4+. Readers need no account or storage setup. Listing fetches metadata. Use `--thumbnail ID@V` to shortlist images.
 
-In 0.32.0+, highlighting an image in a direct Ghostty or Kitty session downloads and verifies its original in memory. The terminal preview fits within 2,560 pixels per side. Press **P** for full screen and **Esc** to return. Other terminals use the thumbnail with character rendering. Previewing never imports a reference or changes a pin.
+With 1.0.0+ and `--original` advertised by `refs gallery --help`, inspect the full image before collecting it. Both preview flags return a verified local `path` in JSON. The private temporary cache is outside the project. A preview never opens a viewer, uploads project files, imports a reference or changes a pin. On older binaries use a verified local original if available; a thumbnail alone is not a review.
 
 ```sh
 biner refs gallery --search bloom
 biner refs gallery --category app-ui --json
-biner refs gallery --thumbnail app-ui-1@1
+biner refs gallery --thumbnail app-ui-1@1 --json
+biner refs gallery --original app-ui-1@1 --json
 biner refs collect --sprint visual --pick app-icon=app-icon-1@1 \
   --pick app-ui=app-ui-1@1 --pick app-ui=app-ui-2@1
 ```
@@ -51,7 +52,7 @@ biner refs pin app-ui
 biner refs list --surface app-ui --json
 ```
 
-In the local library, **P** and `preview --open` open a static contact sheet in the OS default viewer. Click a thumbnail to open its local original. The sheet lives in a `biner-reference-gallery-*` directory under the OS temporary directory, references only local files, and runs no service. Its local metadata remains until you or the OS remove that temporary directory. Plain `preview` lists verified root-relative paths and does not open a viewer or write project files. Preview and sync without explicit IDs use the active task's surfaces when available; `--surface` targets one surface directly. You can always open exact IDs explicitly: `biner refs preview ID@1 --open`.
+Use `refs preview --json` for verified root-relative paths without opening a viewer or writing project files. Preview and sync without explicit IDs use the active task's surfaces when available; `--surface` targets one surface directly. For manual inspection, `biner refs preview ID@1 --open` opens a static contact sheet in the OS default viewer. Click a thumbnail to open its local original. The sheet lives in a `biner-reference-gallery-*` directory under the OS temporary directory, references only local files, and runs no service. Its local metadata remains until you or the OS remove that temporary directory.
 
 Selecting another primary replaces only the draft selection. Use `refs select SURFACE ID --remove` to remove a choice from the draft. Existing pins stay unchanged until you review the new selection and run `biner refs pin SURFACE --replace`. Inspect the resulting `docs/design/REFERENCES.json` diff before approving a design change. OMP resolves exact content and ignores pins for unrelated surfaces. If it cannot verify a relevant image, it does not treat the brand name, provenance or thumbnail as inspected evidence.
 

@@ -19,7 +19,6 @@ use std::{
     io::Cursor,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 const PREFIX: &str = "biner-gallery/v1";
@@ -38,6 +37,9 @@ pub(super) struct GalleryArgs {
     /// Fetch only the verified small image into an external temporary cache.
     #[arg(long, value_name = "ID@V", conflicts_with_all = ["search", "category"])]
     thumbnail: Option<String>,
+    /// Fetch the verified full-size image outside the project without collecting or pinning it.
+    #[arg(long, value_name = "ID@V", conflicts_with_all = ["search", "category", "thumbnail"])]
+    original: Option<String>,
 }
 
 #[derive(Args)]
@@ -381,168 +383,117 @@ impl<'a> Reference<'a> {
     }
 
     fn thumbnail(&self, root: &Path) -> Result<PathBuf, String> {
-        let cached = ThumbnailCache::new(root)?;
         match self {
             Self::Bundled(sample) => {
                 let (_, image) = decode(sample.bytes)?;
                 let bytes = thumbnail_png(&image)?;
-                cached.store(&Blob::of(&bytes), &bytes)
+                let blob = Blob::of(&bytes);
+                cached_image(
+                    root,
+                    &blob,
+                    "png",
+                    |b| verify_thumbnail(&blob, b),
+                    || Ok(Cow::Owned(bytes)),
+                )
             }
             Self::Remote(client, entry) => {
-                if let Some(path) = cached.find(&entry.thumbnail)? {
-                    return Ok(path);
-                }
-                let bytes = get(
-                    client,
-                    &thumbnail_key(&entry.thumbnail),
-                    entry.thumbnail.bytes,
-                    "download the gallery thumbnail",
-                )?;
-                cached.store(&entry.thumbnail, &bytes)
+                let blob = &entry.thumbnail;
+                cached_image(
+                    root,
+                    blob,
+                    "png",
+                    |b| verify_thumbnail(blob, b),
+                    || {
+                        get(
+                            client,
+                            &thumbnail_key(blob),
+                            blob.bytes,
+                            "download the gallery thumbnail",
+                        )
+                        .map(Cow::Owned)
+                    },
+                )
             }
         }
     }
-}
 
-struct ThumbnailCache(PathBuf);
-
-impl ThumbnailCache {
-    fn new(root: &Path) -> Result<Self, String> {
-        let dir = env::temp_dir()
-            .canonicalize()
-            .map_err(|_| "Cannot locate the system temporary directory.")?;
-        if dir.starts_with(root) {
-            return Err("The gallery thumbnail cache must be outside the project; set TMPDIR to an external directory.".into());
-        }
-        let uid = unsafe { libc::geteuid() };
-        let cache = dir.join(format!("biner-gallery-thumbnails-{uid}"));
-        match fs::DirBuilder::new().mode(0o700).create(&cache) {
-            Ok(()) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(_) => return Err("Cannot create the private gallery thumbnail cache.".into()),
-        }
-        let meta = fs::symlink_metadata(&cache)
-            .map_err(|_| "Cannot inspect the gallery thumbnail cache.")?;
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-            return Err("The gallery thumbnail cache must be a private directory owned by the current user.".into());
-        }
-        Ok(Self(cache))
-    }
-
-    fn find(&self, blob: &Blob) -> Result<Option<PathBuf>, String> {
-        let name = format!("{}.png", blob.fingerprint);
-        let path = safe(&self.0, &name)?;
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Ok(info) if info.is_file() => {
-                if info.len() != blob.bytes as u64 {
-                    return Ok(None);
-                }
-                Ok(verify_thumbnail(blob, &read_image(&path)?)
-                    .is_ok()
-                    .then_some(path))
-            }
-            _ => Err("Cannot inspect the gallery thumbnail cache file.".into()),
-        }
-    }
-
-    fn store(&self, blob: &Blob, bytes: &[u8]) -> Result<PathBuf, String> {
-        if let Some(path) = self.find(blob)? {
-            return Ok(path);
-        }
-        verify_thumbnail(blob, bytes)?;
-        let name = format!("{}.png", blob.fingerprint);
-        match save(&self.0, &name, bytes, exists(&self.0, &name)?) {
-            Ok(()) => Ok(self.0.join(name)),
-            Err(error) => self.find(blob)?.ok_or(error),
-        }
+    fn preview_original(&self, root: &Path) -> Result<PathBuf, String> {
+        let original = self.original()?;
+        cached_image(
+            root,
+            &original.blob,
+            original.format.ext(),
+            |bytes| original.verify(bytes).map(drop),
+            || self.bytes(&original),
+        )
     }
 }
 
-pub(crate) enum GalleryPreview {
-    Native {
-        png: Cow<'static, [u8]>,
-        width: u32,
-        height: u32,
-    },
-    Blocks(image::RgbImage),
-}
-
-pub(crate) fn gallery_preview(
+fn cached_image<'a>(
     root: &Path,
-    id: &str,
-    native: bool,
-) -> Result<GalleryPreview, String> {
-    // Desktop cursor movement reuses the in-process index. A selector absent
-    // from that index can be newly published; refresh it before reporting a miss.
-    type Cached = Option<(Cow<'static, str>, Arc<Source>)>;
-    static INDEX_CACHE: Mutex<Cached> = Mutex::new(None);
-    let target = exact(id)?;
-    let base = Source::configured_base()?;
-    let source = {
-        let mut cached = INDEX_CACHE
-            .lock()
-            .map_err(|_| "The gallery preview index is unavailable.")?;
-        if let Some((endpoint, source)) = cached.as_ref()
-            && endpoint == &base
-            && (base.is_empty() || source.find(&target).is_ok())
-        {
-            Arc::clone(source)
-        } else {
-            let fetched = Arc::new(Source::at(&base)?);
-            *cached = Some((base, Arc::clone(&fetched)));
-            fetched
+    blob: &Blob,
+    extension: &str,
+    verify: impl Fn(&[u8]) -> Result<(), String>,
+    fetch: impl FnOnce() -> Result<Cow<'a, [u8]>, String>,
+) -> Result<PathBuf, String> {
+    let dir = env::temp_dir()
+        .canonicalize()
+        .map_err(|_| "Cannot locate the system temporary directory.")?;
+    if dir.starts_with(root) {
+        return Err(
+            "The gallery cache must be outside the project; set TMPDIR to an external directory."
+                .into(),
+        );
+    }
+    let uid = unsafe { libc::geteuid() };
+    let cache = dir.join(format!("biner-gallery-previews-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&cache) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return Err("Cannot create the private gallery cache.".into()),
+    }
+    let meta = fs::symlink_metadata(&cache).map_err(|_| "Cannot inspect the gallery cache.")?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(
+            "The gallery cache must be a private directory owned by the current user.".into(),
+        );
+    }
+    let name = format!("{}.{extension}", blob.fingerprint);
+    let path = safe(&cache, &name)?;
+    let valid = || -> Result<bool, String> {
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(info) if info.is_file() => {
+                Ok(info.len() == blob.bytes as u64 && verify(&read_image(&path)?).is_ok())
+            }
+            _ => Err("Cannot inspect the gallery cache file.".into()),
         }
     };
-    let reference = source.find(&target)?;
-    if !native {
-        let path = reference.thumbnail(root)?;
-        return image::open(path)
-            .map(|im| GalleryPreview::Blocks(im.into_rgb8()))
-            .map_err(|err| err.to_string());
+    if !valid()? {
+        let bytes = fetch()?;
+        verify(&bytes)?;
+        if let Err(error) = save(&cache, &name, &bytes, exists(&cache, &name)?)
+            && !valid()?
+        {
+            return Err(error);
+        }
     }
-    let original = reference.original()?;
-    let bytes = reference.bytes(&original)?;
-    let image = original.verify(&bytes)?;
-    // Keep the verified PNG intact for sharp type. Bound terminal uploads for
-    // large photos and convert formats that the graphics protocol cannot read.
-    const LIMIT: u32 = 2560;
-    let (width, height) = (original.width, original.height);
-    if original.format == Format::Png
-        && width.max(height) <= LIMIT
-        && bytes.len() <= 8 * 1024 * 1024
-    {
-        let png = match reference {
-            Reference::Bundled(sample) => Cow::Borrowed(sample.bytes),
-            Reference::Remote(..) => Cow::Owned(bytes.into_owned()),
-        };
-        return Ok(GalleryPreview::Native { png, width, height });
-    }
-    let image = if width.max(height) > LIMIT {
-        image.resize(LIMIT, LIMIT, image::imageops::FilterType::Triangle)
-    } else {
-        image
-    };
-    let mut png = Cursor::new(Vec::new());
-    image
-        .into_rgba8()
-        .write_to(&mut png, ImageFormat::Png)
-        .map_err(|err| format!("Cannot encode image for terminal preview: {err}"))?;
-    Ok(GalleryPreview::Native {
-        png: Cow::Owned(png.into_inner()),
-        width,
-        height,
-    })
+    Ok(path)
 }
 
 pub(super) fn browse(root: &Path, args: GalleryArgs) -> Result<Value, String> {
-    if let Some(thumbnail) = args.thumbnail {
-        let target = exact(&thumbnail)?;
+    if let Some(id) = args.thumbnail.as_deref().or(args.original.as_deref()) {
+        let target = exact(id)?;
         let source = Source::load()?;
-        let path = source.find(&target)?.thumbnail(root)?;
+        let reference = source.find(&target)?;
+        let path = if args.original.is_some() {
+            reference.preview_original(root)?
+        } else {
+            reference.thumbnail(root)?
+        };
         let text = path
             .to_str()
-            .ok_or("The thumbnail cache path is not UTF-8.")?;
+            .ok_or("The gallery cache path is not UTF-8.")?;
         return Ok(json!({"path":text,"source":source.label(),"text":text}));
     }
     if let Some(category) = &args.category {

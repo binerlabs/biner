@@ -523,4 +523,14 @@ fn a15_noninteractive_help_usage_and_contract() {
     let caps: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(caps["identity"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(caps["schemas"]["next"], 1);
+    assert!(
+        !caps["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cmd| cmd["name"] == "tui")
+    );
+    let removed = Command::new(BIN).arg("tui").output().unwrap();
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(removed.stdout.is_empty());
 }

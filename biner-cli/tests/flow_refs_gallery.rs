@@ -441,6 +441,23 @@ fn publishing_and_collecting_touch_only_reviewed_versions_and_surfaces() {
     assert_eq!(calls.len(), 2);
     assert!(calls[1].path.starts_with(&key("thumbnails/")));
     assert!(calls.iter().all(|call| !call.signed));
+    let preview = || {
+        let mut original = endpoint.cli(root, &["gallery", "--original", &first]);
+        original.env("TMPDIR", cache.path());
+        invoke(original, 0)
+    };
+    let original = preview();
+    let path = Path::new(original["path"].as_str().unwrap());
+    assert!(path.starts_with(cache.path().canonicalize().unwrap()));
+    let image = image::open(path).unwrap().into_rgb8();
+    assert_eq!(image.dimensions(), (400, 200));
+    assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3]);
+    let calls = endpoint.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].path.starts_with(&key("originals/")));
+    assert!(calls.iter().all(|call| !call.signed));
+    assert_eq!(preview()["path"], original["path"]);
+    assert_eq!(endpoint.calls().len(), 1);
     assert!(!root.join("docs").exists());
 
     let batch = endpoint.run(
@@ -562,6 +579,9 @@ fn gallery_errors_never_fall_back_or_commit_unverified_picks() {
     let mut thumbnail = endpoint.cli(root, &["gallery", "--thumbnail", &second]);
     thumbnail.env("TMPDIR", cache.path());
     assert!(blocker(&invoke(thumbnail, 3)).contains("fingerprint"));
+    let mut original = endpoint.cli(root, &["gallery", "--original", &second]);
+    original.env("TMPDIR", cache.path());
+    assert!(blocker(&invoke(original, 3)).contains("fingerprint"));
     let corrupt = endpoint.run(
         root,
         &[

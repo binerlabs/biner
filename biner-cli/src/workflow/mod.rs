@@ -6,7 +6,6 @@ mod refs;
 mod rules;
 mod sprint;
 mod store;
-mod tui;
 mod web;
 mod workspace;
 
@@ -18,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     fs,
-    io::{IsTerminal, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 use store::{read, safe, save, transaction, transaction_with_removals};
@@ -56,11 +55,6 @@ impl Platform {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Commands {
-    /// Open the guided Indonesian terminal interface. Choose a starting point or resume from recorded progress. Click a choice or press Enter; / opens all tools.
-    Tui {
-        #[arg(long)]
-        project: Option<PathBuf>,
-    },
     /// Inspect the next safe action without starting it.
     Next(Common),
     /// Inspect, map historical briefs or recover interrupted writes.
@@ -207,7 +201,6 @@ pub(crate) fn init(
 pub(crate) fn run(command: Commands) -> u8 {
     use Commands::*;
     match command {
-        Tui { project } => tui::run(project),
         Next(c) => execute(c, true, true, |r| Ok(next(r))),
         Workspace(a) => execute(a.common.clone(), true, true, |r| workspace::run(r, a)),
         Sprint(a) => execute(a.common.clone(), true, false, |r| sprint::run(r, a)),
@@ -248,9 +241,6 @@ fn delivery_ready(root: &Path) -> Result<(), String> {
 // when no workflow extension exists, including legacy Xcode bundle targets.
 pub(crate) fn route() -> Result<Vec<OsString>, u8> {
     let mut argv: Vec<_> = std::env::args_os().collect();
-    if argv.len() == 1 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        argv.push("tui".into())
-    }
     let mut i = 1;
     while let Some(arg) = argv.get(i) {
         match arg.to_str() {

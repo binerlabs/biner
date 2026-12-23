@@ -117,6 +117,14 @@ pub(crate) fn recommendation(root: &Path, context: &mut Value) -> Result<(), Str
             context["action"] = json!("review adopted documents and unresolved decisions");
             context["invocation"] = json!("biner import --existing");
         }
+        None if safe(root, "HANDOFF.md")?.is_file() => {
+            context["action"] = json!("review research handoff");
+            context["invocation"] = json!("biner import HANDOFF.md");
+        }
+        None if context["project_state"] == "empty" && has_documents(root) => {
+            context["action"] = json!("review existing documents");
+            context["invocation"] = json!("biner import --existing");
+        }
         None => {}
     }
     Ok(())
@@ -299,9 +307,8 @@ fn split_frontmatter(content: &str) -> Result<(Frontmatter, &str), String> {
     Err("Handoff frontmatter is missing its closing ---".into())
 }
 
-// Navigation only needs to know whether to offer a preview. Parsing and
-// conflict checks still belong to the import command.
-pub(in crate::workflow) fn has_documents(root: &Path) -> bool {
+// Only suggest a preview. Parsing and conflict checks belong to import.
+fn has_documents(root: &Path) -> bool {
     DOCUMENTS
         .into_iter()
         .flat_map(Document::candidates)

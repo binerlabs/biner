@@ -30,7 +30,7 @@ pub(crate) struct Args {
 enum Action {
     /// Browse local metadata and the last synchronized catalog, without network access.
     List(ListArgs),
-    /// Browse the shared gallery or fetch a small thumbnail without importing it.
+    /// Browse the shared gallery or inspect a verified thumbnail or original without importing it.
     Gallery(gallery::GalleryArgs),
     /// Import, select and pin exact shared gallery references in one batch.
     Collect(gallery::CollectArgs),
@@ -164,8 +164,6 @@ pub(crate) fn run(root: &Path, args: Args) -> Result<Value, String> {
         Action::Storage(args) => storage(root, args),
     }
 }
-
-pub(crate) use gallery::{GalleryPreview, gallery_preview};
 
 pub(crate) fn pinned(root: &Path, surfaces: &[String]) -> Result<Value, String> {
     if surfaces.is_empty() {

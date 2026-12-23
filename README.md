@@ -1,8 +1,13 @@
 # Biner
 
-**From Xcode to App Store Connect, one reviewable plan.**
+Biner is an agent-first Rust CLI for iOS and Web development on macOS. The agent discusses choices with the owner. Biner reports workspace state, runs explicit commands and records evidence.
 
-Biner is a Rust CLI for native iOS teams on macOS. It connects simulator builds, visual QA, and App Store delivery so you can trace the archive you upload back to the screens you reviewed.
+```sh
+biner capabilities --json
+biner next --project ./Orchard --json
+```
+
+Check the installed commands first. `next` recommends a step without starting it. For [sprint work](biner-cli/docs/workspace.md), check the returned root, blockers and `implementation_authorized` before editing. Delivery requires its own plan and approvals:
 
 ```sh
 biner ship --project ./Orchard --plan --json
@@ -14,6 +19,8 @@ For a configured app, this previews the delivery stages without building, upload
 
 | Task | `biner` commands | What you can do |
 | --- | --- | --- |
+| Workspace | `next` `workspace` `sprint` `task` `rules` | Inspect progress, resolve scope and record verified work. |
+| Product and design | `discover` `prompts` `import` `refs` `design` `quality` | Review research, select references and check design evidence. |
 | Project setup | `doctor` `init` `scaffold` | Check your Mac, initialize a project, or generate a SwiftUI foundation. |
 | Configuration | `config` `version` `setup` | Validate settings, align app versions, and connect services. |
 | Development | `build` `run` `watch` | Build for the simulator, launch the app, and relaunch on changes. |

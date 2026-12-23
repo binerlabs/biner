@@ -1,5 +1,9 @@
 # iOS Vibing changelog
 
+## 2.0.5 — Agent-first sprint workflow
+
+- Use agent commands instead of terminal shortcuts for optional sprint tasks and gallery review in Steps 07–11. Keep existing approvals and support for older binaries.
+
 ## 2.0.4 — Sprint tasks and design direction
 
 - Clarify task changes and optional image references at Steps 07–11. Preserve direct-to-Figma entry, Product Decisions and approval checkpoints.

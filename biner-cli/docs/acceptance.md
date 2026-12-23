@@ -1,8 +1,10 @@
-# Workspace acceptance · 0.23.0
+# Workspace acceptance
+
+Historical baseline (0.23.0):
 
 `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings` passed. Full suite with four test threads: **503 passed, 0 failed, 2 ignored**. The ignored entries are the opt-in timing benchmark and the HTTP server helper launched separately by the dev-server test. Both iOS guide variants resolved Steps 05–11 and included the optional Step 07 prompt in their scoped contract output.
 
-Local macOS checks use disposable workspaces, real CLI processes, a PTY and isolated provider fixtures. Run from `biner-cli/` with `cargo test --locked --test 'flow_*'`. For the entire repository use `RUST_TEST_THREADS=4 cargo test --locked` to limit contention between process-heavy native fixtures. The regular parallel run encountered a 10-second timeout in the existing watch fixture; that case passed when run alone. No test outcome here certifies production access, a storefront release or a human design decision.
+Local macOS checks use disposable workspaces, real CLI processes and isolated provider fixtures. Run from `biner-cli/` with `cargo test --locked --test 'flow_*'`. For the entire repository use `RUST_TEST_THREADS=4 cargo test --locked` to limit contention between process-heavy native fixtures. The regular parallel run encountered a 10-second timeout in the existing watch fixture; that case passed when run alone. No test outcome here certifies production access, a storefront release or a human design decision.
 
 | ID | Local result | Reproducible evidence in `tests/` |
 | --- | --- | --- |
@@ -19,7 +21,7 @@ Local macOS checks use disposable workspaces, real CLI processes, a PTY and isol
 | A11 | Pass: representative review, revision, rejected incomplete recovery, named approval, stale evidence | `flow_design.rs` |
 | A12 | Pass: seven independent studies, practice isolation and selective reopening after build or localized export changes | `flow_quality.rs` |
 | A13 | Pass: failed QA, rerun, local delivery plan, hold, resume and closure without publishing | `flow_web.rs` · `failed_qa`, `flow_workspace.rs` · `a04_a13` |
-| A14 | Pass: real PTY at 80×24 and resized, Esc, Ctrl+C, editor return, terminal modes, clipboard fallback | `flow_tui.rs` and the `workflow::tui` renderer tests |
+| A14 | Agent workflow: preview existing documents and verified gallery originals without adoption or pinning | `flow_discovery.rs`, `flow_refs_gallery.rs` |
 | A15 | Pass: non-TTY usage, invalid arguments, version and JSON contracts | `flow_workspace.rs` · `a15`, `acceleration_test.rs` |
 | A16 | Pass: changed branch, brief, evidence and rule content detected; separate project and reference state | `flow_workspace.rs` · `a05_a16`, `flow_rules.rs` · `a16`, `flow_refs.rs` |
 

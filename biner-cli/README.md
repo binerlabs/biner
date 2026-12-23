@@ -1,20 +1,26 @@
-# Biner Labs CLI 0.32.0
+# Biner Labs CLI 1.0.0
 
-Plan any number of [sprint tasks](docs/workspace.md#manage-tasks), then press **T** inside the sprint to manage them. For visual work, choose a [design direction](docs/design.md) or press **G** to browse the [shared gallery](docs/refs.md#shared-gallery). Press **P** on an image to view it full screen. Only confirmed selections are saved in the project.
+Biner is an agent-first CLI. Discuss decisions in the agent session, then use explicit commands to inspect state, perform authorized work and record evidence.
 
-Run `biner` in your project folder. The [Indonesian terminal guide](docs/tui.md) asks where to start in an empty folder or recommends the next step from recorded progress. Click a choice or press **Enter**. Use **L** for **Panduan**, **M** for **Peta alur**, **I** for sprints or **/** for all tools. Opening a page never starts work. Older builds may show different labels; use `biner next --json` for the recorded state.
+```sh
+biner capabilities --json
+biner next --project "$APP" --json
+biner capabilities --command sprint --details --json
+```
 
-Start with the [workspace quickstart](docs/workspace.md) for Web, iOS and mixed sprint projects. Bare `biner` opens the terminal workflow only with terminal input and output. Non-interactive bare calls still print help and exit 2. `biner next --json` is read-only. The [acceptance matrix](docs/acceptance.md) distinguishes fixture evidence from live checks.
+Check installed capabilities once per binary. `next` is read-only. Verify the root, action, blockers and authorization before acting. Do not execute `invocation` blindly. After a change, read `next` again. A recommendation, passing check or local sprint closure never grants delivery approval.
 
-Build and inspect native iOS apps on macOS. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. For automation, start with [plans and approvals](#plans-and-approvals). The examples use fictional identifiers. Provider operations have fixture coverage, not production certification.
+**Migrating from the terminal interface:** `biner tui` is removed. Bare `biner` prints usage to stderr and exits 2 with or without a terminal. Use `biner --help` for help, `next --json` for progress, `sprint list --json` to choose among sprints and `sprint show ID --json` to inspect [tasks](docs/workspace.md#manage-tasks). For visual work, review the [shared gallery](docs/refs.md#shared-gallery) before choosing a [design direction](docs/design.md). Existing workspaces need no conversion.
+
+Start with the [workspace quickstart](docs/workspace.md) for Web, iOS and mixed sprint projects. The [workflow guide](docs/workflow-integration.md) maps existing OMP steps to the CLI. Review [plans and approvals](#plans-and-approvals) before automation. The examples use fictional identifiers. The [acceptance matrix](docs/acceptance.md) distinguishes fixture evidence from live checks.
 
 `biner doctor` is a synchronous diagnostic for macOS, native iOS projects, and their attached Astro sites. In project mode, it creates a missing `biner.toml` and makes no other changes to the project. It reports observed readiness without installing dependencies, opening Xcode, booting a simulator, building, or deploying anything.
 
 `biner build` runs one native Xcode Debug build of a trusted, existing iOS project for the project's declared primary simulator.
 
-## Capability revision 9
+## Capability revision 10
 
-`--version` identifies the package, not a published release. This checkout targets 0.32.0. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If advertised, run `biner capabilities --json` once per binary; use `--command setup --details` for a single parser contract. Otherwise use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
+`--version` identifies the package, not a published release. Check root help on older installations: some development builds reported 0.9.0 before the version bump. If `capabilities` is unavailable, use the installed command's help. The manifest identifies the compiled target, Git revision, CLI input dirtiness, build type, schema and capability revisions. A clean release-profile build is **not** proof of publication. Unknown Git provenance is never a verified release. No dependencies or accounts are probed by capability discovery.
 
 ```sh
 BIN="$PWD/target/release/biner"  # from biner-cli after the local build
